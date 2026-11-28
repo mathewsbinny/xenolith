@@ -76,53 +76,66 @@ struct LevelRewrite<'a> {
 }
 
 #[cfg(feature = "frostbite")]
-fn rewrite_level_desc_elem(e: &mut x360_frostbite::dbx::Element, rw: &LevelRewrite<'_>) {
-    for (_, v) in &mut e.attributes {
-        if !rw.old_guid.is_empty() && v.eq_ignore_ascii_case(rw.old_guid) {
-            rw.new_guid.clone_into(v);
+fn rewrite_level_desc_elem(f: &mut x360_frostbite::dbx::edit::EditDbx, n: u32, rw: &LevelRewrite<'_>) {
+    let attrs: Vec<(Vec<u8>, String)> = f
+        .attributes(n)
+        .map(|(k, v)| (k.to_vec(), String::from_utf8_lossy(v).into_owned()))
+        .collect();
+    for (k, v) in attrs {
+        let new = if !rw.old_guid.is_empty() && v.eq_ignore_ascii_case(rw.old_guid) {
+            Some(rw.new_guid)
         } else if v.eq_ignore_ascii_case(rw.old_id) {
-            rw.new_id.clone_into(v);
+            Some(rw.new_id)
+        } else {
+            None
+        };
+        if let Some(new) = new {
+            let _ = f.set_attr(n, &k, new.as_bytes());
         }
     }
-    if !e.text.is_empty() {
-        if e.text.eq_ignore_ascii_case(rw.old_desc) {
-            rw.new_desc.clone_into(&mut e.text);
-        } else if e.text.eq_ignore_ascii_case(rw.old_lvl) {
-            rw.new_lvl.clone_into(&mut e.text);
-        } else if e.text.contains(rw.old_desc) {
-            e.text = e.text.replace(rw.old_desc, rw.new_desc);
-        } else if e.text.contains(rw.old_lvl) {
-            e.text = e.text.replace(rw.old_lvl, rw.new_lvl);
+    if let Some(text) = f.text(n).map(|t| String::from_utf8_lossy(t).into_owned())
+        && !text.is_empty()
+    {
+        let new = if text.eq_ignore_ascii_case(rw.old_desc) {
+            Some(rw.new_desc.to_owned())
+        } else if text.eq_ignore_ascii_case(rw.old_lvl) {
+            Some(rw.new_lvl.to_owned())
+        } else if text.contains(rw.old_desc) {
+            Some(text.replace(rw.old_desc, rw.new_desc))
+        } else if text.contains(rw.old_lvl) {
+            Some(text.replace(rw.old_lvl, rw.new_lvl))
+        } else {
+            None
+        };
+        if let Some(new) = new {
+            let _ = f.set_text(n, new.as_bytes());
         }
     }
-    for c in &mut e.children {
-        rewrite_level_desc_elem(c, rw);
+    for c in f.children(n).map_or_else(Vec::new, <[u32]>::to_vec) {
+        rewrite_level_desc_elem(f, c, rw);
     }
 }
 
 #[cfg(feature = "frostbite")]
-fn add_to_first_array(e: &mut x360_frostbite::dbx::Element, items: &[String]) -> bool {
-    if e.tag == "array" {
+fn add_to_first_array(f: &mut x360_frostbite::dbx::edit::EditDbx, n: u32, items: &[String]) -> bool {
+    if f.tag(n) == b"array" {
         for want in items {
-            let exists = e
-                .children
-                .iter()
-                .any(|c| c.tag == "item" && c.text.eq_ignore_ascii_case(want));
+            let exists = f.children(n).unwrap_or_default().iter().any(|&c| {
+                f.tag(c) == b"item"
+                    && f.text(c)
+                        .is_some_and(|t| String::from_utf8_lossy(t).eq_ignore_ascii_case(want))
+            });
             if !exists {
-                e.children.push(x360_frostbite::dbx::Element {
-                    tag: "item".into(),
-                    kind: x360_frostbite::dbx::KIND_TEXT,
-                    attributes: Vec::new(),
-                    text: want.clone(),
-                    raw: Vec::new(),
-                    children: Vec::new(),
-                });
+                let item = f.new_node(b"item", x360_frostbite::dbx::TEXT, &[], want.as_bytes(), Vec::new());
+                if let Ok(list) = f.children_mut(n) {
+                    list.push(item);
+                }
             }
         }
         return true;
     }
-    for c in &mut e.children {
-        if add_to_first_array(c, items) {
+    for c in f.children(n).map_or_else(Vec::new, <[u32]>::to_vec) {
+        if add_to_first_array(f, c, items) {
             return true;
         }
     }
@@ -207,7 +220,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
             let streaming_arc = if let Some(sp) = &streaming_path {
                 let sraw = fs::read(sp).map_err(|e| format!("read {sp}: {e}"))?;
-                Some(x360_frostbite::fbrb::FbrbArchive::parse(&sraw).map_err(|e| e.to_string())?)
+                Some(x360_frostbite::fbrb::Bundle::parse(&sraw).map_err(|e| e.to_string())?)
             } else {
                 None
             };
@@ -261,14 +274,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 return Err("usage: xenolith unpack-fbrb <in.fbrb> <out_dir>".into());
             };
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
-            let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| e.to_string())?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
             let dest = Path::new(out_dir);
             let mut written = 0usize;
             for entry in &arc.entries {
-                if entry.data.is_empty() || entry.path.contains("..") {
+                if entry.data.is_empty() || entry.name.contains("..") {
                     continue;
                 }
-                let p = dest.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let p = dest.join(entry.name.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
                 }
@@ -299,16 +312,16 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 );
             };
             let sns_raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
-            let sns_arc = x360_frostbite::fbrb::FbrbArchive::parse(&sns_raw).map_err(|e| e.to_string())?;
+            let sns_arc = x360_frostbite::fbrb::Bundle::parse(&sns_raw).map_err(|e| e.to_string())?;
             let mut wave_arcs = Vec::with_capacity(wave_paths.len());
             for wp in &wave_paths {
                 let wraw = fs::read(wp).map_err(|e| format!("read {wp}: {e}"))?;
-                wave_arcs.push(x360_frostbite::fbrb::FbrbArchive::parse(&wraw).map_err(|e| e.to_string())?);
+                wave_arcs.push(x360_frostbite::fbrb::Bundle::parse(&wraw).map_err(|e| e.to_string())?);
             }
-            let wave_refs: Vec<&x360_frostbite::fbrb::FbrbArchive> = wave_arcs.iter().collect();
+            let wave_refs: Vec<&x360_frostbite::fbrb::Bundle> = wave_arcs.iter().collect();
             let (pc_arc, rep) = x360_frostbite::sns::port_streaming_sounds_archive(&sns_arc, &wave_refs);
             // Store streaming_sounds uncompressed for fast engine seek/streaming
-            let pc_bytes = pc_arc.to_bytes(false).map_err(|e| e.to_string())?;
+            let pc_bytes = pc_arc.to_bytes_zipped(false).map_err(|e| e.to_string())?;
             fs::write(outp, &pc_bytes).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
                 "Ported streaming_sounds: {} total ({} converted -> PC EA-XAS SPS v1, {} passthrough, {} skipped) -> {} ({} bytes)",
@@ -564,7 +577,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 return Err("usage: xenolith dbx-to-xml <in.dbx> <out.xml>".into());
             };
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
-            let xml = x360_frostbite::dbx::parse(&raw).map_err(|e| e.to_string())?.to_xml();
+            let xml = x360_frostbite::dbx::to_xml(&raw).map_err(|e| e.to_string())?;
             fs::write(outp, xml.as_bytes()).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!("Exported XML -> {outp} ({} bytes)", xml.len()));
             Ok(())
@@ -572,14 +585,34 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         #[cfg(feature = "frostbite")]
         "xml-to-dbx" => {
             let (Some(inp), Some(outp)) = (args.get(1), args.get(2)) else {
-                return Err("usage: xenolith xml-to-dbx <in.xml> <out.dbx>".into());
+                return Err("usage: xenolith xml-to-dbx <in.xml> <out.dbx> [<like.dbx>]".into());
             };
+            // DbxEdit's import: the original partition (`like`) types every value; without it the types are
+            // guessed from the XML and each guess is reported
             let xml = fs::read_to_string(inp).map_err(|e| format!("read {inp}: {e}"))?;
-            let bin = x360_frostbite::dbx::from_xml(&xml)
-                .map_err(|e| e.to_string())?
-                .to_bytes();
+            let (bin, report) = if let Some(like) = args.get(3) {
+                let original = fs::read(like).map_err(|e| format!("read {like}: {e}"))?;
+                x360_frostbite::dbxedit::reimport(&xml, &original).map_err(|e| e.to_string())?
+            } else {
+                let (file, report) =
+                    x360_frostbite::dbxedit::import(|| Ok(xml.clone()), inp, None, &[]).map_err(|e| e.to_string())?;
+                (
+                    x360_frostbite::dbxedit::serialize(&file).map_err(|e| e.to_string())?,
+                    report,
+                )
+            };
             fs::write(outp, &bin).map_err(|e| format!("write {outp}: {e}"))?;
-            outln(&format!("Compiled binary DBX -> {outp} ({} bytes)", bin.len()));
+            outln(&format!(
+                "Compiled binary DBX -> {outp} ({} bytes; {} kept, {} changed, {} added, {} guessed)",
+                bin.len(),
+                report.kept,
+                report.changed,
+                report.added,
+                report.guesses.len()
+            ));
+            for g in &report.guesses {
+                outln(&format!("  {g}"));
+            }
             Ok(())
         }
         #[cfg(feature = "frostbite")]
@@ -666,7 +699,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             };
             let donor = args.get(3).map_or("MP_012GR", String::as_str);
             let raw = fs::read(startup_path).map_err(|e| format!("read {startup_path}: {e}"))?;
-            let mut arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| e.to_string())?;
+            let mut arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
             let donor_key = format!("levels/{}_description.dbx", donor.to_ascii_lowercase());
             let target_name = format!("Levels/{level}_description.dbx");
             let target_key = target_name.to_ascii_lowercase();
@@ -675,16 +708,17 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let donor_entry = arc
                 .entries
                 .iter()
-                .find(|e| e.path.to_ascii_lowercase() == donor_key)
+                .find(|e| e.name.to_ascii_lowercase() == donor_key)
                 .cloned()
                 .ok_or_else(|| format!("donor not found in startup: {donor_key}"))?;
             let llq_idx = arc
                 .entries
                 .iter()
-                .position(|e| e.path.eq_ignore_ascii_case("levellistquery.dbx"))
+                .position(|e| e.name.eq_ignore_ascii_case("levellistquery.dbx"))
                 .ok_or_else(|| "LevelListQuery.dbx not found in startup".to_owned())?;
 
-            let mut desc_dbx = x360_frostbite::dbx::parse(&donor_entry.data).map_err(|e| e.to_string())?;
+            let mut desc_dbx =
+                x360_frostbite::dbx::edit::EditDbx::parse(&donor_entry.data).map_err(|e| e.to_string())?;
             let new_guid = {
                 // Deterministic 128-bit FNV-1a GUID for `opfor.bfbc1.<level>.description`
                 let seed = format!("opfor.bfbc1.{level_lower}.description");
@@ -716,8 +750,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             };
             let old_guid = desc_dbx
                 .partition()
-                .and_then(|p| p.attr("guid"))
-                .map_or_default(ToOwned::to_owned);
+                .and_then(|p| desc_dbx.attr(p, b"guid"))
+                .map_or_default(|g| String::from_utf8_lossy(g).into_owned());
             let old_desc_path = format!("Levels/{donor}_description");
             let new_desc_path = format!("Levels/{level}_description");
             let old_lvl_path = format!("Levels/{donor}");
@@ -734,10 +768,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 old_id: &old_id,
                 new_id: &new_id,
             };
-            for r in &mut desc_dbx.roots {
-                rewrite_level_desc_elem(r, &rw);
+            for r in desc_dbx.roots().to_vec() {
+                rewrite_level_desc_elem(&mut desc_dbx, r, &rw);
             }
-            let new_desc_bytes = desc_dbx.to_bytes();
+            let new_desc_bytes = desc_dbx.write().map_err(|e| e.to_string())?;
             let new_desc_len = new_desc_bytes.len();
 
             let llq_data = arc
@@ -746,14 +780,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| "LevelListQuery.dbx index out of bounds".to_owned())?
                 .data
                 .as_slice();
-            let mut llq_dbx = x360_frostbite::dbx::parse(llq_data).map_err(|e| e.to_string())?;
+            let mut llq_dbx = x360_frostbite::dbx::edit::EditDbx::parse(llq_data).map_err(|e| e.to_string())?;
             let want_items = vec![format!("{level_lower}.dbx"), format!("{level_lower}_description.dbx")];
-            for r in &mut llq_dbx.roots {
-                if add_to_first_array(r, &want_items) {
+            for r in llq_dbx.roots().to_vec() {
+                if add_to_first_array(&mut llq_dbx, r, &want_items) {
                     break;
                 }
             }
-            let new_llq_bytes = llq_dbx.to_bytes();
+            let new_llq_bytes = llq_dbx.write().map_err(|e| e.to_string())?;
             let new_llq_len = new_llq_bytes.len();
             if let Some(llq_entry) = arc.entries.get_mut(llq_idx) {
                 llq_entry.data = new_llq_bytes;
@@ -762,19 +796,17 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             if let Some(existing) = arc
                 .entries
                 .iter_mut()
-                .find(|e| e.path.to_ascii_lowercase() == target_key)
+                .find(|e| e.name.to_ascii_lowercase() == target_key)
             {
                 existing.data = new_desc_bytes;
             } else {
-                arc.entries.push(x360_frostbite::fbrb::FbrbEntry {
-                    path: target_name.clone(),
-                    ext: "<non-resource>".into(),
-                    flags: donor_entry.flags,
-                    data: new_desc_bytes,
-                });
+                arc.entries.push(
+                    x360_frostbite::fbrb::BundleEntry::new(target_name.clone(), "<non-resource>", new_desc_bytes)
+                        .with_flags(donor_entry.flags),
+                );
             }
 
-            let out_bytes = arc.to_bytes(true).map_err(|e| e.to_string())?;
+            let out_bytes = arc.to_bytes().map_err(|e| e.to_string())?;
             fs::write(startup_path, &out_bytes).map_err(|e| format!("write {startup_path}: {e}"))?;
             outln(&format!(
                 "Registered {target_name} ({new_desc_len} B) + LevelListQuery ({new_llq_len} B) in {startup_path}"
@@ -788,10 +820,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             };
             let lvl_raw = fs::read(lvl_path).map_err(|e| format!("read {lvl_path}: {e}"))?;
             let com_raw = fs::read(common_path).map_err(|e| format!("read {common_path}: {e}"))?;
-            let lvl_arc = x360_frostbite::fbrb::FbrbArchive::parse(&lvl_raw).map_err(|e| e.to_string())?;
-            let com_arc = x360_frostbite::fbrb::FbrbArchive::parse(&com_raw).map_err(|e| e.to_string())?;
+            let lvl_arc = x360_frostbite::fbrb::Bundle::parse(&lvl_raw).map_err(|e| e.to_string())?;
+            let com_arc = x360_frostbite::fbrb::Bundle::parse(&com_raw).map_err(|e| e.to_string())?;
             let (deduped, removed) = x360_frostbite::bfbc1::deduplicate_common_entries_guid_aware(&lvl_arc, &com_arc);
-            let bytes = deduped.to_bytes(true).map_err(|e| e.to_string())?;
+            let bytes = deduped.to_bytes().map_err(|e| e.to_string())?;
             fs::write(outp, &bytes).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
                 "Deduplicated {removed} shared entries ({} kept) -> {outp} ({} bytes)",
@@ -811,7 +843,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 );
             };
             let raw = fs::read(fbrb_path).map_err(|e| format!("read {fbrb_path}: {e}"))?;
-            let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| e.to_string())?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
             let pref_low = prefix.trim_end_matches('/').to_ascii_lowercase();
             let atlas_key = format!("{pref_low}/atlas0.res");
             let meta_key = format!("{pref_low}/atlas_meta.dbx");
@@ -819,15 +851,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let atlas_entry = arc
                 .entries
                 .iter()
-                .find(|e| e.path.to_ascii_lowercase() == atlas_key)
+                .find(|e| e.name.to_ascii_lowercase() == atlas_key)
                 .ok_or_else(|| format!("missing {atlas_key} in {fbrb_path}"))?;
             let meta_entry = arc
                 .entries
                 .iter()
-                .find(|e| e.path.to_ascii_lowercase() == meta_key)
+                .find(|e| e.name.to_ascii_lowercase() == meta_key)
                 .ok_or_else(|| format!("missing {meta_key} in {fbrb_path}"))?;
 
-            let itex = if atlas_entry.ext == "XenonTexture" {
+            let itex = if atlas_entry.type_name == "XenonTexture" {
                 x360_frostbite::texture::convert(&atlas_entry.data).map_err(|e| e.to_string())?
             } else {
                 atlas_entry.data.clone()
@@ -839,23 +871,21 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let target_id = id_str.trim();
             let mut found_rect: Option<(usize, usize, usize, usize)> = None;
             for inst in dbx_file.instances() {
-                if inst.attr("type") != Some("UI.UITextureAtlasInfo") {
+                if dbx_file.attr(inst, "type") != Some("UI.UITextureAtlasInfo") {
                     continue;
                 }
-                let tf_match = inst.child("TextureFile").is_some_and(|c| {
-                    c.text.trim() == target_id
-                        || c.as_i32s()
-                            .and_then(|v| v.first().copied())
-                            .is_some_and(|v| v.to_string() == target_id)
+                let tf_match = dbx_file.child(inst, "TextureFile").is_some_and(|c| {
+                    dbx_file.text(c).trim() == target_id
+                        || x360_frostbite::dbxvalues::first_i32(c).is_some_and(|v| v.to_string() == target_id)
                 });
                 if !tf_match {
                     continue;
                 }
                 let uv = |name: &str| -> Option<f32> {
-                    let c = inst.child(name)?;
-                    c.as_f32s()
+                    let c = dbx_file.child(inst, name)?;
+                    x360_frostbite::dbxvalues::f32s(c)
                         .and_then(|v| v.first().copied())
-                        .or_else(|| c.text.trim().parse::<u32>().ok().map(f32::from_bits))
+                        .or_else(|| dbx_file.text(c).trim().parse::<u32>().ok().map(f32::from_bits))
                 };
                 if let (Some(u0), Some(u1), Some(v0), Some(v1)) = (uv("MinU"), uv("MaxU"), uv("MinV"), uv("MaxV")) {
                     let atlas_w = f64::from(aw);

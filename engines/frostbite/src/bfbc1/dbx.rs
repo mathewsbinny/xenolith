@@ -3,7 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::dbx::{self, DbxFile, Element};
+use crate::dbx::edit::{EditDbx, NodeId, numbers_of};
+use crate::dbx::{self, CONTAINER, DbxFile, Element, NUMBERS};
+use crate::dbxvalues;
 
 use super::Bfbc1Error;
 // ---------------------------------------------------------------------------
@@ -15,8 +17,14 @@ use super::Bfbc1Error;
 pub struct DefaultField {
     /// Instance `type` attribute to match (e.g. `"StaticModelEntityData"`).
     pub instance_type: String,
-    /// Element to insert if no direct child with the same `name` attribute exists.
-    pub element: Element,
+    /// The field's `name`: inserted when no direct child has it.
+    pub name: String,
+    /// The field's kind ([`dbx::TEXT`], [`dbx::NUMBERS`] or a two-byte scalar's).
+    pub kind: u8,
+    /// A text field's value.
+    pub text: String,
+    /// Any other field's raw value bytes (a numbers element's varints and values, a scalar's two bytes).
+    pub raw: Vec<u8>,
 }
 
 /// Configurable Frostbite 1.0 -> 1.5 DBX schema migration rules.
@@ -140,13 +148,16 @@ impl DbxUpgradeReport {
     }
 }
 
-/// Upgrades a parsed Frostbite 1.0 [`DbxFile`] in place according to `rules`.
-pub fn upgrade_dbx(file: &mut DbxFile, rules: &DbxSchemaRules) -> DbxUpgradeReport {
+/// Upgrades a Frostbite 1.0 partition, read as an [`EditDbx`], in place according to `rules`. Every element the rules
+/// do not touch keeps its bytes (its string indexes, the container flag bytes, the string table while no string is
+/// added): an [`EditDbx`] writes an unchanged file back byte for byte (DBX-WR-2).
+pub fn upgrade_dbx(file: &mut EditDbx, rules: &DbxSchemaRules) -> DbxUpgradeReport {
     let mut report = DbxUpgradeReport::default();
     let mut dropped_guids = BTreeSet::new();
     let mut lowered_audio_values = BTreeMap::new();
-    for root in &mut file.roots {
+    for root in file.roots().to_vec() {
         upgrade_element(
+            file,
             root,
             None,
             rules,
@@ -156,178 +167,211 @@ pub fn upgrade_dbx(file: &mut DbxFile, rules: &DbxSchemaRules) -> DbxUpgradeRepo
         );
     }
     if !dropped_guids.is_empty() {
-        for root in &mut file.roots {
-            clear_dangling_refs(root, &dropped_guids, &lowered_audio_values, &mut report);
+        for root in file.roots().to_vec() {
+            clear_dangling_refs(file, root, &dropped_guids, &lowered_audio_values, &mut report);
         }
     }
     report
 }
 
-/// Parses a Frostbite 1.0 `{binary}` `.dbx` buffer, applies `rules`, and serializes the
-/// upgraded `{binary}` `.dbx` partition.
+/// Parses a Frostbite 1.0 `{binary}` `.dbx` buffer, applies `rules`, and serializes the upgraded `{binary}` `.dbx`
+/// partition (the input's own bytes when nothing changed).
 ///
 /// # Errors
-/// Returns [`Bfbc1Error::Dbx`] if parsing fails.
+/// Returns [`Bfbc1Error::DbxEdit`] if the partition cannot be read or written.
 pub fn upgrade_dbx_bytes(data: &[u8], rules: &DbxSchemaRules) -> Result<(Vec<u8>, DbxUpgradeReport), Bfbc1Error> {
-    let mut file = dbx::parse(data)?;
+    let mut file = EditDbx::parse(data).map_err(|e| Bfbc1Error::DbxEdit(e.0))?;
     let report = upgrade_dbx(&mut file, rules);
     let out = if report.changed() {
-        file.to_bytes()
+        file.write().map_err(|e| Bfbc1Error::DbxEdit(e.0))?
     } else {
         data.to_vec()
     };
     Ok((out, report))
 }
 
+fn s(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn attr(f: &EditDbx, n: NodeId, name: &str) -> Option<String> {
+    f.attr(n, name.as_bytes()).map(s)
+}
+
+fn kids(f: &EditDbx, n: NodeId) -> Vec<NodeId> {
+    f.children(n).map_or_else(Vec::new, <[NodeId]>::to_vec)
+}
+
+fn set_attr(f: &mut EditDbx, n: NodeId, name: &str, value: &str) {
+    // the element exists: every id handled here came from the file's own tree
+    let _ = f.set_attr(n, name.as_bytes(), value.as_bytes());
+}
+
+fn set_text(f: &mut EditDbx, n: NodeId, value: &str) {
+    let _ = f.set_text(n, value.as_bytes());
+}
+
+/// The direct child whose `name` attribute is `name`.
+fn child(f: &EditDbx, n: NodeId, name: &str) -> Option<NodeId> {
+    f.child(n, name.as_bytes())
+}
+
 #[allow(clippy::too_many_lines)]
 fn upgrade_element(
-    elem: &mut Element,
+    f: &mut EditDbx,
+    n: NodeId,
     parent_type: Option<&str>,
     rules: &DbxSchemaRules,
     dropped_guids: &mut BTreeSet<String>,
     lowered_audio_values: &mut BTreeMap<String, String>,
     report: &mut DbxUpgradeReport,
 ) {
-    let is_instance = elem.tag == "instance";
+    let tag = s(f.tag(n));
+    let is_instance = tag == "instance";
     if is_instance {
         report.instances_visited += 1;
     }
 
     // 1. Rename instance/complex `type` attributes.
-    if is_instance || elem.tag == "complex" {
-        for (k, v) in &mut elem.attributes {
-            if k == "type"
-                && let Some(new_ty) = rules.type_renames.get(v.as_str())
-            {
-                new_ty.clone_into(v);
-                report.types_renamed += 1;
-            }
-        }
+    if (is_instance || tag == "complex")
+        && let Some(ty) = attr(f, n, "type")
+        && let Some(new_ty) = rules.type_renames.get(ty.as_str())
+    {
+        set_attr(f, n, "type", new_ty);
+        report.types_renamed += 1;
     }
 
-    let current_type = elem
-        .attr("type")
-        .map(ToOwned::to_owned)
-        .or_else(|| parent_type.map(ToOwned::to_owned));
+    let current_type = attr(f, n, "type").or_else(|| parent_type.map(ToOwned::to_owned));
 
     // 2. Rename field `name` attributes.
-    if let Some(name_attr) = elem.attributes.iter_mut().find(|(k, _)| k == "name") {
+    if let Some(name) = attr(f, n, "name") {
         let renamed = current_type
             .as_deref()
-            .and_then(|ty| rules.field_renames.get(&(ty.to_owned(), name_attr.1.clone())))
-            .or_else(|| rules.field_renames.get(&("*".to_owned(), name_attr.1.clone())));
+            .and_then(|ty| rules.field_renames.get(&(ty.to_owned(), name.clone())))
+            .or_else(|| rules.field_renames.get(&("*".to_owned(), name.clone())));
         if let Some(new_name) = renamed {
-            new_name.clone_into(&mut name_attr.1);
+            set_attr(f, n, "name", new_name);
             report.fields_renamed += 1;
         }
     }
 
     // 3. Normalize console resource references and EIA* -> Eia* enum names.
     if rules.normalize_console_refs {
-        if elem.kind == dbx::KIND_TEXT && normalize_ref_string(&mut elem.text) {
+        if let Some(mut text) = f.text(n).map(s)
+            && normalize_ref_string(&mut text)
+        {
+            set_text(f, n, &text);
             report.refs_updated += 1;
         }
-        for (k, v) in &mut elem.attributes {
-            if (k == "ref" || k == "partition") && normalize_ref_string(v) {
+        for key in ["ref", "partition"] {
+            if let Some(mut v) = attr(f, n, key)
+                && normalize_ref_string(&mut v)
+            {
+                set_attr(f, n, key, &v);
                 report.refs_updated += 1;
             }
         }
     }
     if rules.rename_eia_enums
-        && elem.kind == dbx::KIND_TEXT
-        && let Some(rest) = elem.text.strip_prefix("EIA")
+        && let Some(text) = f.text(n).map(s)
+        && let Some(rest) = text.strip_prefix("EIA")
         && !rest.is_empty()
     {
-        elem.text = format!("Eia{rest}");
+        set_text(f, n, &format!("Eia{rest}"));
         report.enums_renamed += 1;
     }
 
     // 4. Remap `BoneId` integer fields if a ske01 bone-index table is supplied.
     if !rules.bone_id_map.is_empty()
-        && elem.attr("name") == Some("BoneId")
-        && let Some(vals) = elem.as_i32s()
+        && attr(f, n, "name").as_deref() == Some("BoneId")
+        && let Some(vals) = edit_i32s(f, n)
     {
-        let mut changed = false;
         let remapped: Vec<i32> = vals
-            .into_iter()
-            .map(|id| {
-                if let Some(&new_id) = rules.bone_id_map.get(&id)
-                    && new_id != id
-                {
-                    changed = true;
-                    new_id
-                } else {
-                    id
-                }
-            })
+            .iter()
+            .map(|id| rules.bone_id_map.get(id).copied().unwrap_or(*id))
             .collect();
-        if changed {
-            let replacement = Element::new_i32_field("BoneId", &remapped);
-            elem.raw = replacement.raw;
+        if remapped != vals {
+            let _ = f.set_raw(n, dbxvalues::i32_raw(&remapped));
             report.bones_remapped += 1;
         }
     }
 
     // 5. Drop deprecated direct child `<instance>` nodes and deprecated child fields.
-    if !elem.children.is_empty() {
+    let children = kids(f, n);
+    if !children.is_empty() {
         let ty_for_drop = current_type.as_deref();
-        elem.children.retain(|child| {
-            if child.tag == "instance"
-                && let Some(ty) = child.attr("type")
-                && rules.dropped_instance_types.contains(ty)
+        let mut keep = Vec::with_capacity(children.len());
+        for &c in &children {
+            let c_tag = s(f.tag(c));
+            if c_tag == "instance"
+                && let Some(ty) = attr(f, c, "type")
+                && rules.dropped_instance_types.contains(&ty)
             {
-                if let Some(guid) = child.attr("guid") {
-                    dropped_guids.insert(guid.to_owned());
+                if let Some(guid) = attr(f, c, "guid") {
                     if ty == "Audio.ValueRef"
-                        && let Some(val_str) = extract_audio_value_ref(child)
+                        && let Some(val_str) = extract_audio_value_ref(f, c)
                     {
-                        lowered_audio_values.insert(guid.to_owned(), val_str);
+                        lowered_audio_values.insert(guid.clone(), val_str);
                     }
+                    dropped_guids.insert(guid);
                 }
                 report.instances_dropped += 1;
-                return false;
+                continue;
             }
-            let Some(name) = child.attr("name") else {
-                return true;
-            };
-            let drop_typed =
-                ty_for_drop.is_some_and(|ty| rules.dropped_fields.contains(&(ty.to_owned(), name.to_owned())));
-            let drop_global = rules.dropped_fields.contains(&("*".to_owned(), name.to_owned()));
-            if drop_typed || drop_global {
-                report.fields_dropped += 1;
-                return false;
+            if let Some(name) = attr(f, c, "name") {
+                let drop_typed =
+                    ty_for_drop.is_some_and(|ty| rules.dropped_fields.contains(&(ty.to_owned(), name.clone())));
+                let drop_global = rules.dropped_fields.contains(&("*".to_owned(), name));
+                if drop_typed || drop_global {
+                    report.fields_dropped += 1;
+                    continue;
+                }
             }
-            true
-        });
+            keep.push(c);
+        }
+        if keep.len() != children.len()
+            && let Ok(list) = f.children_mut(n)
+        {
+            *list = keep;
+        }
     }
 
     // 6. Wrap single fields (e.g. `Mesh1p` -> `<array name="Meshes1p"><item .../></array>`).
     if !rules.wrap_as_array.is_empty() {
-        for child in &mut elem.children {
-            if child.tag == "field"
-                && let Some(old_name) = child.attr("name").map(ToOwned::to_owned)
+        let children = kids(f, n);
+        let mut wrapped = children.clone();
+        for (slot, &c) in wrapped.iter_mut().zip(&children) {
+            if f.tag(c) == b"field"
+                && let Some(old_name) = attr(f, c, "name")
                 && let Some(array_name) = rules.wrap_as_array.get(&old_name)
             {
-                let mut item = child.clone();
-                item.tag = "item".into();
-                item.attributes.retain(|(k, _)| k != "name");
-                *child = Element {
-                    tag: "array".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![("name".into(), array_name.clone())],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: vec![item],
-                };
+                let item = retag_as_item(f, c);
+                let array = f.new_node(
+                    b"array",
+                    CONTAINER,
+                    &[(b"name", array_name.as_bytes())],
+                    b"",
+                    Vec::new(),
+                );
+                if let Ok(list) = f.children_mut(array) {
+                    list.push(item);
+                }
+                *slot = array;
                 report.arrays_wrapped += 1;
             }
+        }
+        if wrapped != children
+            && let Ok(list) = f.children_mut(n)
+        {
+            *list = wrapped;
         }
     }
 
     // 7. Recurse into children.
-    for child in &mut elem.children {
+    for c in kids(f, n) {
         upgrade_element(
-            child,
+            f,
+            c,
             current_type.as_deref(),
             rules,
             dropped_guids,
@@ -337,79 +381,124 @@ fn upgrade_element(
     }
 
     // 8. Inject missing default fields on matching instances.
-    if is_instance && let Some(inst_ty) = elem.attr("type").map(ToOwned::to_owned) {
+    if is_instance && let Some(inst_ty) = attr(f, n, "type") {
         for def in &rules.default_fields {
-            if def.instance_type == inst_ty
-                && let Some(field_name) = def.element.attr("name")
-                && elem.child(field_name).is_none()
-            {
-                elem.children.push(def.element.clone());
+            if def.instance_type == inst_ty && child(f, n, &def.name).is_none() {
+                let field = f.new_node(
+                    b"field",
+                    def.kind,
+                    &[(b"name", def.name.as_bytes())],
+                    def.text.as_bytes(),
+                    def.raw.clone(),
+                );
+                if let Ok(list) = f.children_mut(n) {
+                    list.push(field);
+                }
                 report.fields_injected += 1;
             }
         }
     }
 }
 
-fn extract_audio_value_ref(inst: &Element) -> Option<String> {
-    let node = inst.child("Value").or_else(|| inst.child("DefaultValue"))?;
-    if node.kind == dbx::KIND_TEXT && !node.text.is_empty() {
-        return Some(node.text.clone());
-    }
-    if let Some(vals) = node.as_f32s()
-        && let Some(&first) = vals.first()
+/// A copy of field `c` as an array `<item>`: the same kind, value and attributes but its `name`.
+fn retag_as_item(f: &mut EditDbx, c: NodeId) -> NodeId {
+    let attrs: Vec<(Vec<u8>, Vec<u8>)> = f
+        .attributes(c)
+        .filter(|(k, _)| *k != b"name")
+        .map(|(k, v)| (k.to_vec(), v.to_vec()))
+        .collect();
+    let attr_refs: Vec<(&[u8], &[u8])> = attrs.iter().map(|(k, v)| (k.as_slice(), v.as_slice())).collect();
+    let kind = f.kind(c);
+    let text = f.text(c).map_or_else(Vec::new, <[u8]>::to_vec);
+    let raw = f.raw(c).to_vec();
+    let children = f.children(c).map(<[NodeId]>::to_vec);
+    let item = f.new_node(b"item", kind, &attr_refs, &text, raw);
+    if let Some(ch) = children
+        && let Ok(list) = f.children_mut(item)
     {
-        return Some(format!("{first}"));
+        *list = ch;
     }
-    if let Some(vals) = node.as_i32s()
-        && let Some(&first) = vals.first()
-    {
-        return Some(format!("{first}"));
+    item
+}
+
+/// The values of a 4-byte numbers element of an [`EditDbx`] as big-endian integers.
+fn edit_i32s(f: &EditDbx, n: NodeId) -> Option<Vec<i32>> {
+    if f.kind(n) != NUMBERS {
+        return None;
     }
-    None
+    let (size, vals) = numbers_of(f.raw(n))?;
+    if size != 4 {
+        return None;
+    }
+    vals.into_iter()
+        .map(|v| <[u8; 4]>::try_from(v).ok().map(i32::from_be_bytes))
+        .collect()
+}
+
+fn extract_audio_value_ref(f: &EditDbx, inst: NodeId) -> Option<String> {
+    let node = child(f, inst, "Value").or_else(|| child(f, inst, "DefaultValue"))?;
+    if let Some(text) = f.text(node).filter(|t| !t.is_empty()) {
+        return Some(s(text));
+    }
+    let (size, vals) = (f.kind(node) == NUMBERS).then(|| numbers_of(f.raw(node))).flatten()?;
+    let first = <[u8; 4]>::try_from(*vals.first()?).ok().filter(|_| size == 4)?;
+    // a 4-byte value read as a float first, as the reference upgrader did
+    Some(format!("{}", f32::from_be_bytes(first)))
 }
 
 fn clear_dangling_refs(
-    elem: &mut Element,
+    f: &mut EditDbx,
+    n: NodeId,
     dropped_guids: &BTreeSet<String>,
     lowered_audio_values: &BTreeMap<String, String>,
     report: &mut DbxUpgradeReport,
 ) {
-    let mut lowered_val: Option<String> = None;
-    for (k, v) in &mut elem.attributes {
-        if k == "ref" && dropped_guids.contains(v.as_str()) {
-            if let Some(val) = lowered_audio_values.get(v.as_str()) {
-                lowered_val = Some(val.clone());
+    if let Some(r) = attr(f, n, "ref")
+        && dropped_guids.contains(&r)
+    {
+        let lowered_val = lowered_audio_values.get(&r).cloned();
+        set_attr(f, n, "ref", "null");
+        report.dangling_refs_cleared += 1;
+        if let Some(val) = lowered_val {
+            if f.text(n).is_some_and(<[u8]>::is_empty) {
+                set_text(f, n, &val);
+            } else if attr(f, n, "loweredValue").is_none() {
+                set_attr(f, n, "loweredValue", &val);
             }
-            "null".clone_into(v);
-            report.dangling_refs_cleared += 1;
+            report.audio_value_refs_lowered += 1;
         }
     }
-    if let Some(val) = lowered_val {
-        if elem.kind == dbx::KIND_TEXT && elem.text.is_empty() {
-            elem.text = val;
-        } else if elem.attr("loweredValue").is_none() {
-            elem.attributes.push(("loweredValue".into(), val));
-        }
-        report.audio_value_refs_lowered += 1;
-    }
-    for child in &mut elem.children {
-        clear_dangling_refs(child, dropped_guids, lowered_audio_values, report);
+    for c in kids(f, n) {
+        clear_dangling_refs(f, c, dropped_guids, lowered_audio_values, report);
     }
     // Prune pure `<item ref="null"/>` entries inside `<array>` containers so Frostbite 1.5
     // never receives raw NULL pointers inside `Objects` / `Components` / `Blueprints` vectors.
-    if elem.tag == "array" {
-        elem.children.retain(|child| {
-            !(child.tag == "item"
-                && child.children.is_empty()
-                && child.text.is_empty()
-                && child.attr("ref") == Some("null"))
-        });
+    if f.tag(n) == b"array" {
+        let children = kids(f, n);
+        let keep: Vec<NodeId> = children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                !(f.tag(c) == b"item"
+                    && f.children(c).is_none_or(<[NodeId]>::is_empty)
+                    && f.text(c).is_none_or(<[u8]>::is_empty)
+                    && f.attr(c, b"ref") == Some(b"null".as_slice()))
+            })
+            .collect();
+        if keep.len() != children.len()
+            && let Ok(list) = f.children_mut(n)
+        {
+            *list = keep;
+        }
     }
 }
 
 /// Builds a binary Frostbite 1.5 `GameSharedResources.PathdataSectorOffsets` DBX partition
 /// (`Levels/<level>/Precomputed/<layer>/SectorOffsets.dbx`) so `BFBC2Game.exe` (`0x00F20A33`)
 /// discovers and opens the upgraded Kynogon HPD v2 `PathData.hpd` file for BFBC1 SP levels.
+///
+/// `XOffset` and `ZOffset` are 4-byte integers, as in DICE's own `SectorOffsets.dbx` files (round XM3: they were
+/// written as texts before).
 #[must_use]
 pub fn build_sector_offsets_dbx(level_name: &str, layer: &str, x_offset: i32, z_offset: i32) -> Vec<u8> {
     // Deterministic FNV-1a-derived UUIDs from (level_name, layer)
@@ -435,43 +524,41 @@ pub fn build_sector_offsets_dbx(level_name: &str, layer: &str, x_offset: i32, z_
     let inst_guid = make_guid(0x494E_5354_0002);
     let asset_name = format!("Levels/{level_name}/precomputed/{layer}/SectorOffsets");
 
-    let field = |name: &str, text: String| Element {
-        tag: "field".into(),
-        kind: dbx::KIND_TEXT,
-        attributes: vec![("name".into(), name.into())],
-        text,
-        raw: Vec::new(),
-        children: Vec::new(),
-    };
-    let root = Element {
-        tag: "partition".into(),
-        kind: dbx::KIND_CONTAINER,
-        attributes: vec![
-            ("guid".into(), part_guid),
-            ("primaryInstance".into(), inst_guid.clone()),
-            ("exportMode".into(), "All".into()),
+    let mut file = DbxFile::default();
+    let fields = vec![
+        Element::text(&mut file, "field", &[("name", "Name")], &asset_name),
+        Element::text(
+            &mut file,
+            "field",
+            &[("name", "MemoryReportGroup")],
+            "MemoryReportGroup_default",
+        ),
+        Element::numbers(&mut file, "field", &[("name", "XOffset")], 4, &x_offset.to_be_bytes()),
+        Element::numbers(&mut file, "field", &[("name", "ZOffset")], 4, &z_offset.to_be_bytes()),
+    ];
+    let inst = Element::container(
+        &mut file,
+        "instance",
+        &[
+            ("guid", &inst_guid),
+            ("type", "GameSharedResources.PathdataSectorOffsets"),
+            ("id", "SectorOffsets"),
         ],
-        text: String::new(),
-        raw: Vec::new(),
-        children: vec![Element {
-            tag: "instance".into(),
-            kind: dbx::KIND_CONTAINER,
-            attributes: vec![
-                ("guid".into(), inst_guid),
-                ("type".into(), "GameSharedResources.PathdataSectorOffsets".into()),
-                ("id".into(), "SectorOffsets".into()),
-            ],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                field("Name", asset_name),
-                field("MemoryReportGroup", "MemoryReportGroup_default".into()),
-                field("XOffset", x_offset.to_string()),
-                field("ZOffset", z_offset.to_string()),
-            ],
-        }],
-    };
-    DbxFile { roots: vec![root] }.to_bytes()
+        fields,
+    );
+    let part = Element::container(
+        &mut file,
+        "partition",
+        &[
+            ("guid", &part_guid),
+            ("primaryInstance", &inst_guid),
+            ("exportMode", "All"),
+        ],
+        vec![inst],
+    );
+    file.roots.push(part);
+    // a tree of four fields: nothing in it can fail to write
+    dbx::write(&file).unwrap_or_default()
 }
 
 fn normalize_ref_string(s: &mut String) -> bool {

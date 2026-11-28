@@ -16,7 +16,7 @@ use std::path::Path;
 use x360_containers::stfs::Package;
 
 use crate::apt;
-use crate::fbrb::{FbrbArchive, FbrbEntry, FbrbError};
+use crate::fbrb::{Bundle, BundleEntry, FbrbError, PackError};
 use crate::texture;
 use crate::wavport;
 
@@ -32,9 +32,12 @@ pub enum MenuPortError {
     /// Target `mainmenu-00.fbrb` was not found inside the STFS container.
     #[error("mainmenu-00.fbrb not found inside STFS package")]
     MissingMainMenu,
-    /// Failed to parse or write `FbRB`.
+    /// Failed to parse an `FbRB` bundle.
     #[error("FbRB error: {0}")]
     Fbrb(#[from] FbrbError),
+    /// Failed to pack an `FbRB` bundle.
+    #[error("FbRB pack error: {0}")]
+    Pack(#[from] PackError),
     /// Failed to convert an APT `SwfMovie`.
     #[error("APT conversion error in '{0}': {1}")]
     Apt(String, apt::AptError),
@@ -110,83 +113,61 @@ pub fn convert_bf1943_mainmenu(stfs_path: &Path, out_path: &Path) -> Result<Menu
         mm_entry.consecutive,
         u64::from(mm_entry.size),
     )?;
-    let src_arc = FbrbArchive::parse(&raw_fbrb)?;
+    let src_arc = Bundle::parse(&raw_fbrb)?;
     let mut out_entries = Vec::with_capacity(src_arc.entries.len());
     let mut report = MenuPortReport::default();
 
     for entry in src_arc.entries {
-        let new_path = replace_xenon_in_path(&entry.path);
-        match entry.ext.as_str() {
+        let new_path = replace_xenon_in_path(&entry.name);
+        match entry.type_name.as_str() {
             "SwfMovie" => {
                 let mut converted =
-                    apt::convert_bigf_be_to_le(&entry.data).map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
-                if entry.path.eq_ignore_ascii_case("Menu/main_nav.res") {
+                    apt::convert_bigf_be_to_le(&entry.data).map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
+                if entry.name.eq_ignore_ascii_case("Menu/main_nav.res") {
                     let mut patcher = apt::AptPatcher::from_bigf_le(&converted)
-                        .map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
                     patcher
                         .patch_bf1943_main_nav_entry()
-                        .map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
-                    converted = patcher.into_bigf();
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
+                    converted = patcher
+                        .into_bigf()
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
                 }
                 report.swf_converted += 1;
-                out_entries.push(FbrbEntry {
-                    path: new_path,
-                    ext: entry.ext,
-                    flags: entry.flags,
-                    data: converted,
-                });
+                out_entries.push(BundleEntry::new(new_path, entry.type_name, converted).with_flags(entry.flags));
             }
             "XenonTexture" => {
                 let converted =
-                    texture::convert(&entry.data).map_err(|e| MenuPortError::Texture(entry.path.clone(), e))?;
+                    texture::convert(&entry.data).map_err(|e| MenuPortError::Texture(entry.name.clone(), e))?;
                 report.textures_converted += 1;
-                out_entries.push(FbrbEntry {
-                    path: new_path,
-                    ext: "ITexture".to_owned(),
-                    flags: entry.flags,
-                    data: converted,
-                });
+                out_entries.push(BundleEntry::new(new_path, "ITexture".to_owned(), converted).with_flags(entry.flags));
             }
             "Wave" => {
                 if let Some(pc_wave) = wavport::convert(&entry.data, "bf1943", &[None, None, None], 0) {
                     report.waves_converted += 1;
-                    out_entries.push(FbrbEntry {
-                        path: new_path,
-                        ext: entry.ext,
-                        flags: entry.flags,
-                        data: pc_wave,
-                    });
+                    out_entries.push(BundleEntry::new(new_path, entry.type_name, pc_wave).with_flags(entry.flags));
                 } else {
                     report.waves_passthrough += 1;
-                    out_entries.push(FbrbEntry {
-                        path: new_path,
-                        ext: entry.ext,
-                        flags: entry.flags,
-                        data: entry.data,
-                    });
+                    out_entries.push(BundleEntry::new(new_path, entry.type_name, entry.data).with_flags(entry.flags));
                 }
             }
             _ => {
                 let (rewritten, changed) = rewrite_dbx_xenon_to_win32(&entry.data);
-                if changed || new_path != entry.path {
+                if changed || new_path != entry.name {
                     report.dbx_rewritten += 1;
                 }
-                out_entries.push(FbrbEntry {
-                    path: new_path,
-                    ext: entry.ext,
-                    flags: entry.flags,
-                    data: rewritten,
-                });
+                out_entries.push(BundleEntry::new(new_path, entry.type_name, rewritten).with_flags(entry.flags));
             }
         }
     }
 
     report.total_entries = out_entries.len();
-    let out_arc = FbrbArchive {
+    let out_arc = Bundle {
         version: src_arc.version,
+        layout: src_arc.layout,
         entries: out_entries,
     };
-    let bytes = out_arc.to_bytes(true)?;
+    let bytes = out_arc.to_bytes_zipped(true)?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -240,7 +221,7 @@ pub fn merge_bf1943_into_pc_mainmenu(
     out_path: &Path,
 ) -> Result<MenuPortReport, MenuPortError> {
     let pc_raw = fs::read(pc_base_mainmenu)?;
-    let pc_arc = FbrbArchive::parse(&pc_raw)?;
+    let pc_arc = Bundle::parse(&pc_raw)?;
 
     let file = File::open(stfs_path)?;
     let mut pkg = Package::open(BufReader::new(file))?;
@@ -257,82 +238,59 @@ pub fn merge_bf1943_into_pc_mainmenu(
         mm_entry.consecutive,
         u64::from(mm_entry.size),
     )?;
-    let src_arc = FbrbArchive::parse(&raw_fbrb)?;
+    let src_arc = Bundle::parse(&raw_fbrb)?;
 
     let mut report = MenuPortReport::default();
-    let mut overlay: BTreeMap<(String, String), FbrbEntry> = BTreeMap::new();
+    let mut overlay: BTreeMap<(String, String), BundleEntry> = BTreeMap::new();
 
     for entry in src_arc.entries {
-        if !is_bf1943_ui_overlay_entry(&entry.path, &entry.ext) {
+        if !is_bf1943_ui_overlay_entry(&entry.name, &entry.type_name) {
             continue;
         }
-        let new_path = replace_xenon_in_path(&entry.path);
-        let converted_entry = match entry.ext.as_str() {
+        let new_path = replace_xenon_in_path(&entry.name);
+        let converted_entry = match entry.type_name.as_str() {
             "SwfMovie" => {
                 let mut converted =
-                    apt::convert_bigf_be_to_le(&entry.data).map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
-                if entry.path.eq_ignore_ascii_case("Menu/main_nav.res") {
+                    apt::convert_bigf_be_to_le(&entry.data).map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
+                if entry.name.eq_ignore_ascii_case("Menu/main_nav.res") {
                     let mut patcher = apt::AptPatcher::from_bigf_le(&converted)
-                        .map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
                     patcher
                         .patch_bf1943_main_nav_entry()
-                        .map_err(|e| MenuPortError::Apt(entry.path.clone(), e))?;
-                    converted = patcher.into_bigf();
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
+                    converted = patcher
+                        .into_bigf()
+                        .map_err(|e| MenuPortError::Apt(entry.name.clone(), e))?;
                 }
                 report.swf_converted += 1;
-                FbrbEntry {
-                    path: new_path,
-                    ext: entry.ext,
-                    flags: entry.flags,
-                    data: converted,
-                }
+                BundleEntry::new(new_path, entry.type_name, converted).with_flags(entry.flags)
             }
             "XenonTexture" => {
                 let converted =
-                    texture::convert(&entry.data).map_err(|e| MenuPortError::Texture(entry.path.clone(), e))?;
+                    texture::convert(&entry.data).map_err(|e| MenuPortError::Texture(entry.name.clone(), e))?;
                 report.textures_converted += 1;
-                FbrbEntry {
-                    path: new_path,
-                    ext: "ITexture".to_owned(),
-                    flags: entry.flags,
-                    data: converted,
-                }
+                BundleEntry::new(new_path, "ITexture".to_owned(), converted).with_flags(entry.flags)
             }
             "Wave" => {
                 if let Some(pc_wave) = wavport::convert(&entry.data, "bf1943", &[None, None, None], 0) {
                     report.waves_converted += 1;
-                    FbrbEntry {
-                        path: new_path,
-                        ext: entry.ext,
-                        flags: entry.flags,
-                        data: pc_wave,
-                    }
+                    BundleEntry::new(new_path, entry.type_name, pc_wave).with_flags(entry.flags)
                 } else {
                     report.waves_passthrough += 1;
-                    FbrbEntry {
-                        path: new_path,
-                        ext: entry.ext,
-                        flags: entry.flags,
-                        data: entry.data,
-                    }
+                    BundleEntry::new(new_path, entry.type_name, entry.data).with_flags(entry.flags)
                 }
             }
             _ => {
                 let (rewritten, changed) = rewrite_dbx_xenon_to_win32(&entry.data);
-                if changed || new_path != entry.path {
+                if changed || new_path != entry.name {
                     report.dbx_rewritten += 1;
                 }
-                FbrbEntry {
-                    path: new_path,
-                    ext: entry.ext,
-                    flags: entry.flags,
-                    data: rewritten,
-                }
+                BundleEntry::new(new_path, entry.type_name, rewritten).with_flags(entry.flags)
             }
         };
         let key = (
-            converted_entry.path.to_ascii_lowercase(),
-            converted_entry.ext.to_ascii_lowercase(),
+            converted_entry.name.to_ascii_lowercase(),
+            converted_entry.type_name.to_ascii_lowercase(),
         );
         overlay.insert(key, converted_entry);
     }
@@ -340,13 +298,13 @@ pub fn merge_bf1943_into_pc_mainmenu(
     let mut merged = Vec::with_capacity(pc_arc.entries.len() + overlay.len());
     for base_entry in pc_arc.entries {
         let key = (
-            base_entry.path.to_ascii_lowercase(),
-            base_entry.ext.to_ascii_lowercase(),
+            base_entry.name.to_ascii_lowercase(),
+            base_entry.type_name.to_ascii_lowercase(),
         );
         // Preserve BFBC2 PC's SwfMovie .dbx GUIDs (main_root.dbx, main_nav.dbx, main_popups.dbx, etc.)
         // so PC menuconfig.dbx resolves them, while replacing their .res SwfMovie payloads and
         // replacing texture atlas .dbx / atlas_meta.dbx with BF1943's.
-        let keep_pc_dbx = base_entry.ext == "<non-resource>" && !key.0.contains("_textures_win32/");
+        let keep_pc_dbx = base_entry.type_name == "<non-resource>" && !key.0.contains("_textures_win32/");
         if let Some(repl) = overlay.remove(&key) {
             if keep_pc_dbx {
                 merged.push(base_entry);
@@ -362,11 +320,12 @@ pub fn merge_bf1943_into_pc_mainmenu(
     }
 
     report.total_entries = merged.len();
-    let out_arc = FbrbArchive {
+    let out_arc = Bundle {
         version: pc_arc.version,
+        layout: pc_arc.layout,
         entries: merged,
     };
-    let bytes = out_arc.to_bytes(true)?;
+    let bytes = out_arc.to_bytes_zipped(true)?;
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)?;
     }

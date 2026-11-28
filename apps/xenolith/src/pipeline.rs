@@ -203,8 +203,10 @@ pub struct Inspection {
     pub suggested: Option<JobKind>,
 }
 
-/// Encodes interleaved 16-bit PCM samples as a standard 44-byte RIFF WAVE file.
+/// Encodes interleaved 16-bit PCM samples as a standard 44-byte RIFF WAVE file. Only the XMA2 jobs write one, so a
+/// build without the `xma` feature leaves it out (it would be dead code there).
 #[must_use]
+#[cfg(any(feature = "xma", test))]
 pub fn encode_wav_pcm16(samples: &[i16], channels: u16, sample_rate: u32) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
     let byte_rate = sample_rate * u32::from(channels) * 2;
@@ -378,14 +380,14 @@ pub fn inspect_file(path: &Path, engine: EngineProfile) -> Result<Inspection, St
     #[cfg(feature = "frostbite")]
     if engine == EngineProfile::Frostbite
         && data.starts_with(b"FbRB")
-        && let Ok(arc) = x360_frostbite::fbrb::FbrbArchive::parse(&data)
+        && let Ok(arc) = x360_frostbite::fbrb::Bundle::parse(&data)
     {
         fields.push(("Entries".into(), arc.entries.len().to_string()));
         let preview = arc
             .entries
             .iter()
             .take(80)
-            .map(|e| format!("[{}] {} ({} bytes)", e.ext, e.path, e.data.len()))
+            .map(|e| format!("[{}] {} ({} bytes)", e.type_name, e.name, e.data.len()))
             .collect::<Vec<_>>()
             .join("\n");
         return Ok(Inspection {
@@ -406,10 +408,10 @@ pub fn inspect_file(path: &Path, engine: EngineProfile) -> Result<Inspection, St
     {
         let inst_count = dbx_file.instances().count();
         fields.push(("Instances".into(), inst_count.to_string()));
-        if let Some(guid) = dbx_file.partition().and_then(|p| p.attr("guid")) {
+        if let Some(guid) = dbx_file.partition().and_then(|p| dbx_file.attr(p, "guid")) {
             fields.push(("Partition GUID".into(), guid.to_owned()));
         }
-        let xml = dbx_file.to_xml();
+        let xml = x360_frostbite::dbx::to_xml(&data).unwrap_or_default();
         let preview: String = xml.chars().take(16_384).collect();
         return Ok(Inspection {
             path: path.to_path_buf(),
@@ -639,9 +641,8 @@ pub fn run_job(input: &Path, kind: &JobKind, out_dir: &Path) -> Result<(PathBuf,
         #[cfg(feature = "frostbite")]
         JobKind::FrostbiteTexture => x360_frostbite::texture::convert(&raw).map_err(|e| e.to_string())?,
         #[cfg(feature = "frostbite")]
-        JobKind::FrostbiteDbxToXml => x360_frostbite::dbx::parse(&raw)
+        JobKind::FrostbiteDbxToXml => x360_frostbite::dbx::to_xml(&raw)
             .map_err(|e| e.to_string())?
-            .to_xml()
             .into_bytes(),
         #[cfg(feature = "frostbite")]
         JobKind::Bfbc1DbxUpgradeToFb15 => {
@@ -652,15 +653,15 @@ pub fn run_job(input: &Path, kind: &JobKind, out_dir: &Path) -> Result<(PathBuf,
         }
         #[cfg(feature = "frostbite")]
         JobKind::FrostbiteFbrbUnpack => {
-            let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| e.to_string())?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
             let stem = input.file_stem().and_then(|s| s.to_str()).unwrap_or("archive");
             let dest = out_dir.join(format!("{stem}_unpacked"));
             let mut total = 0usize;
             for entry in &arc.entries {
-                if entry.data.is_empty() || entry.path.contains("..") {
+                if entry.data.is_empty() || entry.name.contains("..") {
                     continue;
                 }
-                let p = dest.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let p = dest.join(entry.name.replace('/', std::path::MAIN_SEPARATOR_STR));
                 if let Some(parent) = p.parent() {
                     fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
                 }

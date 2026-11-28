@@ -1,7 +1,7 @@
 //! Pure-Rust exporter for Battlefield 1943 Xbox 360 menu visual (RGBA PNG) and audio (PCM16 WAV)
 //! assets directly from the user's Xbox 360 STFS package.
 //!
-//! Uses [`x360_containers::stfs::Package`], [`crate::fbrb::FbrbArchive`], [`crate::texture::convert`],
+//! Uses [`x360_containers::stfs::Package`], [`crate::fbrb::Bundle`], [`crate::texture::convert`],
 //! and [`crate::wavport::decode`] with zero external image/audio crates.
 
 use std::fs::{self, File};
@@ -12,7 +12,7 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use x360_containers::stfs::Package;
 
-use crate::fbrb::{FbrbArchive, FbrbError};
+use crate::fbrb::{Bundle, FbrbError};
 use crate::texture;
 use crate::wavport;
 
@@ -75,13 +75,12 @@ pub fn parse_dbx_font_glyphs(data: &[u8]) -> Vec<FontGlyph> {
     };
     let mut out = Vec::new();
     for inst in file.instances() {
-        if inst.attr("type") != Some("UI.UIFontGlyph") {
+        if file.attr(inst, "type") != Some("UI.UIFontGlyph") {
             continue;
         }
         let field_i32 = |name: &str| -> i32 {
-            inst.child(name)
-                .and_then(crate::dbx::Element::as_i32s)
-                .and_then(|v| v.first().copied())
+            file.child(inst, name)
+                .and_then(crate::dbxvalues::first_i32)
                 .unwrap_or(0)
         };
         let code = field_i32("Glyph") as u32;
@@ -110,13 +109,12 @@ pub fn parse_dbx_font_kerning(data: &[u8]) -> Vec<(u32, u32, i32)> {
     };
     let mut out = Vec::new();
     for inst in file.instances() {
-        if inst.attr("type") != Some("UI.UIFontGlyphKerning") {
+        if file.attr(inst, "type") != Some("UI.UIFontGlyphKerning") {
             continue;
         }
         let field_i32 = |name: &str| -> i32 {
-            inst.child(name)
-                .and_then(crate::dbx::Element::as_i32s)
-                .and_then(|v| v.first().copied())
+            file.child(inst, name)
+                .and_then(crate::dbxvalues::first_i32)
                 .unwrap_or(0)
         };
         let first = field_i32("First") as u32;
@@ -521,12 +519,12 @@ pub fn export_bf1943_menu_assets(
         mm.consecutive,
         u64::from(mm.size),
     )?;
-    let arc = FbrbArchive::parse(&raw_fbrb)?;
+    let arc = Bundle::parse(&raw_fbrb)?;
     let mut report = ExportReport::default();
 
     for entry in &arc.entries {
-        let lower = entry.path.to_ascii_lowercase();
-        if entry.ext == "XenonTexture" {
+        let lower = entry.name.to_ascii_lowercase();
+        if entry.type_name == "XenonTexture" {
             let out_name = if lower == "menu/menu_shared_images_textures_xenon/atlas0.res" {
                 Some("menu_shared_images_atlas0.png".to_owned())
             } else if lower == "menu/shared_images_textures_xenon/atlas0.res" {
@@ -629,7 +627,7 @@ pub fn export_bf1943_menu_assets(
                     }
                 }
             }
-        } else if entry.ext == "Wave" {
+        } else if entry.type_name == "Wave" {
             let wav_name = match lower.as_str() {
                 "sound/beach_sfx/ui/bsfx_ui_fetick_01_wave.res" => Some("ui_tick.wav"),
                 "sound/beach_sfx/ui/bsfx_ui_fescroll_01_wave.res" => Some("ui_scroll.wav"),
@@ -658,7 +656,7 @@ pub fn export_bf1943_menu_assets(
             ov.consecutive,
             u64::from(ov.size),
         )
-        && let Ok(ov_arc) = FbrbArchive::parse(&ov_raw)
+        && let Ok(ov_arc) = Bundle::parse(&ov_raw)
     {
         let fonts_dir = art_out_dir
             .parent()
@@ -679,8 +677,8 @@ pub fn export_bf1943_menu_assets(
             let tex_path = format!("output/xenon/fonts/us/{font_name}_texture.res");
             let meta_path = format!("output/xenon/fonts/us/{font_name}_meta.dbx");
             if let (Some(tex_e), Some(meta_e)) = (
-                ov_arc.entries.iter().find(|e| e.path.eq_ignore_ascii_case(&tex_path)),
-                ov_arc.entries.iter().find(|e| e.path.eq_ignore_ascii_case(&meta_path)),
+                ov_arc.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&tex_path)),
+                ov_arc.entries.iter().find(|e| e.name.eq_ignore_ascii_case(&meta_path)),
             ) && let Ok(pc_tex) = texture::convert(&tex_e.data)
                 && let Some((w, h, rgba)) = decode_itexture_rgba(&pc_tex)
             {
@@ -715,7 +713,7 @@ pub fn export_bf1943_menu_assets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbx::{DbxFile, Element, KIND_CONTAINER};
+    use crate::dbx::{DbxFile, Element};
 
     #[test]
     fn encodes_png_and_wav_headers() {
@@ -732,50 +730,39 @@ mod tests {
 
     #[test]
     fn parses_glyph_and_kerning_from_synthetic_dbx() {
-        let glyph_inst = Element {
-            tag: "instance".to_owned(),
-            kind: KIND_CONTAINER,
-            attributes: vec![
-                ("guid".to_owned(), "G1".to_owned()),
-                ("type".to_owned(), "UI.UIFontGlyph".to_owned()),
-            ],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                Element::new_i32_field("Glyph", &[65]),
-                Element::new_i32_field("X", &[10]),
-                Element::new_i32_field("Y", &[20]),
-                Element::new_i32_field("Width", &[14]),
-                Element::new_i32_field("Rows", &[18]),
-                Element::new_i32_field("MinX", &[1]),
-                Element::new_i32_field("YOffset", &[5]),
-                Element::new_i32_field("Advance", &[16]),
-            ],
-        };
-        let kern_inst = Element {
-            tag: "instance".to_owned(),
-            kind: KIND_CONTAINER,
-            attributes: vec![
-                ("guid".to_owned(), "K1".to_owned()),
-                ("type".to_owned(), "UI.UIFontGlyphKerning".to_owned()),
-            ],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                Element::new_i32_field("First", &[65]),
-                Element::new_i32_field("Second", &[86]),
-                Element::new_i32_field("Kerning", &[-2]),
-            ],
-        };
-        let part = Element {
-            tag: "partition".to_owned(),
-            kind: KIND_CONTAINER,
-            attributes: vec![("guid".to_owned(), "P1".to_owned())],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![glyph_inst, kern_inst],
-        };
-        let bytes = DbxFile { roots: vec![part] }.to_bytes();
+        let mut f = DbxFile::default();
+        let field =
+            |f: &mut DbxFile, name: &str, v: i32| Element::numbers(f, "field", &[("name", name)], 4, &v.to_be_bytes());
+        let glyph_fields = [
+            ("Glyph", 65),
+            ("X", 10),
+            ("Y", 20),
+            ("Width", 14),
+            ("Rows", 18),
+            ("MinX", 1),
+            ("YOffset", 5),
+            ("Advance", 16),
+        ]
+        .map(|(n, v)| field(&mut f, n, v))
+        .to_vec();
+        let glyph_inst = Element::container(
+            &mut f,
+            "instance",
+            &[("guid", "G1"), ("type", "UI.UIFontGlyph")],
+            glyph_fields,
+        );
+        let kern_fields = [("First", 65), ("Second", 86), ("Kerning", -2)]
+            .map(|(n, v)| field(&mut f, n, v))
+            .to_vec();
+        let kern_inst = Element::container(
+            &mut f,
+            "instance",
+            &[("guid", "K1"), ("type", "UI.UIFontGlyphKerning")],
+            kern_fields,
+        );
+        let part = Element::container(&mut f, "partition", &[("guid", "P1")], vec![glyph_inst, kern_inst]);
+        f.roots.push(part);
+        let bytes = crate::dbx::write(&f).unwrap_or_default();
 
         let glyphs = parse_dbx_font_glyphs(&bytes);
         assert_eq!(glyphs.len(), 1);

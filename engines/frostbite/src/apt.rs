@@ -43,75 +43,27 @@ fn read_le32(b: &[u8], off: usize) -> Option<u32> {
     Some(u32::from_le_bytes(a))
 }
 
-/// Unpacks a Frostbite `BIGF` archive into `(name, bytes)` pairs in original order.
+/// Unpacks a Frostbite `BIGF` archive into `(name, bytes)` pairs in index order: frostbite-core's reader
+/// ([`frostbite_core::bigf::parse`], the suite's rules: a member's data cut at the end of the file as a slice is).
 ///
 /// # Errors
-/// Returns [`AptError::InvalidBigf`] if the header or file ranges are invalid.
+/// Returns [`AptError::InvalidBigf`] if the archive is not a BIGF archive or its index is cut short.
 pub fn parse_bigf(raw: &[u8]) -> Result<Vec<(String, Vec<u8>)>, AptError> {
-    if raw.len() < 16 || raw.get(0..4) != Some(b"BIGF") {
-        return Err(AptError::InvalidBigf("missing BIGF magic"));
-    }
-    let count = read_be32(raw, 8).ok_or(AptError::InvalidBigf("truncated count"))? as usize;
-    let mut pos = 16usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let off = read_be32(raw, pos).ok_or(AptError::InvalidBigf("truncated offset"))? as usize;
-        let len = read_be32(raw, pos + 4).ok_or(AptError::InvalidBigf("truncated size"))? as usize;
-        let rest = raw.get(pos + 8..).ok_or(AptError::InvalidBigf("truncated name"))?;
-        let end = memchr::memchr(0, rest).ok_or(AptError::InvalidBigf("unterminated name"))?;
-        let name = String::from_utf8_lossy(rest.get(..end).unwrap_or_default()).into_owned();
-        pos += 8 + end + 1;
-        let data = raw
-            .get(off..off + len)
-            .ok_or(AptError::InvalidBigf("member out of bounds"))?
-            .to_vec();
-        out.push((name, data));
-    }
-    Ok(out)
+    let members = frostbite_core::bigf::parse(raw)
+        .ok_or(AptError::InvalidBigf("not a BIGF archive, or its index is cut short"))?;
+    Ok(members
+        .into_iter()
+        .map(|(name, range)| (name, raw.get(range).unwrap_or_default().to_vec()))
+        .collect())
 }
 
-/// Repacks `(name, bytes)` pairs into a 4-byte-aligned `BIGF` archive.
-#[must_use]
-pub fn write_bigf(files: &[(String, Vec<u8>)]) -> Vec<u8> {
-    let index_size: usize = files.iter().map(|(n, _)| 8 + n.len() + 1).sum();
-    let mut pos = 16 + index_size;
-    let mut offsets = Vec::with_capacity(files.len());
-    for (_, data) in files {
-        pos = (pos + 3) & !3;
-        offsets.push(pos);
-        pos += data.len();
-    }
-    let mut out = vec![0u8; pos];
-    if let Some(dst) = out.get_mut(0..4) {
-        dst.copy_from_slice(b"BIGF");
-    }
-    if let Some(dst) = out.get_mut(4..8) {
-        dst.copy_from_slice(&(pos as u32).to_le_bytes());
-    }
-    if let Some(dst) = out.get_mut(8..12) {
-        dst.copy_from_slice(&(files.len() as u32).to_be_bytes());
-    }
-    if let Some(dst) = out.get_mut(12..16) {
-        dst.copy_from_slice(&((16 + index_size) as u32).to_be_bytes());
-    }
-    let mut ip = 16usize;
-    for ((name, data), &off) in files.iter().zip(&offsets) {
-        if let Some(dst) = out.get_mut(ip..ip + 4) {
-            dst.copy_from_slice(&(off as u32).to_be_bytes());
-        }
-        if let Some(dst) = out.get_mut(ip + 4..ip + 8) {
-            dst.copy_from_slice(&(data.len() as u32).to_be_bytes());
-        }
-        let nb = name.as_bytes();
-        if let Some(dst) = out.get_mut(ip + 8..ip + 8 + nb.len()) {
-            dst.copy_from_slice(nb);
-        }
-        ip += 8 + nb.len() + 1;
-        if let Some(dst) = out.get_mut(off..off + data.len()) {
-            dst.copy_from_slice(data);
-        }
-    }
-    out
+/// Repacks `(name, bytes)` pairs into a 4-byte-aligned `BIGF` archive: frostbite-core's writer
+/// ([`frostbite_core::aptmodel::write_bigf`], the menu tools' `aptgraft.write_bigf`).
+///
+/// # Errors
+/// Returns [`AptError::InvalidBigf`] for a member name outside Latin-1.
+pub fn write_bigf(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, AptError> {
+    frostbite_core::aptmodel::write_bigf(files).map_err(|_| AptError::InvalidBigf("a member name outside Latin-1"))
 }
 
 /// Converts a big-endian `.const` file to little-endian and returns `(converted_bytes, movie_offset)`.
@@ -550,7 +502,7 @@ pub fn convert_bigf_be_to_le(raw: &[u8]) -> Result<Vec<u8>, AptError> {
             out_files.push((name, data));
         }
     }
-    Ok(write_bigf(&out_files))
+    write_bigf(&out_files)
 }
 
 /// Pure-Rust append-only patcher for a little-endian PC `SwfMovie` (`BIGF` archive).
@@ -745,8 +697,10 @@ impl AptPatcher {
     }
 
     /// Rebuilds the patched `BIGF` archive bytes.
-    #[must_use]
-    pub fn into_bigf(self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Returns [`AptError::InvalidBigf`] for a member name outside Latin-1.
+    pub fn into_bigf(self) -> Result<Vec<u8>, AptError> {
         write_bigf(&self.files)
     }
 }
@@ -866,7 +820,7 @@ mod tests {
             ("test.apt".to_owned(), b"Apt Data:99\0".to_vec()),
             ("test.const".to_owned(), b"Apt constant file\x1A\0\0".to_vec()),
         ];
-        let packed = write_bigf(&entries);
+        let packed = write_bigf(&entries).unwrap_or_default();
         assert!(packed.starts_with(b"BIGF"));
         let parsed = parse_bigf(&packed).ok();
         assert_eq!(parsed, Some(entries));
@@ -893,7 +847,7 @@ mod tests {
         c.extend_from_slice(s1);
         c.extend_from_slice(s2);
 
-        let bigf = write_bigf(&[("menu.const".into(), c)]);
+        let bigf = write_bigf(&[("menu.const".into(), c)]).unwrap_or_default();
         let rep = inspect_apt_symbols(&bigf).ok();
         assert_eq!(
             rep,
