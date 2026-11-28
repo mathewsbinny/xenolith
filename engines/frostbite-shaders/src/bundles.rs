@@ -7,8 +7,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use x360_frostbite::dbx;
-use x360_frostbite::fbrb::{FbrbArchive, FbrbEntry};
+use x360_frostbite::fbrb::{Bundle, BundleEntry};
+use x360_frostbite::{dbx, dbxedit};
 
 use crate::build::{self, Donor, Inputs, Summary};
 use crate::shaderdb::{self, is_big_endian};
@@ -30,17 +30,17 @@ pub const BF1943_KEEP_DONOR: [&str; 3] = ["rotor", "propeller", "glass"];
 ///
 /// # Errors
 /// The file does not read or is not an FBRB.
-pub fn read(path: &Path) -> Res<FbrbArchive> {
+pub fn read(path: &Path) -> Res<Bundle> {
     let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    FbrbArchive::parse(&raw).map_err(|e| format!("{}: {e}", path.display()))
+    Bundle::parse(&raw).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Writes a bundle (gzip payload, as the installs write them).
 ///
 /// # Errors
 /// The bundle does not encode or the file does not write.
-pub fn write(path: &Path, arc: &FbrbArchive) -> Res<()> {
-    let bytes = arc.to_bytes(true).map_err(|e| e.to_string())?;
+pub fn write(path: &Path, arc: &Bundle) -> Res<()> {
+    let bytes = arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("fbrb.sc1tmp");
     fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
@@ -60,15 +60,15 @@ pub struct TexIndex {
 
 impl TexIndex {
     /// Adds a bundle's textures; a name seen before keeps its first header (the level's own bundles go first).
-    pub fn add(&mut self, arc: &FbrbArchive) {
+    pub fn add(&mut self, arc: &Bundle) {
         for e in &arc.entries {
-            let (map, le) = match e.ext.as_str() {
+            let (map, le) = match e.type_name.as_str() {
                 "ITexture" => (&mut self.pc, true),
                 "XenonTexture" => (&mut self.console, false),
                 _ => continue,
             };
             if let Some(h) = TexHeader::read(&e.data, le) {
-                map.entry(strip_res(&e.path).into_bytes()).or_insert(h);
+                map.entry(strip_res(&e.name).into_bytes()).or_insert(h);
             }
         }
     }
@@ -83,9 +83,9 @@ impl Textures for TexIndex {
     }
 }
 
-fn is_shader_db(e: &FbrbEntry) -> bool {
+fn is_shader_db(e: &BundleEntry) -> bool {
     matches!(
-        e.ext.as_str(),
+        e.type_name.as_str(),
         "ShaderDatabase" | "Dx9ShaderDatabase" | "Dx10ShaderDatabase" | "Dx11ShaderDatabase"
     )
 }
@@ -116,7 +116,7 @@ pub fn cache_donors(bfbc2: &Path, cache: &Path) -> Res<()> {
         let Some(p) = stock_level(bfbc2, lv) else { continue };
         let arc = read(&p)?;
         for e in arc.entries.iter().filter(|e| is_shader_db(e)) {
-            let l = e.path.to_ascii_lowercase();
+            let l = e.name.to_ascii_lowercase();
             for dx in 9..=11 {
                 if l.ends_with(&format!("/dx{dx}_single.res")) {
                     fs::write(cache.join(format!("{lv}_dx{dx}.res")), &e.data).map_err(|e| e.to_string())?;
@@ -137,8 +137,7 @@ fn cached(cache: &Path, lv: &str, dx: u32) -> PathBuf {
 /// # Errors
 /// The existing file does not read.
 pub fn shaders_dbx(existing: &[u8], name: Option<&str>) -> Res<(Vec<u8>, String)> {
-    let parsed = dbx::parse(existing).map_err(|e| format!("shaders.dbx: {e}"))?;
-    let xml = parsed.to_xml();
+    let xml = dbx::to_xml(existing).map_err(|e| format!("shaders.dbx: {e}"))?;
     let grab = |pre: &str| {
         xml.split(pre)
             .nth(1)
@@ -164,8 +163,10 @@ pub fn shaders_dbx(existing: &[u8], name: Option<&str>) -> Res<(Vec<u8>, String)
         ));
     }
     x.push_str("\t\t</array>\n\t</instance>\n</partition>\n");
-    let built = dbx::from_xml(&x).map_err(|e| format!("shaders.dbx: {e}"))?;
-    Ok((built.to_bytes(), nm))
+    let built = dbxedit::reimport(&x, existing)
+        .map_err(|e| format!("shaders.dbx: {e}"))?
+        .0;
+    Ok((built, nm))
 }
 
 /// One renderer's database of a level or scene.
@@ -285,7 +286,7 @@ pub fn bfbc1_level(
         .iter()
         .filter(|e| is_shader_db(e) && is_big_endian(&e.data))
         .filter_map(|e| {
-            e.path
+            e.name
                 .to_ascii_lowercase()
                 .strip_suffix("/shaders/single.res")
                 .map(|p| (p.to_owned(), e.data.clone()))
@@ -314,13 +315,13 @@ pub fn bfbc1_level(
     }
     tex.add(&xa);
     drop(xa);
-    let mut new: Vec<FbrbEntry> = Vec::new();
+    let mut new: Vec<BundleEntry> = Vec::new();
     let mut dbx_new: Vec<(usize, Vec<u8>)> = Vec::new();
     for (prefix, xenon) in &dbs {
         let key = pa
             .entries
             .iter()
-            .position(|e| e.path.eq_ignore_ascii_case(&format!("{prefix}/shaders.dbx")))
+            .position(|e| e.name.eq_ignore_ascii_case(&format!("{prefix}/shaders.dbx")))
             .ok_or_else(|| format!("no {prefix}/shaders.dbx in the PC level"))?;
         let (dbx_bytes, name) = shaders_dbx(&pa.entries[key].data, None)?;
         let scene: Option<BTreeSet<Vec<u8>>> = (prefix != &level_prefix).then(|| {
@@ -333,12 +334,10 @@ pub fn bfbc1_level(
             for f in failures(&s) {
                 log(&format!("  {f}"));
             }
-            new.push(FbrbEntry {
-                path: format!("{name}/Dx{dx}_Single.res"),
-                ext: format!("Dx{dx}ShaderDatabase"),
-                flags: pa.entries[key].flags,
-                data: b,
-            });
+            new.push(
+                BundleEntry::new(format!("{name}/Dx{dx}_Single.res"), format!("Dx{dx}ShaderDatabase"), b)
+                    .with_flags(pa.entries[key].flags),
+            );
         }
         dbx_new.push((key, dbx_bytes));
     }
@@ -346,7 +345,7 @@ pub fn bfbc1_level(
         pa.entries[k].data = v;
     }
     pa.entries
-        .retain(|e| !is_shader_db(e) && !matches!(e.ext.as_str(), "XenonVertexShader" | "XenonPixelShader"));
+        .retain(|e| !is_shader_db(e) && !matches!(e.type_name.as_str(), "XenonVertexShader" | "XenonPixelShader"));
     pa.entries.extend(new);
     write(out, &pa)
 }
@@ -378,7 +377,7 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
         .iter()
         .filter(|e| is_shader_db(e) && is_big_endian(&e.data))
         .filter_map(|e| {
-            let l = e.path.to_ascii_lowercase();
+            let l = e.name.to_ascii_lowercase();
             let stem = l
                 .strip_prefix("scenes/ui/gunrack/")?
                 .strip_suffix("/shaders/single.res")?;
@@ -403,18 +402,17 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
                 .entries
                 .iter()
                 .position(|e| {
-                    e.path
+                    e.name
                         .eq_ignore_ascii_case(&format!("scenes/ui/gunrack/{stem}/shaders.dbx"))
                 })
                 .ok_or_else(|| format!("{stem}: no shaders.dbx in the PC bundle"))?;
             let (db_bytes, name) = shaders_dbx(&pa.entries[key].data, None)?;
             dbx_new.insert(key, db_bytes);
-            new.push(FbrbEntry {
-                path: format!("{name}/Dx{dx}_Single.res"),
-                ext: format!("Dx{dx}ShaderDatabase"),
-                flags: 0x0001_0000,
-                data: b,
-            });
+            new.push(BundleEntry::new(
+                format!("{name}/Dx{dx}_Single.res"),
+                format!("Dx{dx}ShaderDatabase"),
+                b,
+            ));
         }
     }
     for (k, v) in dbx_new {
@@ -444,7 +442,7 @@ pub fn bf1943_level(
         .entries
         .iter()
         .find(|e| {
-            is_shader_db(e) && e.path.to_ascii_lowercase().ends_with("/shaders/single.res") && is_big_endian(&e.data)
+            is_shader_db(e) && e.name.to_ascii_lowercase().ends_with("/shaders/single.res") && is_big_endian(&e.data)
         })
         .map(|e| e.data.clone())
         .ok_or("no Xbox shaders/single.res in the BF1943 level")?;
@@ -462,7 +460,7 @@ pub fn bf1943_level(
         let Some(i) = pa
             .entries
             .iter()
-            .position(|e| e.ext == format!("Dx{dx}ShaderDatabase") && !is_big_endian(&e.data))
+            .position(|e| e.type_name == format!("Dx{dx}ShaderDatabase") && !is_big_endian(&e.data))
         else {
             return Err(format!("no Dx{dx} database in {}", pc.display()));
         };

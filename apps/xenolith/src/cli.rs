@@ -370,7 +370,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             for f in &files {
                 let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
-                let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
+                let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
                 drop(raw);
                 if cmd == "shader-inventory" {
                     for l in x360_frostbite_shaders::coverage::inventory(&arc)? {
@@ -414,9 +414,9 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let inp = args.get(1).ok_or("usage: xenolith shaderdb-stats <bundle|db> [dx]")?;
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
             if raw.starts_with(b"FbRB") {
-                let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| e.to_string())?;
+                let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
                 for e in &arc.entries {
-                    let dx = match e.ext.as_str() {
+                    let dx = match e.type_name.as_str() {
                         "Dx9ShaderDatabase" if !x360_frostbite_shaders::shaderdb::is_big_endian(&e.data) => 9,
                         "Dx10ShaderDatabase" => 10,
                         "Dx11ShaderDatabase" => 11,
@@ -430,7 +430,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     } else {
                         format!("Dx{dx}")
                     };
-                    outln(&format!("{} [{what}] {line}", e.path));
+                    outln(&format!("{} [{what}] {line}", e.name));
                 }
             } else {
                 let dx: u32 = args.get(2).and_then(|d| d.parse().ok()).unwrap_or(9);

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use x360_frostbite::dbx;
-use x360_frostbite::fbrb::{FbrbArchive, FbrbEntry};
+use x360_frostbite::fbrb::{Bundle, BundleEntry};
 
 use crate::shaderdb::{self, is_big_endian};
 
@@ -14,9 +14,9 @@ fn strip_res(p: &str) -> String {
     l.strip_suffix(".res").map(str::to_owned).unwrap_or(l)
 }
 
-fn is_mesh_set(e: &FbrbEntry) -> bool {
+fn is_mesh_set(e: &BundleEntry) -> bool {
     matches!(
-        e.ext.as_str(),
+        e.type_name.as_str(),
         "RigidMeshSet" | "SkinnedMeshSet" | "CompositeMeshSet" | "TreeMeshSet"
     )
 }
@@ -74,14 +74,13 @@ pub fn group(name: &str, mesh: &str, shader: &str) -> &'static str {
 
 /// The render-path groups of every `shaders.dbx` in the bundle: (group name lower, path).
 #[must_use]
-pub fn routes(arc: &FbrbArchive) -> Vec<(String, String)> {
+pub fn routes(arc: &Bundle) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for e in &arc.entries {
-        if !e.path.to_ascii_lowercase().ends_with("shaders.dbx") {
+        if !e.name.to_ascii_lowercase().ends_with("shaders.dbx") {
             continue;
         }
-        let Ok(d) = dbx::parse(&e.data) else { continue };
-        let xml = d.to_xml();
+        let Ok(xml) = dbx::to_xml(&e.data) else { continue };
         for c in xml.split("<complex>").skip(1) {
             let f = |k: &str| {
                 c.split(&format!("<field name=\"{k}\">"))
@@ -107,14 +106,11 @@ pub type Table = BTreeMap<&'static str, BTreeMap<&'static str, usize>>;
 /// # Errors
 /// A database that does not read.
 #[allow(clippy::too_many_lines)]
-pub fn coverage(
-    arc: &FbrbArchive,
-    stock: &HashSet<String>,
-) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
+pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
     for e in arc.entries.iter().filter(|e| is_mesh_set(e)) {
-        let m = strip_res(&e.path);
+        let m = strip_res(&e.name);
         if stock.contains(&m) {
             twins += 1;
         } else {
@@ -127,11 +123,11 @@ pub fn coverage(
     for dx in [9u32, 10, 11] {
         let want = format!("ShaderRenderPath_Dx{dx}");
         let ext = format!("Dx{dx}ShaderDatabase");
-        let routed: Vec<&FbrbEntry> = arc
+        let routed: Vec<&BundleEntry> = arc
             .entries
             .iter()
-            .filter(|e| e.ext == ext && !is_big_endian(&e.data))
-            .filter(|e| routes.iter().any(|(n, p)| *p == want && strip_res(&e.path) == *n))
+            .filter(|e| e.type_name == ext && !is_big_endian(&e.data))
+            .filter(|e| routes.iter().any(|(n, p)| *p == want && strip_res(&e.name) == *n))
             .collect();
         let mut table: Table = BTreeMap::new();
         if routed.is_empty() {
@@ -144,7 +140,7 @@ pub fn coverage(
         let mut covered: HashSet<String> = HashSet::new();
         for e in &routed {
             let db = shaderdb::parse(&e.data, if dx == 9 { 9 } else { 10 }, false)
-                .map_err(|x| format!("{}: {x}", e.path))?;
+                .map_err(|x| format!("{}: {x}", e.name))?;
             let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
             let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
             let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
@@ -193,11 +189,11 @@ pub fn coverage(
 
 /// The mesh-set names (lower, no `.res`) of a bundle: the stock list [`coverage`] leaves out as twins.
 #[must_use]
-pub fn mesh_names(arc: &FbrbArchive) -> Vec<String> {
+pub fn mesh_names(arc: &Bundle) -> Vec<String> {
     arc.entries
         .iter()
         .filter(|e| is_mesh_set(e))
-        .map(|e| strip_res(&e.path))
+        .map(|e| strip_res(&e.name))
         .collect()
 }
 
@@ -207,19 +203,23 @@ pub fn mesh_names(arc: &FbrbArchive) -> Vec<String> {
 ///
 /// # Errors
 /// A database that does not read.
-pub fn inventory(arc: &FbrbArchive) -> Result<Vec<String>, String> {
+pub fn inventory(arc: &Bundle) -> Result<Vec<String>, String> {
     let routes = routes(arc);
     let mut out = Vec::new();
     for dx in [9u32, 10, 11] {
         let want = format!("ShaderRenderPath_Dx{dx}");
         let ext = format!("Dx{dx}ShaderDatabase");
-        for e in arc.entries.iter().filter(|e| e.ext == ext && !is_big_endian(&e.data)) {
-            let coll = strip_res(&e.path);
+        for e in arc
+            .entries
+            .iter()
+            .filter(|e| e.type_name == ext && !is_big_endian(&e.data))
+        {
+            let coll = strip_res(&e.name);
             if !routes.iter().any(|(n, p)| *p == want && *n == coll) {
                 continue;
             }
             let db = shaderdb::parse(&e.data, if dx == 9 { 9 } else { 10 }, false)
-                .map_err(|x| format!("{}: {x}", e.path))?;
+                .map_err(|x| format!("{}: {x}", e.name))?;
             let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
             let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
             let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
@@ -255,12 +255,12 @@ pub fn inventory(arc: &FbrbArchive) -> Result<Vec<String>, String> {
 
 /// The entry names of every Xbox 360 shader database in a bundle (the source names an inventory joins against).
 #[must_use]
-pub fn xbox_entries(arc: &FbrbArchive) -> Vec<String> {
+pub fn xbox_entries(arc: &Bundle) -> Vec<String> {
     let mut out = Vec::new();
     for e in arc
         .entries
         .iter()
-        .filter(|e| e.ext.contains("ShaderDatabase") && is_big_endian(&e.data))
+        .filter(|e| e.type_name.contains("ShaderDatabase") && is_big_endian(&e.data))
     {
         if let Ok(db) = shaderdb::parse(&e.data, 9, true) {
             out.extend(db.entries.iter().map(|n| String::from_utf8_lossy(&n.name).into_owned()));
