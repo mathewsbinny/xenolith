@@ -70,9 +70,10 @@ pub struct Inputs<'x> {
     pub keep_donor: Vec<String>,
     /// Translate the soldiers with DICE's soldier layouts wired by meaning.
     pub soldier: bool,
-    /// BF1943 builds: also translate the hand-held weapons whose model is BF1943's own ([`BF1943_WEAPON_MESHES`]; off:
-    /// they keep their DICE donors, KB K26). The weapons built on DICE's BFBC2 models and the rifle grenades keep
-    /// DICE's shaders either way (not BF1943 models).
+    /// BF1943 builds (`ww2_weapon_shaders = translated`): every WW2 hand-held weapon entry, their rifle-grenade
+    /// projectiles and scope / glass parts translated too (the user's KB K26 ruling, 2026-11-28: complete, but not
+    /// the default). Off (`donor`, the default): they keep their DICE donors exactly as installed - those can aim
+    /// down sights in first person, the BF1943 weapons cannot.
     pub weapons: bool,
 }
 
@@ -95,8 +96,11 @@ pub struct Summary {
     pub parts: usize,
     /// Layouts made for source vertex formats no stock layout has.
     pub layouts_made: usize,
-    /// BF1943's soldiers and BF1943-model weapons, translated under BF1943's names for them (`match_entries`).
+    /// BF1943's soldiers (and with the weapons translated, the weapon meshes it names otherwise), translated under
+    /// BF1943's names for them (`match_entries`).
     pub matched: Report,
+    /// The WW2 hand-held weapons BF1943 names exactly (`ww2_weapon_shaders = translated`).
+    pub weapons: Report,
 }
 
 fn latin(b: &[u8]) -> String {
@@ -556,6 +560,16 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         ..Job::default()
     };
     sum.objects = translate::translate_db(w, &mut db, st, &job, inp.textures)?;
+    if inp.weapons {
+        // the weapons BF1943's database names exactly, glass and scopes included (no KEEP_DONOR for them)
+        let j = Job {
+            filters: WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect(),
+            exclude: Vec::new(),
+            keep_donor: Vec::new(),
+            ..job.clone()
+        };
+        sum.weapons = translate::translate_db(w, &mut db, st, &j, inp.textures)?;
+    }
     if !w_strips.is_empty() {
         let j = Job {
             filters: vec!["terrains/".into()],
@@ -577,7 +591,7 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         };
     }
     if inp.soldier {
-        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, &weapon_table(inp.weapons))?;
+        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, inp.weapons)?;
     }
     let bytes = shaderdb::write(&db);
     let fin = shaderdb::parse(&bytes, parse_kind(dx), false).map_err(|e| format!("result: {e}"))?;
@@ -610,13 +624,62 @@ pub const BF1943_WEAPON_MESHES: [(&str, &str); 10] = [
     ("k98_bayonet/k98_bayonet_mesh", "k98/k98_mesh"),
 ];
 
-/// The BF1943-model weapon meshes as `match_entries`' table (empty unless the weapons are translated).
-fn weapon_table(on: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
-    if !on {
-        return Vec::new();
-    }
+/// `match_entries`' weapon table: our weapon mesh -> the BF1943 mesh whose entries it draws with. The
+/// BF1943-model meshes as OPFOR lists them ([`BF1943_WEAPON_MESHES`]), then every other weapon mesh of ours that
+/// BF1943's database does not name: the BF1943 weapon mesh with the most materials in common (a third-person or
+/// variant mesh of the same weapon draws the first-person mesh's materials: `M1Garand_Mesh3p` <- `M1Garand_Mesh`).
+fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let b = "objects/weapons/handheld/beach/";
-    BF1943_WEAPON_MESHES.iter().map(|(o, t)| (format!("{b}{o}").into_bytes(), format!("{b}{t}").into_bytes())).collect()
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> =
+        BF1943_WEAPON_MESHES.iter().map(|(o, t)| (format!("{b}{o}").into_bytes(), format!("{b}{t}").into_bytes())).collect();
+    let norm = |n: &[u8]| -> Vec<u8> {
+        let l = n.to_ascii_lowercase();
+        let mut v = Vec::with_capacity(l.len());
+        let mut i = 0;
+        while i < l.len() {
+            if l[i..].starts_with(b"/shaders/") {
+                v.push(b'/');
+                i += 9;
+            } else {
+                v.push(l[i]);
+                i += 1;
+            }
+        }
+        v
+    };
+    let is_weapon = |l: &[u8]| WW2_WEAPONS.iter().any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()));
+    // BF1943's weapon materials: material -> its meshes
+    let mut by_mat: HashMap<Vec<u8>, BTreeSet<Vec<u8>>> = HashMap::new();
+    let mut w_meshes: HashSet<Vec<u8>> = HashSet::new();
+    for e in &w.entries {
+        let low = e.name.to_ascii_lowercase();
+        let m = mesh_of(&e.name);
+        if m.is_empty() || !is_weapon(&low) || low.len() <= m.len() + 1 {
+            continue;
+        }
+        w_meshes.insert(m.clone());
+        by_mat.entry(norm(&e.name[m.len() + 1..])).or_default().insert(m);
+    }
+    let mut votes: BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, usize>> = BTreeMap::new();
+    for e in &db.entries {
+        let low = e.name.to_ascii_lowercase();
+        let m = mesh_of(&e.name);
+        if m.is_empty() || !is_weapon(&low) || w_meshes.contains(&m) || low.len() <= m.len() + 1 {
+            continue;
+        }
+        if out.iter().any(|(o, _)| *o == m) {
+            continue;
+        }
+        for wm in by_mat.get(&norm(&e.name[m.len() + 1..])).into_iter().flatten() {
+            *votes.entry(m.clone()).or_default().entry(wm.clone()).or_default() += 1;
+        }
+    }
+    for (m, v) in votes {
+        if let Some((wm, _)) = v.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
+            out.push((m, wm));
+        }
+    }
+    out
 }
 
 /// The WW2 hand-held weapons and their rifle-grenade projectiles (entry name parts, lower case), which a BF1943
@@ -672,12 +735,24 @@ fn translate_matched<'a>(
     job: &Job,
     tex: &dyn Textures,
     soldiers: bool,
-    weapons: &[(Vec<u8>, Vec<u8>)],
+    weapons_on: bool,
 ) -> Res<Report> {
+    let weapons = if weapons_on { weapon_table(w, db) } else { Vec::new() };
     let keep: Vec<Vec<u8>> = job.keep_donor.iter().map(|k| k.to_ascii_lowercase().into_bytes()).collect();
-    let mut matched = crate::plan::match_entries(w, db, &keep, weapons);
+    // weapons translated: their glass and scopes too (no KEEP_DONOR for them)
+    let keep = if weapons_on { Vec::new() } else { keep };
+    let mut matched = crate::plan::match_entries(w, db, &keep, &weapons);
+    // entries BF1943 names exactly were translated by the objects / weapons passes
+    matched.retain(|(o, t)| o != t);
     if !soldiers {
         matched.retain(|(o, _)| !o.to_ascii_lowercase().starts_with(b"characters/"));
+    }
+    if !weapons_on {
+        // a weapon material on a soldier's arms mesh is a weapon: it keeps its donor with the weapons
+        matched.retain(|(o, _)| {
+            let l = o.to_ascii_lowercase();
+            !WW2_WEAPONS.iter().any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()))
+        });
     }
     let mut rep = Report::default();
     if matched.is_empty() {
@@ -726,7 +801,14 @@ fn translate_matched<'a>(
     for _ in 0..3 {
         let snapshot = shaderdb::write(db);
         let mut trial = shaderdb::parse((&store).keep(&snapshot), parse_kind(job.dx), false).map_err(|e| e.to_string())?;
-        let j = Job { filters: vec![String::new()], only: Some(only.clone()), soldier: true, ..job.clone() };
+        let j = Job {
+            filters: vec![String::new()],
+            exclude: Vec::new(),
+            keep_donor: if weapons_on { Vec::new() } else { job.keep_donor.clone() },
+            only: Some(only.clone()),
+            soldier: true,
+            ..job.clone()
+        };
         let r = translate::translate_db(&wa, &mut trial, st, &j, tex)?;
         let after = perms(&trial, &only);
         let lost: Vec<Vec<u8>> = only

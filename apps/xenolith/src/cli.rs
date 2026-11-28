@@ -435,7 +435,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons]".into(),
                 );
             };
-            // --weapons: also translate the BF1943-model hand-held weapons (default: their DICE donors, KB K26)
+            // --weapons (`ww2_weapon_shaders = translated`): every WW2 hand-held weapon entry, rifle grenade and
+            // scope / glass part translated too (default: their DICE donors, as installed)
             let weapons = args.iter().any(|a| a == "--weapons");
             let shared: Vec<std::path::PathBuf> =
                 args.iter().skip(4).filter(|a| *a != "--weapons").map(std::path::PathBuf::from).collect();

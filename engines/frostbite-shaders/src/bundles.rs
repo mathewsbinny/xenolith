@@ -208,7 +208,7 @@ fn build_one(
 #[must_use]
 pub fn describe(dx: u32, s: &Summary) -> String {
     format!(
-        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | matched {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
+        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | matched {}/{} | weapons {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
         s.entries,
         s.programs,
         s.objects.translated,
@@ -219,6 +219,8 @@ pub fn describe(dx: u32, s: &Summary) -> String {
         s.patches.planned,
         s.matched.translated,
         s.matched.planned,
+        s.weapons.translated,
+        s.weapons.planned,
         s.cloned,
         s.parts,
         s.layouts_made,
@@ -230,7 +232,9 @@ pub fn describe(dx: u32, s: &Summary) -> String {
 #[must_use]
 pub fn failures(s: &Summary) -> Vec<String> {
     let mut v = Vec::new();
-    for (what, r) in [("object", &s.objects), ("strip", &s.strips), ("patch", &s.patches), ("matched", &s.matched)] {
+    for (what, r) in
+        [("object", &s.objects), ("strip", &s.strips), ("patch", &s.patches), ("matched", &s.matched), ("weapon", &s.weapons)]
+    {
         for (e, why) in &r.failed {
             v.push(format!(
                 "{what} kept on donor: {e}: {}",
