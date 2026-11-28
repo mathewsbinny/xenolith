@@ -70,6 +70,9 @@ pub struct Inputs<'x> {
     pub keep_donor: Vec<String>,
     /// Translate the soldiers with DICE's soldier layouts wired by meaning.
     pub soldier: bool,
+    /// BF1943 builds: also translate the WW2 hand-held weapons and their rifle-grenade projectiles (off: they keep
+    /// their DICE donors, KB K26).
+    pub weapons: bool,
 }
 
 /// What [`build`] did.
@@ -544,7 +547,7 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     let job = Job {
         dx,
         filters: vec!["objects/".into(), "characters/".into(), "levels/".into()],
-        exclude: WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect(),
+        exclude: if inp.weapons { Vec::new() } else { WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect() },
         keep_donor: inp.keep_donor.clone(),
         bf_layouts: src.bf.clone(),
         soldier: inp.soldier,
@@ -572,7 +575,7 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         };
     }
     if inp.soldier {
-        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, &[])?;
+        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, &weapon_table(inp.weapons))?;
     }
     let bytes = shaderdb::write(&db);
     let fin = shaderdb::parse(&bytes, parse_kind(dx), false).map_err(|e| format!("result: {e}"))?;
@@ -586,6 +589,32 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     sum.programs = fin.programs.len();
     sum.entries = fin.entries.len();
     Ok((bytes, sum))
+}
+
+/// BF1943's hand-held weapons whose model is BF1943's own (OPFOR `ww2_char_shaders.BF1943_WEAPON_MESHES`: ours ->
+/// the BF1943 mesh whose entries they draw with; the iron-sight and bayonet cuts draw the parent's). The WW2 weapons
+/// that are DICE's BFBC2 models keep DICE's shaders (the user, 2026-11-15: DICE is the ground truth for its own
+/// models).
+pub const BF1943_WEAPON_MESHES: [(&str, &str); 10] = [
+    ("us_springfield1903/springfield_mesh", "us_springfield1903/springfield_mesh"),
+    ("k98/k98_mesh", "k98/k98_mesh"),
+    ("m18/m18_mesh_mesh", "m18/m18_mesh_mesh"),
+    ("us_longknife_knife/us_longknife_knife_mesh", "us_longknife_knife/us_longknife_knife_mesh"),
+    ("wrench/wrench_mesh", "wrench/wrench_mesh"),
+    ("wrench/wrench_mesh3p", "wrench/wrench_mesh3p"),
+    ("us_springfield1903_iron/springfield_iron_mesh", "us_springfield1903/springfield_mesh"),
+    ("us_springfield1903_bayonet/springfield_bayonet_mesh", "us_springfield1903/springfield_mesh"),
+    ("k98_iron/k98_iron_mesh", "k98/k98_mesh"),
+    ("k98_bayonet/k98_bayonet_mesh", "k98/k98_mesh"),
+];
+
+/// The BF1943-model weapon meshes as `match_entries`' table (empty unless the weapons are translated).
+fn weapon_table(on: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if !on {
+        return Vec::new();
+    }
+    let b = "objects/weapons/handheld/beach/";
+    BF1943_WEAPON_MESHES.iter().map(|(o, t)| (format!("{b}{o}").into_bytes(), format!("{b}{t}").into_bytes())).collect()
 }
 
 /// The WW2 hand-held weapons and their rifle-grenade projectiles (entry name parts, lower case), which a BF1943

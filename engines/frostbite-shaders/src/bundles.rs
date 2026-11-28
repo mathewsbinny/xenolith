@@ -199,6 +199,7 @@ fn build_one(
         scene,
         keep_donor: keep_donor.iter().map(|s| (*s).to_owned()).collect(),
         soldier: false,
+        weapons: false,
     };
     build::build(&mut inp)
 }
@@ -387,7 +388,14 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
 ///
 /// # Errors
 /// As [`bfbc1_level`].
-pub fn bf1943_level(xbox: &Path, pc: &Path, shared: &[PathBuf], out: &Path, log: &mut dyn FnMut(&str)) -> Res<()> {
+pub fn bf1943_level(
+    xbox: &Path,
+    pc: &Path,
+    shared: &[PathBuf],
+    out: &Path,
+    weapons: bool,
+    log: &mut dyn FnMut(&str),
+) -> Res<()> {
     let xa = read(xbox)?;
     let xenon = xa
         .entries
@@ -426,6 +434,7 @@ pub fn bf1943_level(xbox: &Path, pc: &Path, shared: &[PathBuf], out: &Path, log:
             scene: None,
             keep_donor: BF1943_KEEP_DONOR.iter().map(|s| (*s).to_owned()).collect(),
             soldier: true,
+            weapons,
         };
         let (b, s) = build::build_onto(&mut inp)?;
         log(&describe(dx, &s));

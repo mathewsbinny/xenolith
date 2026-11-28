@@ -47,7 +47,7 @@ Usage:
                                                Rebuild a ported BFBC1 level's Dx9/10/11 databases from its Xbox one
   xenolith gunrack-shaders <xbox_mainmenu> <pc_mainmenu> <bfbc2_dir> <cache_dir> <out.fbrb>
                                                Per-scene Dx9/10/11 databases for BFBC1's Gunrack weapons
-  xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...]
+  xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons]
                                                Translate a BF1943 level's installed databases on Dx9/10/11
 ";
 
@@ -432,16 +432,20 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "bf1943-level-shaders" => {
             let (Some(xbox), Some(pc), Some(out)) = (args.get(1), args.get(2), args.get(3)) else {
                 return Err(
-                    "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...]".into(),
+                    "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons]".into(),
                 );
             };
-            let shared: Vec<std::path::PathBuf> = args.iter().skip(4).map(std::path::PathBuf::from).collect();
+            // --weapons: also translate the WW2 hand-held weapons and rifle grenades (default: their DICE donors)
+            let weapons = args.iter().any(|a| a == "--weapons");
+            let shared: Vec<std::path::PathBuf> =
+                args.iter().skip(4).filter(|a| *a != "--weapons").map(std::path::PathBuf::from).collect();
             let mut log = |m: &str| outln(m);
             x360_frostbite_shaders::bundles::bf1943_level(
                 Path::new(xbox),
                 Path::new(pc),
                 &shared,
                 Path::new(out),
+                weapons,
                 &mut log,
             )?;
             outln(&format!("wrote {out}"));
