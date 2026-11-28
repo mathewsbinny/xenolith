@@ -1,0 +1,464 @@
+//! The bundle steps an install runs (`xenolith bfbc1-level-shaders`, `gunrack-shaders`, `bf1943-level-shaders`):
+//! read the ported PC bundle and the Xbox 360 original, build the PC databases ([`crate::build`]) and write them
+//! back with a `shaders.dbx` that names them as DICE's PC files do (`<Name>/Dx9_Single`, `Dx10_Single`,
+//! `Dx11_Single` on render paths `ShaderRenderPath_Dx9/10/11`), every console shader database stripped.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use x360_frostbite::dbx;
+use x360_frostbite::fbrb::{FbrbArchive, FbrbEntry};
+
+use crate::build::{self, Donor, Inputs, Summary};
+use crate::shaderdb::{self, is_big_endian};
+use crate::translate::{TexHeader, Textures};
+
+type Res<T> = Result<T, String>;
+
+/// The stock BFBC2 levels whose databases entries may be merged from, in the deployed builder's order.
+pub const DONOR_LEVELS: [&str; 18] = [
+    "sp_01", "sp_02", "sp_03", "sp_04", "sp_05", "sp_06", "sp_07", "sp_08", "sp_09", "mp_001", "mp_002", "mp_003",
+    "mp_004", "mp_005", "mp_006", "mp_007", "mp_008", "mp_009gr",
+];
+
+/// Materials kept on their BFBC2 donor (`KEEP_DONOR`): BF1943's rotors, propellers and glass, whose look depends
+/// on engine values BFBC2 does not send (XSH-SCOPE-1). BFBC1 keeps none (the deployed builder's `KEEP_DONOR = ()`).
+pub const BF1943_KEEP_DONOR: [&str; 3] = ["rotor", "propeller", "glass"];
+
+/// Reads a bundle.
+///
+/// # Errors
+/// The file does not read or is not an FBRB.
+pub fn read(path: &Path) -> Res<FbrbArchive> {
+    let raw = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    FbrbArchive::parse(&raw).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Writes a bundle (gzip payload, as the installs write them).
+///
+/// # Errors
+/// The bundle does not encode or the file does not write.
+pub fn write(path: &Path, arc: &FbrbArchive) -> Res<()> {
+    let bytes = arc.to_bytes(true).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("fbrb.sc1tmp");
+    fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+fn strip_res(p: &str) -> String {
+    let l = p.to_ascii_lowercase().replace('\\', "/");
+    l.strip_suffix(".res").map(str::to_owned).unwrap_or(l)
+}
+
+/// Texture headers by lower-case name: the PC (`ITexture`) and console (`XenonTexture`) textures of the bundles.
+#[derive(Default)]
+pub struct TexIndex {
+    pc: HashMap<Vec<u8>, TexHeader>,
+    console: HashMap<Vec<u8>, TexHeader>,
+}
+
+impl TexIndex {
+    /// Adds a bundle's textures; a name seen before keeps its first header (the level's own bundles go first).
+    pub fn add(&mut self, arc: &FbrbArchive) {
+        for e in &arc.entries {
+            let (map, le) = match e.ext.as_str() {
+                "ITexture" => (&mut self.pc, true),
+                "XenonTexture" => (&mut self.console, false),
+                _ => continue,
+            };
+            if let Some(h) = TexHeader::read(&e.data, le) {
+                map.entry(strip_res(&e.path).into_bytes()).or_insert(h);
+            }
+        }
+    }
+}
+
+impl Textures for TexIndex {
+    fn pc(&self, name: &[u8]) -> Option<TexHeader> {
+        self.pc.get(name).copied()
+    }
+    fn console(&self, name: &[u8]) -> Option<TexHeader> {
+        self.console.get(name).copied()
+    }
+}
+
+fn is_shader_db(e: &FbrbEntry) -> bool {
+    matches!(
+        e.ext.as_str(),
+        "ShaderDatabase" | "Dx9ShaderDatabase" | "Dx10ShaderDatabase" | "Dx11ShaderDatabase"
+    )
+}
+
+/// A stock BFBC2 level's `level-00.fbrb` under the game folder `bfbc2` (`Dist/win32/levels` or `Package/levels`).
+#[must_use]
+pub fn stock_level(bfbc2: &Path, lv: &str) -> Option<PathBuf> {
+    [
+        bfbc2.join("Dist").join("win32").join("levels"),
+        bfbc2.join("Package").join("levels"),
+    ]
+    .into_iter()
+    .map(|d| d.join(lv).join("level-00.fbrb"))
+    .find(|p| p.is_file())
+}
+
+/// Every stock donor's databases, extracted once into `cache` (`<level>_dx<N>.res`): the builder reads one at a
+/// time.
+///
+/// # Errors
+/// A stock level that does not read.
+pub fn cache_donors(bfbc2: &Path, cache: &Path) -> Res<()> {
+    fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    for lv in std::iter::once("mp_012gr").chain(DONOR_LEVELS) {
+        if (9..=11).all(|dx| cache.join(format!("{lv}_dx{dx}.res")).is_file()) {
+            continue;
+        }
+        let Some(p) = stock_level(bfbc2, lv) else { continue };
+        let arc = read(&p)?;
+        for e in arc.entries.iter().filter(|e| is_shader_db(e)) {
+            let l = e.path.to_ascii_lowercase();
+            for dx in 9..=11 {
+                if l.ends_with(&format!("/dx{dx}_single.res")) {
+                    fs::write(cache.join(format!("{lv}_dx{dx}.res")), &e.data).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cached(cache: &Path, lv: &str, dx: u32) -> PathBuf {
+    cache.join(format!("{lv}_dx{dx}.res"))
+}
+
+/// A DICE-style `shaders.dbx` for the collection `name` (e.g. `Levels/MP_Beachhead_Day1/Shaders`), keeping the
+/// partition and instance GUIDs of the bundle's existing one.
+///
+/// # Errors
+/// The existing file does not read.
+pub fn shaders_dbx(existing: &[u8], name: Option<&str>) -> Res<(Vec<u8>, String)> {
+    let parsed = dbx::parse(existing).map_err(|e| format!("shaders.dbx: {e}"))?;
+    let xml = parsed.to_xml();
+    let grab = |pre: &str| {
+        xml.split(pre)
+            .nth(1)
+            .and_then(|s| s.split('"').next())
+            .map(str::to_owned)
+    };
+    let part = grab("partition guid=\"").ok_or("shaders.dbx: no partition guid")?;
+    let prim = grab("primaryInstance=\"").ok_or("shaders.dbx: no primary instance")?;
+    let inst = grab("<instance guid=\"").ok_or("shaders.dbx: no instance")?;
+    let nm = name.map(str::to_owned).or_else(|| {
+        xml.split("<field name=\"Name\">")
+            .nth(1)
+            .and_then(|s| s.split("</field>").next())
+            .map(str::to_owned)
+    });
+    let nm = nm.ok_or("shaders.dbx: no Name")?;
+    let mut x = format!(
+        "<?xml version=\"1.0\"?>\n<partition guid=\"{part}\" primaryInstance=\"{prim}\" exportMode=\"All\">\n\t<instance guid=\"{inst}\" type=\"Render.ShaderDatabaseCollection\" id=\"Shaders\">\n\t\t<field name=\"Name\">{nm}</field>\n\t\t<field name=\"MemoryReportGroup\">MemoryReportGroup_default</field>\n\t\t<array name=\"Groups\">\n"
+    );
+    for dx in [9, 10, 11] {
+        x.push_str(&format!(
+            "\t\t\t<complex>\n\t\t\t\t<field name=\"Name\">{nm}/Dx{dx}_Single</field>\n\t\t\t\t<field name=\"Path\">ShaderRenderPath_Dx{dx}</field>\n\t\t\t</complex>\n"
+        ));
+    }
+    x.push_str("\t\t</array>\n\t</instance>\n</partition>\n");
+    let built = dbx::from_xml(&x).map_err(|e| format!("shaders.dbx: {e}"))?;
+    Ok((built.to_bytes(), nm))
+}
+
+/// One renderer's database of a level or scene.
+#[allow(clippy::too_many_arguments)]
+fn build_one(
+    dx: u32,
+    base: &[u8],
+    donors: &[&str],
+    cache: &Path,
+    xenon: &[u8],
+    tex: &TexIndex,
+    scene: Option<BTreeSet<Vec<u8>>>,
+    keep_donor: &[&str],
+) -> Res<(Vec<u8>, Summary)> {
+    let mut each = |f: &mut dyn FnMut(&Donor)| {
+        for lv in donors {
+            if let Ok(bytes) = fs::read(cached(cache, lv, dx)) {
+                f(&Donor {
+                    label: (*lv).to_owned(),
+                    bytes,
+                });
+            }
+        }
+    };
+    let mut inp = Inputs {
+        dx,
+        base,
+        donors: &mut each,
+        xenon,
+        textures: tex,
+        scene,
+        keep_donor: keep_donor.iter().map(|s| (*s).to_owned()).collect(),
+        soldier: false,
+    };
+    build::build(&mut inp)
+}
+
+/// A line of what a database build did.
+#[must_use]
+pub fn describe(dx: u32, s: &Summary) -> String {
+    format!(
+        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
+        s.entries,
+        s.programs,
+        s.objects.translated,
+        s.objects.planned,
+        s.strips.translated,
+        s.strips.planned,
+        s.patches.translated,
+        s.patches.planned,
+        s.cloned,
+        s.parts,
+        s.layouts_made,
+        s.objects.donor_samplers + s.strips.donor_samplers + s.patches.donor_samplers,
+    )
+}
+
+/// The failures of a build, one per line.
+#[must_use]
+pub fn failures(s: &Summary) -> Vec<String> {
+    let mut v = Vec::new();
+    for (what, r) in [("object", &s.objects), ("strip", &s.strips), ("patch", &s.patches)] {
+        for (e, why) in &r.failed {
+            v.push(format!(
+                "{what} kept on donor: {e}: {}",
+                why.chars().take(200).collect::<String>()
+            ));
+        }
+    }
+    v
+}
+
+/// `bfbc1-level-shaders`: a ported BFBC1 level's PC databases rebuilt from its Xbox one (see [`crate::build`]);
+/// the bundle written to `out` with them as `<Name>/Dx{9,10,11}_Single.res` and the rewritten `shaders.dbx`.
+///
+/// # Errors
+/// A bundle that does not read, a missing Xbox database, a build failing.
+pub fn bfbc1_level(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, log: &mut dyn FnMut(&str)) -> Res<()> {
+    cache_donors(bfbc2, cache)?;
+    let win32 = bfbc2.join("Dist").join("win32");
+    let xa = read(xbox)?;
+    // the level's database (`levels/<lv>/shaders/single.res`) and its scenes' (the minimap's
+    // `levels/<lv>/ui/minimap/minimap_final/shaders/single.res`): (collection prefix lower, bytes)
+    let mut dbs: Vec<(String, Vec<u8>)> = xa
+        .entries
+        .iter()
+        .filter(|e| is_shader_db(e) && is_big_endian(&e.data))
+        .filter_map(|e| e.path.to_ascii_lowercase().strip_suffix("/shaders/single.res").map(|p| (p.to_owned(), e.data.clone())))
+        .collect();
+    dbs.sort_by_key(|(p, _)| p.matches('/').count());
+    let Some((level_prefix, _)) = dbs.first().filter(|(p, _)| p.starts_with("levels/") && p.matches('/').count() == 1).cloned() else {
+        return Err("no Xbox levels/<lv>/shaders/single.res in the Xbox level".into());
+    };
+    let mut pa = read(pc)?;
+    let mut tex = TexIndex::default();
+    tex.add(&pa);
+    for rel in ["levels/sp_common/level-00.fbrb", "levels/mp_common/level-00.fbrb", "async/startup-00.fbrb", "overlay-00.fbrb"] {
+        if let Ok(a) = read(&win32.join(rel)) {
+            tex.add(&a);
+        }
+    }
+    tex.add(&xa);
+    drop(xa);
+    let mut new: Vec<FbrbEntry> = Vec::new();
+    let mut dbx_new: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (prefix, xenon) in &dbs {
+        let key = pa
+            .entries
+            .iter()
+            .position(|e| e.path.eq_ignore_ascii_case(&format!("{prefix}/shaders.dbx")))
+            .ok_or_else(|| format!("no {prefix}/shaders.dbx in the PC level"))?;
+        let (dbx_bytes, name) = shaders_dbx(&pa.entries[key].data, None)?;
+        let scene: Option<BTreeSet<Vec<u8>>> = (prefix != &level_prefix).then(|| {
+            shaderdb::parse(xenon, 9, true).map(|w| w.entries.iter().map(|e| e.name.to_vec()).collect()).unwrap_or_default()
+        });
+        for dx in [9u32, 10, 11] {
+            let base = fs::read(cached(cache, "mp_012gr", dx)).map_err(|e| format!("mp_012gr Dx{dx}: {e}"))?;
+            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, scene.clone(), &[])?;
+            log(&format!("{prefix} {}", describe(dx, &s)));
+            for f in failures(&s) {
+                log(&format!("  {f}"));
+            }
+            new.push(FbrbEntry {
+                path: format!("{name}/Dx{dx}_Single.res"),
+                ext: format!("Dx{dx}ShaderDatabase"),
+                flags: pa.entries[key].flags,
+                data: b,
+            });
+        }
+        dbx_new.push((key, dbx_bytes));
+    }
+    for (k, v) in dbx_new {
+        pa.entries[k].data = v;
+    }
+    pa.entries.retain(|e| !is_shader_db(e) && !matches!(e.ext.as_str(), "XenonVertexShader" | "XenonPixelShader"));
+    pa.entries.extend(new);
+    write(out, &pa)
+}
+
+/// `gunrack-shaders`: every Gunrack scene of BFBC1's main menu gets its own PC databases, built for exactly its
+/// meshes from its own Xbox database (replacing the one whole-level donor copy), and its `shaders.dbx` naming them.
+///
+/// # Errors
+/// As [`bfbc1_level`].
+pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, log: &mut dyn FnMut(&str)) -> Res<()> {
+    cache_donors(bfbc2, cache)?;
+    let win32 = bfbc2.join("Dist").join("win32");
+    let xa = read(xbox)?;
+    let mut pa = read(pc)?;
+    let mut tex = TexIndex::default();
+    tex.add(&pa);
+    for rel in [
+        "levels/mp_common/level-00.fbrb",
+        "async/startup-00.fbrb",
+        "overlay-00.fbrb",
+    ] {
+        if let Ok(a) = read(&win32.join(rel)) {
+            tex.add(&a);
+        }
+    }
+    tex.add(&xa);
+    let scenes: Vec<(String, Vec<u8>)> = xa
+        .entries
+        .iter()
+        .filter(|e| is_shader_db(e) && is_big_endian(&e.data))
+        .filter_map(|e| {
+            let l = e.path.to_ascii_lowercase();
+            let stem = l
+                .strip_prefix("scenes/ui/gunrack/")?
+                .strip_suffix("/shaders/single.res")?;
+            Some((stem.to_owned(), e.data.clone()))
+        })
+        .collect();
+    drop(xa);
+    log(&format!("{} Gunrack scenes", scenes.len()));
+    let mut new = Vec::new();
+    let mut dbx_new: HashMap<usize, Vec<u8>> = HashMap::new();
+    for dx in [9u32, 10, 11] {
+        let base = fs::read(cached(cache, "mp_012gr", dx)).map_err(|e| format!("mp_012gr Dx{dx}: {e}"))?;
+        for (stem, xenon) in &scenes {
+            let w = shaderdb::parse(xenon, 9, true).map_err(|e| format!("{stem}: {e}"))?;
+            let names: BTreeSet<Vec<u8>> = w.entries.iter().map(|e| e.name.to_vec()).collect();
+            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, Some(names), &[])?;
+            log(&format!("{stem} {}", describe(dx, &s)));
+            for f in failures(&s) {
+                log(&format!("  {f}"));
+            }
+            let key = pa
+                .entries
+                .iter()
+                .position(|e| {
+                    e.path
+                        .eq_ignore_ascii_case(&format!("scenes/ui/gunrack/{stem}/shaders.dbx"))
+                })
+                .ok_or_else(|| format!("{stem}: no shaders.dbx in the PC bundle"))?;
+            let (db_bytes, name) = shaders_dbx(&pa.entries[key].data, None)?;
+            dbx_new.insert(key, db_bytes);
+            new.push(FbrbEntry {
+                path: format!("{name}/Dx{dx}_Single.res"),
+                ext: format!("Dx{dx}ShaderDatabase"),
+                flags: 0x0001_0000,
+                data: b,
+            });
+        }
+    }
+    for (k, v) in dbx_new {
+        pa.entries[k].data = v;
+    }
+    pa.entries.retain(|e| !is_shader_db(e));
+    pa.entries.extend(new);
+    write(out, &pa)
+}
+
+/// `bf1943-level-shaders`: a BF1943 level's installed PC databases (OPFOR's WW2 pipeline: parts, layouts and
+/// entries in place) with every entry BF1943's database has translated on Dx9, Dx10 and Dx11 (objects with their
+/// hand-held weapons, characters, level parts, terrain strips and patches), the KEEP_DONOR materials kept.
+///
+/// # Errors
+/// As [`bfbc1_level`].
+pub fn bf1943_level(xbox: &Path, pc: &Path, shared: &[PathBuf], out: &Path, log: &mut dyn FnMut(&str)) -> Res<()> {
+    let xa = read(xbox)?;
+    let xenon = xa
+        .entries
+        .iter()
+        .find(|e| {
+            is_shader_db(e) && e.path.to_ascii_lowercase().ends_with("/shaders/single.res") && is_big_endian(&e.data)
+        })
+        .map(|e| e.data.clone())
+        .ok_or("no Xbox shaders/single.res in the BF1943 level")?;
+    let mut pa = read(pc)?;
+    let mut tex = TexIndex::default();
+    tex.add(&pa);
+    for p in shared {
+        if let Ok(a) = read(p) {
+            tex.add(&a);
+        }
+    }
+    tex.add(&xa);
+    drop(xa);
+    for dx in [9u32, 10, 11] {
+        let Some(i) = pa
+            .entries
+            .iter()
+            .position(|e| e.ext == format!("Dx{dx}ShaderDatabase") && !is_big_endian(&e.data))
+        else {
+            return Err(format!("no Dx{dx} database in {}", pc.display()));
+        };
+        let base = pa.entries[i].data.clone();
+        let mut none = |_: &mut dyn FnMut(&Donor)| {};
+        let mut inp = Inputs {
+            dx,
+            base: &base,
+            donors: &mut none,
+            xenon: &xenon,
+            textures: &tex,
+            scene: None,
+            keep_donor: BF1943_KEEP_DONOR.iter().map(|s| (*s).to_owned()).collect(),
+            soldier: true,
+        };
+        let (b, s) = build::build_onto(&mut inp)?;
+        log(&describe(dx, &s));
+        for f in failures(&s) {
+            log(&format!("  {f}"));
+        }
+        pa.entries[i].data = b;
+    }
+    write(out, &pa)
+}
+
+/// A database's coverage line for the proof: entries, programs, shaders by compiler, the checks.
+///
+/// # Errors
+/// A database that does not read.
+pub fn stats(data: &[u8], dx: u32) -> Res<String> {
+    let db = shaderdb::parse(data, if dx == 9 { 9 } else { 10 }, is_big_endian(data)).map_err(|e| e.to_string())?;
+    let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for s in db.vs.iter().chain(&db.ps) {
+        *by.entry(crate::compiler_of(s.code).unwrap_or_else(|| "?".into()))
+            .or_default() += 1;
+    }
+    let problems = crate::check(&db);
+    Ok(format!(
+        "entries {} programs {} vs {} ps {} layouts {} parts {} compilers {by:?} check {}",
+        db.entries.len(),
+        db.programs.len(),
+        db.vs.len(),
+        db.ps.len(),
+        db.layouts.len(),
+        db.parts.len(),
+        if problems.is_empty() {
+            "ok".to_owned()
+        } else {
+            problems.join("; ")
+        }
+    ))
+}

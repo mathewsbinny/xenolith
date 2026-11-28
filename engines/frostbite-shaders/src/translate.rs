@@ -1,0 +1,1343 @@
+//! The translation driver: a PC database's entries that the Xbox 360 database also has, rebuilt with the Xbox
+//! shaders translated (Xenos -> HLSL -> `d3dcompiler_47`) for Dx9, Dx10 or Dx11. A port of the driver that built
+//! battlefield-opfor's deployed BFBC1 / BF1943 databases (Antigravity's `bfbc1_100pct_shaders.translate_db` /
+//! `translate_dx9_patches`, over `bfbc2-shader-tools`), with round SC1's audit fixes:
+//!
+//! - **Dx9 is translated by the translator's shader-model-3 mode** ([`hlsl::Interface::sm3`]) instead of regex
+//!   rewrites of the Dx10 text: texture sizes come from the bound textures (the script assumed 2048 x 2048, and 256
+//!   for texel loads), the shadow map's from `outdoorLightShadowmapSizeAndInvSize` (DICE's own Dx9 convention).
+//! - **Dx9 sampler states are Dx9 records** (8 bytes, D3D9 enums) keyed by the shader's own registers, translated
+//!   from the Xbox block ([`pcbuild::source_samplers`]); the script kept the donor's, keyed by the donor's registers.
+//! - **No fabricated shaders**: the script replaced Dx9 terrain patches it could not compile with a made-up
+//!   four-layer average ("texture_Layer" PS, 156 programs on sp_01) and dropped normal maps on the claim that DICE's
+//!   Dx9 patches have none (DICE's have one: SC1 audit); here a program that does not compile keeps its entry on
+//!   the donor and is reported.
+//! - **No by-index fallback**: entries the plan refuses keep their donor and are reported (the script wired the
+//!   Xbox vertex elements to the PC layout by index, the pairing XSH-FETCH-1 / XSH-FETCH-2 forbid).
+//! - Interpolators past shader model 3's ten are packed by the components the pixel shader reads; more than 40 is
+//!   refused (the script dropped the rest silently).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rayon::prelude::*;
+use x360_xenos_shader::{hlsl, xenos};
+
+use crate::d3dc;
+use crate::dx9;
+use crate::pcbuild::{self as pc, NamedConst};
+use crate::plan;
+use crate::shaderdb::merge::Store;
+use crate::shaderdb::query::{block_constants, block_engine_textures, md5};
+use crate::shaderdb::{Shader, ShaderDb};
+
+/// The terrain strip layout GUID (BFBC2's, every renderer).
+pub const STRIP_LAYOUT: [u8; 16] = [
+    0xbc, 0xd3, 0x77, 0x55, 0xdf, 0xa1, 0x71, 0x4a, 0x6f, 0x0d, 0x12, 0x6a, 0xed, 0x6a, 0xd4, 0xed,
+];
+/// The terrain patch entries' name part.
+pub const PATCHES: &str = "/PatchMaskShaders/";
+
+/// The terrain patch layouts of a renderer (tiled, grid only).
+#[must_use]
+pub fn patch_layouts(dx: u32) -> [[u8; 16]; 2] {
+    if dx == 9 {
+        [
+            [
+                0xf6, 0xcc, 0xff, 0x1f, 0x24, 0x35, 0x22, 0x87, 0xd7, 0xca, 0xf6, 0xb4, 0x77, 0x99, 0xfa, 0xc4,
+            ],
+            [
+                0x1b, 0xed, 0xdd, 0xdb, 0x2a, 0xad, 0x4d, 0xae, 0x76, 0x4a, 0x28, 0xe5, 0x4f, 0x18, 0x32, 0x63,
+            ],
+        ]
+    } else {
+        [
+            [
+                0x3d, 0x4f, 0xc7, 0x00, 0xfb, 0xe0, 0x98, 0x96, 0x5f, 0xbf, 0x73, 0x7f, 0xc0, 0x0c, 0xbf, 0xac,
+            ],
+            [
+                0x52, 0xdc, 0x29, 0xa1, 0x9c, 0xa9, 0x5d, 0x0c, 0x5f, 0xb9, 0x72, 0x22, 0x7e, 0x2f, 0x7b, 0xf7,
+            ],
+        ]
+    }
+}
+
+/// The terrain's renderer fragments (patch, strip).
+#[must_use]
+pub const fn terrain_fragments(dx: u32) -> (&'static str, &'static str) {
+    if dx == 9 {
+        (
+            "Systems/Terrain/Fragment/MainBuffer",
+            "Systems/Terrain/Fragment/DecalBuffer",
+        )
+    } else {
+        (
+            "Systems/Terrain/Fragment/MainVTex",
+            "Systems/Terrain/Fragment/DecalBuffer",
+        )
+    }
+}
+
+/// A texture's header fields (TEX-HDR-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TexHeader {
+    /// Format (TEX-FMT-1).
+    pub format: u32,
+    /// Flags (TEX-FLAG-1; bit 0 sRGB).
+    pub flags: u32,
+    /// Width.
+    pub width: u32,
+    /// Height.
+    pub height: u32,
+    /// Mip levels.
+    pub mips: u32,
+}
+
+impl TexHeader {
+    /// The header of a texture resource (`le` PC, else Xbox 360), or `None` for one shorter than it.
+    #[must_use]
+    pub fn read(data: &[u8], le: bool) -> Option<Self> {
+        let w = |o: usize| -> Option<u32> {
+            let b = *data.get(o..o + 4)?.first_chunk::<4>()?;
+            Some(if le {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
+        };
+        Some(Self {
+            format: w(8)?,
+            flags: w(12)?,
+            width: w(16)?,
+            height: w(20)?,
+            mips: w(28)?,
+        })
+    }
+}
+
+/// Where the translation finds the textures a material binds (lower-case names, no `.res`).
+pub trait Textures: Sync {
+    /// The PC texture the level binds under this name.
+    fn pc(&self, name: &[u8]) -> Option<TexHeader>;
+    /// The console texture of the source game under this name.
+    fn console(&self, name: &[u8]) -> Option<TexHeader>;
+    /// Raw (not sRGB) on the console but sRGB on PC: sampled through `xsrgb` (`is_raw_on_srgb`).
+    fn raw_on_srgb(&self, name: &[u8]) -> bool {
+        matches!((self.console(name), self.pc(name)), (Some(c), Some(p)) if c.flags & 1 == 0 && p.flags & 1 != 0)
+    }
+}
+
+/// PC texture formats sampled as one channel (`SINGLE_CHANNEL`: L8, read `.xxxw`).
+const SINGLE_CHANNEL: [u32; 1] = [10];
+
+/// What to translate (`translate_db`'s arguments).
+#[derive(Debug, Clone, Default)]
+pub struct Job {
+    /// 9, 10 or 11.
+    pub dx: u32,
+    /// Entry name prefixes or parts (lower case) to take.
+    pub filters: Vec<String>,
+    /// ... and to leave (lower case).
+    pub exclude: Vec<String>,
+    /// Material leaves kept on their donor (`KEEP_DONOR`, lower case).
+    pub keep_donor: Vec<String>,
+    /// Only these entries.
+    pub only: Option<HashSet<Vec<u8>>>,
+    /// The source's mesh part layouts `{part (lower): record body}`.
+    pub bf_layouts: Vec<(Vec<u8>, Vec<u8>)>,
+    /// DICE's soldier layouts wired by meaning.
+    pub soldier: bool,
+}
+
+/// What a translation did.
+#[derive(Debug, Clone, Default)]
+pub struct Report {
+    /// Entries rebuilt with translated programs.
+    pub translated: usize,
+    /// Entries planned.
+    pub planned: usize,
+    /// Entries kept on their donor, and why.
+    pub failed: BTreeMap<String, String>,
+    /// Translated programs whose Xbox sampler states this could not map (the donor's kept).
+    pub donor_samplers: usize,
+}
+
+type Res<T> = Result<T, String>;
+
+fn u32be(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4)
+        .and_then(|s| s.first_chunk::<4>())
+        .map_or(0, |s| u32::from_be_bytes(*s))
+}
+
+fn u32le(b: &[u8], o: usize) -> u32 {
+    b.get(o..o + 4)
+        .and_then(|s| s.first_chunk::<4>())
+        .map_or(0, |s| u32::from_le_bytes(*s))
+}
+
+fn refs(db: &ShaderDb<'_>, i: usize) -> Res<[usize; 4]> {
+    crate::shaderdb::merge::program_refs(db, i).map_err(|e| format!("program {i}: {e}"))
+}
+
+/// The four indices of an Xbox (big-endian) program.
+fn xrefs(w: &ShaderDb<'_>, i: usize) -> [usize; 4] {
+    let p = w.programs.get(i).copied().unwrap_or_default();
+    [
+        u32be(p, 0x20) as usize,
+        u32be(p, 0x24) as usize,
+        u32be(p, 0x28) as usize,
+        u32be(p, 0x2c) as usize,
+    ]
+}
+
+fn latin(b: &[u8]) -> String {
+    b.iter().map(|&c| char::from(c)).collect()
+}
+
+/// Named block constants of the Xbox blocks the engine writes by name (`ENGINE_NAMED`): (vs regs, ps regs, info).
+type NamedMaps = (
+    HashMap<i64, String>,
+    HashMap<i64, String>,
+    BTreeMap<String, (u8, [f32; 4])>,
+);
+
+fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2]) -> NamedMaps {
+    let (mut nv, mut np, mut info) = (HashMap::new(), HashMap::new(), BTreeMap::new());
+    for (blocks, named) in [(vs_blocks, &mut nv), (ps_blocks, &mut np)] {
+        for b in blocks {
+            for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
+                let n = latin(c.name);
+                if pc::ENGINE_NAMED.contains(&n.as_str()) {
+                    named.entry(i64::from(c.register)).or_insert_with(|| n.clone());
+                    info.entry(n).or_insert((c.components, c.values));
+                }
+            }
+        }
+    }
+    (nv, np, info)
+}
+
+fn engine_textures(w: &ShaderDb<'_>, b: usize) -> Vec<(String, u16)> {
+    block_engine_textures(w.params.get(b).copied().unwrap_or_default(), true)
+        .into_iter()
+        .map(|(n, r)| (latin(n), r))
+        .collect()
+}
+
+/// SM3's sampler registers for a pixel shader: its textures' and engine textures' Xenos registers (its constant
+/// table) kept where below 16, the others moved to free registers below 16 (`None` when more than 16 are used).
+fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Option<BTreeMap<i64, i64>> {
+    let mut regs: BTreeSet<i64> =
+        ps.constants().iter().filter(|c| c.regset.is("sampler")).map(|c| i64::from(c.reg)).collect();
+    regs.extend(texl.iter().map(|t| i64::from(t.0)));
+    if regs.len() > 16 {
+        return None;
+    }
+    let mut free: Vec<i64> = (0..16).filter(|r| !regs.contains(r)).collect();
+    free.reverse();
+    let mut m = BTreeMap::new();
+    for r in regs {
+        let to = if r < 16 { r } else { free.pop()? };
+        m.insert(r, to);
+    }
+    Some(m)
+}
+
+/// A Dx9 program's textures and sampler records moved to its SM3 registers.
+fn sm3_remap(texl: &mut [(u8, u8, Vec<u8>)], recs: &mut [u8], m: &BTreeMap<i64, i64>) {
+    let to = |r: u8| m.get(&i64::from(r)).map_or(r, |&x| x as u8);
+    for t in texl.iter_mut() {
+        t.0 = to(t.0);
+    }
+    for r in recs.chunks_exact_mut(8) {
+        r[0] = to(r[0]);
+    }
+}
+
+/// One program's translation inputs, shared by programs of the same key.
+#[derive(Clone)]
+struct Work {
+    vs: hlsl::Interface,
+    ps: hlsl::Interface,
+    bvs: usize,
+    bps: usize,
+    patch: bool,
+    strip: bool,
+    cutout: Option<f64>,
+    dx9_patch: bool,
+}
+
+/// A compiled program's code and what was read back from it.
+struct Compiled {
+    vcode: Vec<u8>,
+    pcode: Vec<u8>,
+    vconsts: pc::Consts,
+    pconsts: pc::Consts,
+    vn: u32,
+    pn: u32,
+    vrec: Vec<NamedConst>,
+    prec: Vec<NamedConst>,
+    etex: Vec<(String, u32)>,
+    vetex: Vec<(String, u32)>,
+}
+
+impl Compiled {
+    fn vfirst(&self) -> Option<u32> {
+        self.vrec.iter().map(|r| r.1).min()
+    }
+    fn pfirst(&self) -> Option<u32> {
+        self.prec.iter().map(|r| r.1).min()
+    }
+}
+
+/// `pc_patch_position`: DICE's Dx10 / 11 terrain patch position contract (the height map fetched in the VS).
+fn pc_patch_position(v: &str) -> Res<String> {
+    for need in [
+        "vin.t0",
+        "heightmapTexCoordScaleAndOffset",
+        "texture_heightmap",
+        "sampler0",
+        "posScale",
+        "posOffset",
+        "viewProjMatrix",
+    ] {
+        if !v.contains(need) {
+            return Err(format!("TranslateError: patch VS missing {need}"));
+        }
+    }
+    Ok(v.replacen(
+        "    return o;",
+        "\n    float2 pcGrid = float2(vin.t0.xy);\n    float2 pcHeightUV = mad(pcGrid, heightmapTexCoordScaleAndOffset.xy,\n                           heightmapTexCoordScaleAndOffset.zw);\n    float pcHeight = texture_heightmap.SampleLevel(sampler0, pcHeightUV, 0.0).x;\n    float3 pcWorld = mad(float3(pcGrid.x, pcHeight, pcGrid.y), posScale.xyz, posOffset.xyz);\n    float4 pcPoint = float4(pcWorld, 1.0);\n    o.pos = float4(dot(pcPoint, viewProjMatrix[0]), dot(pcPoint, viewProjMatrix[1]),\n                   dot(pcPoint, viewProjMatrix[2]), dot(pcPoint, viewProjMatrix[3]));\n    return o;",
+        1,
+    ))
+}
+
+/// `pc_strip_position`: DICE's terrain strip position contract (the decal offset).
+fn pc_strip_position(v: &str) -> Res<String> {
+    for need in ["vin.t0", "heightmapDecalOffsetY", "viewProjMatrix"] {
+        if !v.contains(need) {
+            return Err(format!("TranslateError: strip VS missing {need}"));
+        }
+    }
+    Ok(v.replacen(
+        "    return o;",
+        "\n    float4 pcPoint = float4(vin.t0.x, vin.t0.y + heightmapDecalOffsetY.x, vin.t0.z, 1.0);\n    o.pos = float4(dot(pcPoint, viewProjMatrix[0]), dot(pcPoint, viewProjMatrix[1]),\n                   dot(pcPoint, viewProjMatrix[2]), dot(pcPoint, viewProjMatrix[3]));\n    return o;",
+        1,
+    ))
+}
+
+/// The HLSL of a work item: translated, the PC position contract and alpha test added, packed for SM3.
+fn sources(
+    w: &ShaderDb<'_>,
+    it: &Work,
+    trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
+) -> Res<(String, String)> {
+    let _ = w;
+    let tree = |px: bool, i: usize| -> Res<&xenos::Shader> {
+        match trees.get(&(px, i)) {
+            Some(Ok(t)) => Ok(t),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err(format!("shader {i} not parsed")),
+        }
+    };
+    let mut v = hlsl::translate(tree(false, it.bvs)?, &it.vs).map_err(|e| format!("TranslateError: {e}"))?;
+    let mut p = hlsl::translate(tree(true, it.bps)?, &it.ps).map_err(|e| format!("TranslateError: {e}"))?;
+    if it.dx9_patch {
+        v = dx9::patch_position(&v)?;
+    } else if it.patch {
+        v = pc_patch_position(&v)?;
+    } else if it.strip {
+        v = pc_strip_position(&v)?;
+    }
+    if let Some(c) = it.cutout {
+        p = p.replacen(
+            "    return po;",
+            &format!("    if (!(po.c0.w > {c:?})) discard;\n    return po;"),
+            1,
+        );
+    }
+    if it.vs.sm3 {
+        (v, p) = dx9::pack_interpolators(&v, &p)?;
+    }
+    Ok((v, p))
+}
+
+fn compile(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
+    match d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3) {
+        Ok(c) => Ok(c),
+        Err(e) if dx9 && e.0.contains("X4505") => {
+            // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
+            d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3 | d3dc::PREFER_FLOW_CONTROL)
+                .or_else(|_| d3dc::compile(src, profile, d3dc::PREFER_FLOW_CONTROL))
+                .map_err(|e| format!("CompileError: {e}"))
+        }
+        Err(e) => Err(format!("CompileError: {e}")),
+    }
+}
+
+fn compile_work(
+    dx: u32,
+    vsrc: &str,
+    psrc: &str,
+    named: &BTreeMap<String, (u8, [f32; 4])>,
+    etex: &BTreeSet<String>,
+    vs_engine: &BTreeSet<String>,
+) -> Res<Compiled> {
+    let (vp, pp) = match dx {
+        9 => ("vs_3_0", "ps_3_0"),
+        11 => ("vs_5_0", "ps_5_0"),
+        _ => ("vs_4_0", "ps_4_0"),
+    };
+    let vcode = compile(vsrc, vp, dx == 9)?;
+    let pcode = compile(psrc, pp, dx == 9)?;
+    Ok(if dx == 9 {
+        let (vconsts, pconsts) = (pc::consts_dx9(&vcode), pc::consts_dx9(&pcode));
+        Compiled {
+            vn: pc::dx9_registers(&vconsts),
+            pn: pc::dx9_registers(&pconsts),
+            vrec: pc::named_registers_dx9(&vconsts, named),
+            prec: pc::named_registers_dx9(&pconsts, named),
+            etex: pc::engine_texture_slots_dx9(&pcode, etex),
+            vetex: pc::engine_texture_slots_dx9(&vcode, vs_engine),
+            vconsts,
+            pconsts,
+            vcode,
+            pcode,
+        }
+    } else {
+        Compiled {
+            vconsts: pc::consts_dxbc(&vcode),
+            pconsts: pc::consts_dxbc(&pcode),
+            vn: pc::globals_registers(&vcode),
+            pn: pc::globals_registers(&pcode),
+            vrec: pc::named_registers(&vcode, named),
+            prec: pc::named_registers(&pcode, named),
+            etex: pc::engine_texture_slots(&pcode, etex),
+            vetex: pc::engine_texture_slots(&vcode, vs_engine),
+            vcode,
+            pcode,
+        }
+    })
+}
+
+/// The database being rebuilt, its lookup tables and the arena its new records live in.
+struct Out<'a, 's> {
+    db: &'s mut ShaderDb<'a>,
+    store: &'s dyn Store<'a>,
+    param_ix: HashMap<&'a [u8], usize>,
+    regs_ix: HashMap<&'a [u8], usize>,
+    empty_block: usize,
+    dx: u32,
+}
+
+impl<'a> Out<'a, '_> {
+    fn keep(&self, b: &[u8]) -> &'a [u8] {
+        self.store.keep(b)
+    }
+    fn param(&mut self, b: &[u8]) -> usize {
+        if let Some(&i) = self.param_ix.get(b) {
+            return i;
+        }
+        let k = self.keep(b);
+        self.db.params.push(k);
+        self.param_ix.insert(k, self.db.params.len() - 1);
+        self.db.params.len() - 1
+    }
+    fn own_param(&mut self, b: &[u8]) -> usize {
+        let k = self.keep(b);
+        self.db.params.push(k);
+        self.param_ix.entry(k).or_insert(self.db.params.len() - 1);
+        self.db.params.len() - 1
+    }
+    fn regs(&mut self, t: &[u8]) -> usize {
+        if let Some(&i) = self.regs_ix.get(t) {
+            return i;
+        }
+        let k = self.keep(t);
+        self.db.regs.push(k);
+        self.regs_ix.insert(k, self.db.regs.len() - 1);
+        self.db.regs.len() - 1
+    }
+    fn binding(&mut self, b: &[u8]) -> usize {
+        let k = self.keep(b);
+        self.db.bindings.push(k);
+        self.db.bindings.len() - 1
+    }
+    fn rec_size(&self) -> usize {
+        if self.dx == 9 {
+            pc::SAMPLER_STATE_DX9
+        } else {
+            pc::SAMPLER_STATE
+        }
+    }
+    fn reg_table(&self, code: &[u8]) -> Res<Vec<u8>> {
+        if self.dx == 9 {
+            Ok(pc::resource_table_dx9(code))
+        } else {
+            pc::resource_table_dxbc(code)
+        }
+    }
+    fn stored(&self, code: &[u8]) -> Vec<u8> {
+        if self.dx == 9 {
+            let mut v = vec![0u8];
+            v.extend_from_slice(code);
+            v
+        } else {
+            code.to_vec()
+        }
+    }
+}
+
+/// Dx9: the sampler records a translated pixel shader needs - the Xbox block's material samplers translated, and
+/// for each engine texture it binds (its register table), the donor's own record for that engine texture moved to
+/// this shader's register (the shadow map's point / clamp / flag-1 state, the reflection cube's).
+fn dx9_records(src: &[u8], donor_ps_regs: &[u8], donor_block: &[u8], own_regs: &[u8]) -> Vec<u8> {
+    let mut out = src.to_vec();
+    let have: HashSet<u8> = src.chunks_exact(8).map(|r| r[0]).collect();
+    let donor_slot = |pid: u8| -> Option<u8> {
+        let n = u32le(donor_ps_regs, 0) as usize;
+        (0..n).find_map(|k| {
+            let r = donor_ps_regs.get(4 + 4 * k..8 + 4 * k)?;
+            (r[0] == pid).then_some(r[2])
+        })
+    };
+    let ee = u32le(donor_block, 0x14) as usize;
+    let nd = usize::from(donor_block.get(0x1e).copied().unwrap_or(0));
+    let donor_rec = |slot: u8| -> Option<&[u8]> {
+        (0..nd).find_map(|k| {
+            let r = donor_block.get(ee + 8 * k..ee + 8 * k + 8)?;
+            (r[0] == slot).then_some(r)
+        })
+    };
+    let n = u32le(own_regs, 0) as usize;
+    for k in 0..n {
+        let Some(r) = own_regs.get(4 + 4 * k..8 + 4 * k) else {
+            break;
+        };
+        let (pid, slot) = (r[0], r[2]);
+        if have.contains(&slot) {
+            continue;
+        }
+        if let Some(rec) = donor_slot(pid).and_then(donor_rec) {
+            out.push(slot);
+            out.extend_from_slice(rec.get(1..8).unwrap_or(&[0; 7]));
+        }
+    }
+    out
+}
+
+/// One program to make: what [`commit`] writes.
+struct Make<'p> {
+    template: usize,
+    source: usize,
+    refs: [usize; 4],
+    inputs: Vec<(u32, u32, u32, u32, bool)>,
+    kind: u8,
+    inst: bool,
+    strip: bool,
+    patch: bool,
+    perm0: u8,
+    key: Vec<u8>,
+    pid: [u8; 16],
+    tex: Vec<(u8, u8, Vec<u8>)>,
+    recs: Vec<u8>,
+    work: usize,
+    vtail: Option<&'p [u8]>,
+}
+
+/// Translates `job`'s entries of `db` (PC) from `w` (the Xbox 360 database of the same level); see the module.
+///
+/// # Errors
+/// A record the plan cannot read, or the rebuilt database failing its checks.
+pub fn translate_db<'a>(
+    w: &ShaderDb<'_>,
+    db: &mut ShaderDb<'a>,
+    store: &dyn Store<'a>,
+    job: &Job,
+    tex: &dyn Textures,
+) -> Res<Report> {
+    let dx = job.dx;
+    let low = |v: &[String]| {
+        v.iter()
+            .map(|s| s.to_ascii_lowercase().into_bytes())
+            .collect::<Vec<_>>()
+    };
+    let (pf, sf) = terrain_fragments(dx);
+    let opts = plan::Options {
+        dx,
+        filters: low(&job.filters),
+        exclude: low(&job.exclude),
+        keep_donor: low(&job.keep_donor),
+        only: job.only.clone(),
+        dice_twins: HashSet::new(),
+        bf_layouts: job.bf_layouts.clone(),
+        strip_layout: STRIP_LAYOUT.to_vec(),
+        patch_layouts: patch_layouts(dx).iter().map(|g| g.to_vec()).collect(),
+        patches: PATCHES.as_bytes().to_vec(),
+        terrain_fragments: (pf.as_bytes().to_vec(), sf.as_bytes().to_vec()),
+        soldier: job.soldier,
+    };
+    let mut none = || Ok(HashMap::new());
+    let todo = plan::plan(w, db, &opts, &mut none).map_err(|e| format!("plan: {e}"))?;
+    let mut rep = Report {
+        planned: todo.len(),
+        ..Report::default()
+    };
+    let mut makes: Vec<(usize, Vec<Make<'_>>)> = Vec::new();
+    let mut works: Vec<Work> = Vec::new();
+    let mut work_ix: HashMap<String, usize> = HashMap::new();
+    let mut ctx: Vec<(BTreeMap<String, (u8, [f32; 4])>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
+
+    // the Xbox shaders the plan reads
+    let mut want: BTreeSet<(bool, usize)> = BTreeSet::new();
+    for e in &todo {
+        for p in &e.programs {
+            want.insert((false, p.refs[0] as usize));
+            want.insert((true, p.refs[1] as usize));
+        }
+    }
+    let trees = parse_trees(w, &want);
+    let cutout_cache: std::cell::RefCell<HashMap<usize, bool>> = std::cell::RefCell::new(HashMap::new());
+
+    for (ei, e) in todo.iter().enumerate() {
+        let mut list = Vec::new();
+        let mut err: Option<String> = None;
+        for p in &e.programs {
+            match plan_program(w, db, dx, p, tex, &trees, &cutout_cache) {
+                Ok((work, named, etex, vs_engine, mut mk)) => {
+                    let k = work_key(&work, &mk);
+                    let wi = *work_ix.entry(k).or_insert_with(|| {
+                        works.push(work);
+                        ctx.push((named, etex, vs_engine));
+                        works.len() - 1
+                    });
+                    mk.work = wi;
+                    list.push(mk);
+                }
+                Err(x) => {
+                    err = Some(x);
+                    break;
+                }
+            }
+            if let Err(f) = &p.fragment {
+                err = Some(format!("{f:?}"));
+                break;
+            }
+        }
+        if err.is_none()
+            && let Some(f) = &e.error
+        {
+            err = Some(format!("{f:?}"));
+        }
+        if let Some(x) = err {
+            rep.failed.insert(latin(&e.name), x);
+            continue;
+        }
+        makes.push((ei, list));
+    }
+
+    // translate and compile every distinct program on all cores
+    let built: Vec<Res<Compiled>> = works
+        .par_iter()
+        .zip(ctx.par_iter())
+        .map(|(it, (named, etex, vse))| {
+            let (v, p) = sources(w, it, &trees)?;
+            compile_work(dx, &v, &p, named, etex, vse)
+        })
+        .collect();
+
+    let empty_block = db
+        .params
+        .iter()
+        .position(|p| p.len() == 32 && p.get(0x18) == Some(&0) && p.get(0x1b..0x1f) == Some(&[0, 0, 0, 0]))
+        .ok_or("no empty parameter block in the PC database")?;
+    let mut out = Out {
+        param_ix: db.params.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
+        regs_ix: db.regs.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
+        db,
+        store,
+        empty_block,
+        dx,
+    };
+    let pg: HashMap<Vec<u8>, Vec<u16>> = out.db.groups.iter().map(|(g, v)| (g.to_vec(), v.clone())).collect();
+    let mut drop: HashSet<usize> = HashSet::new();
+    let mut new: Vec<(&'a [u8], &'a [u8])> = Vec::new();
+    let mut vs_objs: HashMap<String, usize> = HashMap::new();
+    let mut ps_objs: HashMap<String, usize> = HashMap::new();
+    for (ei, list) in makes {
+        let e = &todo[ei];
+        match commit(&mut out, w, &list, &built, &mut vs_objs, &mut ps_objs, &mut rep) {
+            Ok(recs) => {
+                if let Some(g) = pg.get(&e.guid) {
+                    drop.extend(g.iter().map(|&i| usize::from(i)));
+                }
+                new.extend(recs);
+                rep.translated += 1;
+            }
+            Err(x) => {
+                rep.failed.insert(latin(&e.name), x);
+            }
+        }
+    }
+    finish(out.db, &drop, new)?;
+    Ok(rep)
+}
+
+fn parse_trees(
+    w: &ShaderDb<'_>,
+    want: &BTreeSet<(bool, usize)>,
+) -> HashMap<(bool, usize), Result<xenos::Shader, String>> {
+    let items: Vec<(bool, usize)> = want.iter().copied().collect();
+    items
+        .par_iter()
+        .map(|&(px, i)| {
+            let code = if px { w.ps.get(i) } else { w.vs.get(i) }.map(|s| s.code);
+            let t = code
+                .ok_or_else(|| format!("XenosError: shader {i} past the section"))
+                .and_then(|c| xenos::parse(c, Some(px)).map_err(|e| format!("XenosError: {e}")));
+            ((px, i), t)
+        })
+        .collect()
+}
+
+fn work_key(it: &Work, mk: &Make<'_>) -> String {
+    let mut types: Vec<(i64, String)> = it.vs.vs_inputs.clone();
+    types.sort();
+    let mut samp: Vec<(i64, i64)> = it.ps.sampler_registers.iter().map(|(a, b)| (*a, *b)).collect();
+    samp.sort_unstable();
+    format!(
+        "{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{}",
+        it.bvs,
+        it.bps,
+        it.vs.instanced,
+        mk.refs,
+        mk.kind,
+        it.dx9_patch,
+        types,
+        it.cutout,
+        it.patch,
+        it.strip,
+        mk.tex.len(),
+        samp.len()
+    ) + &format!("{samp:?}")
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_lines)]
+fn plan_program<'p>(
+    w: &ShaderDb<'_>,
+    db: &ShaderDb<'_>,
+    dx: u32,
+    p: &plan::Program,
+    tex: &dyn Textures,
+    trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
+    cutout_cache: &std::cell::RefCell<HashMap<usize, bool>>,
+) -> Res<(
+    Work,
+    BTreeMap<String, (u8, [f32; 4])>,
+    BTreeSet<String>,
+    BTreeSet<String>,
+    Make<'p>,
+)> {
+    let [bvs, bps, bb1, bb2] = p.refs.map(|x| x as usize);
+    let sm3 = dx == 9;
+    let block2 = w
+        .params
+        .get(bb2)
+        .copied()
+        .ok_or("IndexError: Xbox block past its section")?;
+    let texl = pc::block_texture_list(block2);
+    let (mut samp_map, mut samp_recs) = pc::source_samplers(block2, sm3);
+    if !samp_map.is_empty() && texl.iter().any(|(r, _, _)| !samp_map.contains_key(&i64::from(*r))) {
+        (samp_map, samp_recs) = (BTreeMap::new(), Vec::new());
+    }
+    let vsh = match trees.get(&(false, bvs)) {
+        Some(Ok(t)) => t,
+        Some(Err(e)) => return Err(e.clone()),
+        None => return Err("vertex shader not parsed".into()),
+    };
+    let mut inputs: Vec<(u32, u32, u32, u32, bool)> =
+        p.inputs.iter().map(|&(s, o, f, u)| (s, o, f, u, false)).collect();
+    let types: Vec<(i64, String)> = inputs
+        .iter()
+        .map(|&(_, _, f, u, _)| (i64::from(u), pc::int_format(f).unwrap_or("float4").to_owned()))
+        .collect();
+    let src_prog = w
+        .programs
+        .get(p.source)
+        .copied()
+        .ok_or("IndexError: Xbox program past its section")?;
+    let state = (u32be(src_prog, 16), u32be(src_prog, 20));
+    let mut cutout = None;
+    if state.0 & 0x10 != 0 && state.0 & 1 == 0 {
+        let r = f64::from(state.1 & 0xff) / 255.0;
+        cutout = Some(if r > 0.0 { r } else { 0.5 });
+    } else {
+        let tps = refs(db, p.template)?[1];
+        let d = *cutout_cache
+            .borrow_mut()
+            .entry(tps)
+            .or_insert_with(|| db.ps.get(tps).is_some_and(|s| plan::discards_code(s.code)));
+        if d && !(p.strip || p.patch) {
+            cutout = Some(0.5);
+        }
+    }
+    let wvs = w.vs.get(bvs).ok_or("IndexError: Xbox VS past its section")?;
+    let wps = w.ps.get(bps).ok_or("IndexError: Xbox PS past its section")?;
+    let (named_vs, named_ps, named_info) = named_maps(w, [wvs.param as usize, bb1], [wps.param as usize, bb2]);
+    let engine: BTreeSet<String> = engine_textures(w, bb2)
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| pc::ENGINE_TEXTURES.contains(&n.as_str()))
+        .collect();
+    let vct: HashMap<String, i64> = vsh
+        .constants()
+        .iter()
+        .filter(|c| c.regset.is("sampler"))
+        .map(|c| (c.name.clone(), i64::from(c.reg)))
+        .collect();
+    let mut vs_fetch: HashMap<i64, i64> = HashMap::new();
+    let mut vs_engine = BTreeSet::new();
+    for b in [wvs.param as usize, bb1] {
+        for (en, reg) in engine_textures(w, b) {
+            if pc::ENGINE_TEXTURES.contains(&en.as_str())
+                && let Some(&r) = vct.get(&format!("sampler_{en}"))
+            {
+                vs_fetch.insert(i64::from(reg), r);
+                vs_engine.insert(en);
+            }
+        }
+    }
+    let mut ps_if = hlsl::Interface::new(
+        vsh.header
+            .interpolators
+            .iter()
+            .map(|i| i64::from(i.usage_index))
+            .collect(),
+    );
+    ps_if.interpolators.sort_unstable();
+    ps_if.vs_inputs = types;
+    ps_if.instanced = p.instanced;
+    ps_if.bones_as_world = p.kind == 9;
+    for b in [bb1, bb2] {
+        for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
+            let vals: Vec<f64> = c.values.iter().map(|&x| f64::from(x)).collect();
+            ps_if
+                .material
+                .entry(latin(c.name))
+                .or_insert_with(|| vec![vals.clone()]);
+            ps_if.material_regs.entry(i64::from(c.register)).or_insert(vals);
+        }
+    }
+    for (reg, cube, tn) in &texl {
+        let lowname = tn.to_ascii_lowercase();
+        let hdr = tex.pc(&lowname);
+        if hdr.is_some_and(|h| SINGLE_CHANNEL.contains(&h.format)) {
+            ps_if.sampler_fix.insert(i64::from(*reg), "xxxw".into());
+        } else if *cube == 0 && tex.raw_on_srgb(&lowname) {
+            ps_if.sampler_fix.insert(i64::from(*reg), "xsrgb({})".into());
+        }
+        if sm3
+            && *cube == 0
+            && let Some(h) = hdr
+        {
+            ps_if
+                .texture_dims
+                .insert(i64::from(*reg), (h.width, h.height, h.mips.max(1)));
+        }
+    }
+    ps_if.pc_shadow_atlas = true;
+    ps_if.sampler_registers = samp_map.clone().into_iter().collect();
+    let mut texl = texl;
+    if sm3
+        && let Some(Ok(pst)) = trees.get(&(true, bps))
+        && let Some(m) = sm3_registers(pst, &texl)
+    {
+        ps_if.sampler_registers = m.clone().into_iter().collect();
+        sm3_remap(&mut texl, &mut samp_recs, &m);
+    }
+    ps_if.named_vs = named_vs;
+    ps_if.named_ps = named_ps;
+    ps_if.sm3 = sm3;
+    let mut vs_if = ps_if.clone();
+    if !vs_fetch.is_empty() {
+        vs_if.sampler_registers = vs_fetch.values().map(|&r| (r, 0)).collect();
+        vs_if.fetch_registers = vs_fetch;
+    }
+    if p.instanced {
+        for (j, sem) in hlsl::INSTANCE_SEMANTICS.iter().enumerate() {
+            inputs.push((1, 16 * j as u32, 2, *sem, true));
+        }
+    }
+    let work = Work {
+        vs: vs_if,
+        ps: ps_if,
+        bvs,
+        bps,
+        patch: p.patch,
+        strip: p.strip,
+        cutout,
+        dx9_patch: false,
+    };
+    let mk = Make {
+        template: p.template,
+        source: p.source,
+        refs: [bvs, bps, bb1, bb2],
+        inputs,
+        kind: p.kind,
+        inst: p.instanced,
+        strip: p.strip,
+        patch: p.patch,
+        perm0: p.perm.first().copied().unwrap_or(0),
+        key: p.key.clone(),
+        pid: p.pid,
+        tex: texl,
+        recs: samp_recs,
+        work: 0,
+        vtail: None,
+    };
+    Ok((work, named_info, engine, vs_engine, mk))
+}
+
+#[allow(clippy::too_many_lines)]
+fn commit<'a>(
+    out: &mut Out<'a, '_>,
+    w: &ShaderDb<'_>,
+    list: &[Make<'_>],
+    built: &[Res<Compiled>],
+    vs_objs: &mut HashMap<String, usize>,
+    ps_objs: &mut HashMap<String, usize>,
+    rep: &mut Report,
+) -> Res<Vec<(&'a [u8], &'a [u8])>> {
+    let rs = out.rec_size();
+    // every program of the entry must have compiled, else the entry keeps its donor
+    for m in list {
+        if let Some(Err(e)) = built.get(m.work) {
+            return Err(e.clone());
+        }
+    }
+    let mut made: HashSet<[u8; 16]> = HashSet::new();
+    let mut recs = Vec::new();
+    for m in list {
+        let Some(Ok(c)) = built.get(m.work) else {
+            return Err("not compiled".into());
+        };
+        let [tvs, tps, _tb1, tb2] = refs(out.db, m.template)?;
+        let tvs_param = out.db.vs.get(tvs).ok_or("template VS past its section")?.param as usize;
+        let tps_s = out.db.ps.get(tps).ok_or("template PS past its section")?.clone();
+        let tb2_block = *out.db.params.get(tb2).ok_or("template block past its section")?;
+        let vk = format!(
+            "{}|{}|{:?}|{}|{:?}|{:?}",
+            m.refs[0], m.inst, m.inputs, m.kind, m.work, m.vtail
+        );
+        let vi = if let Some(&i) = vs_objs.get(&vk) {
+            i
+        } else {
+            let vfirst = c.vfirst();
+            let bt = pc::binding_table(
+                &c.vconsts,
+                vfirst.unwrap_or(c.vn),
+                if matches!(m.kind, 1 | 4) { 3 } else { 1 },
+            );
+            let bi = out.binding(&bt);
+            let donor = *out
+                .db
+                .params
+                .get(tvs_param)
+                .ok_or("template VS block past its section")?;
+            let vrec = (!c.vrec.is_empty() || m.strip || m.patch).then_some(c.vrec.as_slice());
+            let own = pc::own_block(donor, c.vn, vrec, vfirst, &c.vetex, rs)?;
+            let pi = out.own_param(&own);
+            let tail = if let Some(t) = m.vtail {
+                t.to_vec()
+            } else if out.dx == 9 {
+                let els: Vec<(u16, u16, u8, u8)> = m
+                    .inputs
+                    .iter()
+                    .map(|&(s, o, f, u, _)| (s as u16, o as u16, pc::d3d9_decl_type(f).unwrap_or(3), u as u8))
+                    .collect();
+                pc::dx9_decl(&els)
+            } else {
+                pc::dx11_layout(&c.vcode, &m.inputs)?
+            };
+            let code = out.stored(&c.vcode);
+            let mut g = code.clone();
+            g.extend_from_slice(&tail);
+            let rt = out.reg_table(&c.vcode)?;
+            let ri = out.regs(&rt);
+            let sh = Shader {
+                guid: out.keep(&md5(&g)),
+                code: out.keep(&code),
+                param: pi as u32,
+                binding: bi as u32,
+                regs: ri as u32,
+                tail: out.keep(&tail),
+            };
+            out.db.vs.push(sh);
+            vs_objs.insert(vk, out.db.vs.len() - 1);
+            out.db.vs.len() - 1
+        };
+        let rt_p = out.reg_table(&c.pcode)?;
+        let src_recs: Vec<u8> = if out.dx == 9 && !m.recs.is_empty() {
+            let donor_regs = out.db.regs.get(tps_s.regs as usize).copied().unwrap_or_default();
+            dx9_records(&m.recs, donor_regs, tb2_block, &rt_p)
+        } else {
+            m.recs.clone()
+        };
+        if src_recs.is_empty() && !m.tex.is_empty() {
+            rep.donor_samplers += 1;
+        }
+        let pk = format!("{}|{:?}", m.work, src_recs);
+        let pi_s = if let Some(&i) = ps_objs.get(&pk) {
+            i
+        } else {
+            let pfirst = c.pfirst();
+            let bt = pc::binding_table(&c.pconsts, pfirst.unwrap_or(c.pn), 1);
+            let bi = out.binding(&bt);
+            let donor = *out
+                .db
+                .params
+                .get(tps_s.param as usize)
+                .ok_or("template PS block past its section")?;
+            let mut own = pc::own_block(donor, c.pn, None, pfirst, &[], rs)?;
+            if !src_recs.is_empty() {
+                own = pc::apply_sampler_block(&own, &src_recs, rs);
+            }
+            let pi = out.own_param(&own);
+            let code = out.stored(&c.pcode);
+            let ri = out.regs(&rt_p);
+            let sh = Shader {
+                guid: out.keep(&md5(&code)),
+                code: out.keep(&code),
+                param: pi as u32,
+                binding: bi as u32,
+                regs: ri as u32,
+                tail: &[],
+            };
+            out.db.ps.push(sh);
+            ps_objs.insert(pk, out.db.ps.len() - 1);
+            out.db.ps.len() - 1
+        };
+        let mut blk = if !m.tex.is_empty() || !c.prec.is_empty() || !c.etex.is_empty() || m.strip || m.patch {
+            pc::program_block(tb2_block, &m.tex, c.pn, &c.prec, &c.etex, c.pfirst(), rs)?
+        } else {
+            tb2_block.to_vec()
+        };
+        if !src_recs.is_empty() {
+            blk = pc::apply_sampler_block(&blk, &src_recs, rs);
+        }
+        let bi = out.param(&blk);
+        if made.contains(&m.pid) {
+            continue;
+        }
+        made.insert(m.pid);
+        let mut rec = out
+            .db
+            .programs
+            .get(m.template)
+            .ok_or("template program past its section")?
+            .to_vec();
+        if m.perm0 == 0 || m.strip || m.patch {
+            let sp = w.programs.get(m.source).copied().unwrap_or_default();
+            rec[16..20].copy_from_slice(&u32be(sp, 16).to_le_bytes());
+            rec[20..24].copy_from_slice(&u32be(sp, 20).to_le_bytes());
+        }
+        rec[..16].copy_from_slice(&m.pid);
+        for (k, v) in [vi, pi_s, out.empty_block, bi].into_iter().enumerate() {
+            rec[0x20 + 4 * k..0x24 + 4 * k].copy_from_slice(&(v as u32).to_le_bytes());
+        }
+        recs.push((out.keep(&rec), out.keep(&m.key)));
+    }
+    Ok(recs)
+}
+
+/// The programs re-sorted with the dropped ones out and the new ones in, the groups rebuilt, the checks run.
+fn finish<'a>(db: &mut ShaderDb<'a>, drop: &HashSet<usize>, new: Vec<(&'a [u8], &'a [u8])>) -> Res<()> {
+    let mut all: Vec<(&'a [u8], &'a [u8])> = db
+        .programs
+        .iter()
+        .zip(&db.keys)
+        .enumerate()
+        .filter(|(i, _)| !drop.contains(i))
+        .map(|(_, (p, k))| (*p, *k))
+        .collect();
+    all.extend(new);
+    all.sort_by(|a, b| a.0.get(..16).cmp(&b.0.get(..16)));
+    db.programs = all.iter().map(|r| r.0).collect();
+    db.keys = all.iter().map(|r| r.1).collect();
+    let mut by: HashMap<&[u8], Vec<u16>> = HashMap::new();
+    for (i, k) in db.keys.iter().enumerate() {
+        by.entry(k.get(..16).unwrap_or_default()).or_default().push(i as u16);
+    }
+    for g in &mut db.groups {
+        g.1 = by.remove(g.0).unwrap_or_default();
+    }
+    if db.programs.len() > 0xffff {
+        return Err(format!("{} programs: past the u16 group index", db.programs.len()));
+    }
+    let problems = crate::check(db);
+    if !problems.is_empty() {
+        return Err(format!(
+            "check failed: {}",
+            problems.iter().take(5).cloned().collect::<Vec<_>>().join("; ")
+        ));
+    }
+    Ok(())
+}
+
+/// Dx9 terrain patches (`translate_dx9_patches`): DICE's Dx9 patch programs (fragment `MainBuffer`, the height as
+/// vertex stream 1) rebuilt with the Xbox patch shaders - one per template program, main pass from the Xbox main
+/// program, depth-only from its depth program; the vertex declaration the template's.
+///
+/// # Errors
+/// As [`translate_db`].
+#[allow(clippy::too_many_lines)]
+pub fn translate_dx9_patches<'a>(
+    w: &ShaderDb<'_>,
+    db: &mut ShaderDb<'a>,
+    store: &dyn Store<'a>,
+    entries: &BTreeSet<Vec<u8>>,
+    tex: &dyn Textures,
+) -> Res<Report> {
+    let mut rep = Report::default();
+    let wnames: HashMap<&[u8], &[u8]> = w.entries.iter().map(|e| (&*e.name, e.guid)).collect();
+    let wg: HashMap<&[u8], &[u16]> = w.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    let dnames: HashMap<Vec<u8>, Vec<u8>> = db.entries.iter().map(|e| (e.name.to_vec(), e.guid.to_vec())).collect();
+    let pg: HashMap<Vec<u8>, Vec<u16>> = db.groups.iter().map(|(g, v)| (g.to_vec(), v.clone())).collect();
+    let tails: Vec<&'a [u8]> = db.vs.iter().map(|s| s.tail).collect();
+    let mut want = BTreeSet::new();
+    let mut per: Vec<(Vec<u8>, Vec<u8>, Vec<(usize, usize)>)> = Vec::new();
+    for en in entries {
+        rep.planned += 1;
+        let (Some(eg), Some(dg)) = (wnames.get(en.as_slice()), dnames.get(en)) else {
+            continue;
+        };
+        let Some(dprogs) = pg.get(dg).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let wprogs = wg.get(eg).copied().unwrap_or_default();
+        let pass = |i: u16| w.keys.get(usize::from(i)).and_then(|k| k.get(0x30)).copied();
+        let main: Vec<usize> = wprogs
+            .iter()
+            .filter(|&&i| pass(i) == Some(0))
+            .map(|&i| usize::from(i))
+            .collect();
+        let z: Vec<usize> = wprogs
+            .iter()
+            .filter(|&&i| pass(i) == Some(5))
+            .map(|&i| usize::from(i))
+            .collect();
+        let Some(&m0) = main.first() else { continue };
+        let mut items = Vec::new();
+        for &ti in dprogs {
+            let ti = usize::from(ti);
+            let tpass = db.keys.get(ti).and_then(|k| k.get(0x30)).copied().unwrap_or(0);
+            let bi = if tpass == 5 {
+                z.first().copied().unwrap_or(m0)
+            } else {
+                m0
+            };
+            let r = xrefs(w, bi);
+            want.insert((false, r[0]));
+            want.insert((true, r[1]));
+            items.push((ti, bi));
+        }
+        per.push((en.clone(), dg.clone(), items));
+    }
+    let trees = parse_trees(w, &want);
+    let mut works: Vec<Work> = Vec::new();
+    let mut ctx = Vec::new();
+    let mut work_ix: HashMap<String, usize> = HashMap::new();
+    let mut makes: Vec<(Vec<u8>, Vec<u8>, Result<Vec<Make<'_>>, String>)> = Vec::new();
+    for (en, dg, items) in &per {
+        let mut list = Vec::new();
+        let mut err = None;
+        for &(ti, bi) in items {
+            let [bvs, bps, bb1, bb2] = xrefs(w, bi);
+            let Some(Ok(vsh)) = trees.get(&(false, bvs)) else {
+                err = Some("XenosError: patch vertex shader".to_owned());
+                break;
+            };
+            let block2 = w.params.get(bb2).copied().unwrap_or_default();
+            let texl = pc::block_texture_list(block2);
+            let (mut samp_map, mut samp_recs) = pc::source_samplers(block2, true);
+            if !samp_map.is_empty() && texl.iter().any(|(r, _, _)| !samp_map.contains_key(&i64::from(*r))) {
+                (samp_map, samp_recs) = (BTreeMap::new(), Vec::new());
+            }
+            let _ = samp_map;
+            let wvs = w.vs.get(bvs).map_or(0, |s| s.param as usize);
+            let wps = w.ps.get(bps).map_or(0, |s| s.param as usize);
+            let (named_vs, named_ps, named_info) = named_maps(w, [wvs, bb1], [wps, bb2]);
+            let engine: BTreeSet<String> = engine_textures(w, bb2)
+                .into_iter()
+                .map(|(n, _)| n)
+                .filter(|n| pc::ENGINE_TEXTURES.contains(&n.as_str()))
+                .collect();
+            let mut iface = hlsl::Interface::new(
+                vsh.header
+                    .interpolators
+                    .iter()
+                    .map(|i| i64::from(i.usage_index))
+                    .collect(),
+            );
+            iface.interpolators.sort_unstable();
+            let mut vin: BTreeMap<i64, String> = vsh
+                .header
+                .vertex_elements
+                .iter()
+                .map(|e| (i64::from(e.usage_index), "float4".to_owned()))
+                .collect();
+            vin.entry(0).or_insert_with(|| "float4".into());
+            vin.entry(1).or_insert_with(|| "float4".into());
+            iface.vs_inputs = vin.into_iter().collect();
+            for b in [bb1, bb2] {
+                for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
+                    let vals: Vec<f64> = c.values.iter().map(|&x| f64::from(x)).collect();
+                    iface
+                        .material
+                        .entry(latin(c.name))
+                        .or_insert_with(|| vec![vals.clone()]);
+                    iface.material_regs.entry(i64::from(c.register)).or_insert(vals);
+                }
+            }
+            for (reg, cube, tn) in &texl {
+                let lowname = tn.to_ascii_lowercase();
+                let hdr = tex.pc(&lowname);
+                if hdr.is_some_and(|h| SINGLE_CHANNEL.contains(&h.format)) {
+                    iface.sampler_fix.insert(i64::from(*reg), "xxxw".into());
+                } else if *cube == 0 && tex.raw_on_srgb(&lowname) {
+                    iface.sampler_fix.insert(i64::from(*reg), "xsrgb({})".into());
+                }
+                if *cube == 0
+                    && let Some(h) = hdr
+                {
+                    iface
+                        .texture_dims
+                        .insert(i64::from(*reg), (h.width, h.height, h.mips.max(1)));
+                }
+            }
+            iface.pc_shadow_atlas = true;
+            iface.named_vs = named_vs;
+            iface.named_ps = named_ps;
+            iface.sm3 = true;
+            let mut texl = texl;
+            if let Some(Ok(pst)) = trees.get(&(true, bps))
+                && let Some(m) = sm3_registers(pst, &texl)
+            {
+                iface.sampler_registers = m.clone().into_iter().collect();
+                sm3_remap(&mut texl, &mut samp_recs, &m);
+            }
+            let mut viface = iface.clone();
+            // the patch VS's height-map fetch constant -> its sampler register (as the object path's vs_fetch)
+            let vct: HashMap<String, i64> =
+                vsh.constants().iter().filter(|c| c.regset.is("sampler")).map(|c| (c.name.clone(), i64::from(c.reg))).collect();
+            let mut vs_fetch: HashMap<i64, i64> = HashMap::new();
+            for b in [wvs, bb1] {
+                for (en, reg) in engine_textures(w, b) {
+                    if pc::ENGINE_TEXTURES.contains(&en.as_str())
+                        && let Some(&r) = vct.get(&format!("sampler_{en}"))
+                    {
+                        vs_fetch.insert(i64::from(reg), r);
+                    }
+                }
+            }
+            if !vs_fetch.is_empty() {
+                viface.sampler_registers = vs_fetch.values().map(|&r| (r, 0)).collect();
+                viface.fetch_registers = vs_fetch;
+            }
+            // DICE's Dx9 patches stream the height (v1.x, SHORT4N: h = v1.x * 0.5 + 0.5; SC1 disassembly of mp_012gr)
+            viface.fetch_override.insert(
+                "texture_heightmap".into(),
+                "float4(vin.t1.x * 0.5 + 0.5, 0.0, 0.0, 0.0)".into(),
+            );
+            let tvs = match refs(db, ti) {
+                Ok(r) => r[0],
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            };
+            let tail = tails.get(tvs).copied();
+            let work = Work {
+                vs: viface,
+                ps: iface,
+                bvs,
+                bps,
+                patch: true,
+                strip: false,
+                cutout: None,
+                dx9_patch: true,
+            };
+            let mk = Make {
+                template: ti,
+                source: bi,
+                refs: [bvs, bps, bb1, bb2],
+                inputs: Vec::new(),
+                kind: 0,
+                inst: false,
+                strip: false,
+                patch: true,
+                perm0: 0,
+                key: db.keys.get(ti).map(|k| k.to_vec()).unwrap_or_default(),
+                pid: {
+                    let mut v = b"sc1_dx9_patch:".to_vec();
+                    v.extend_from_slice(en);
+                    v.extend_from_slice(db.keys.get(ti).copied().unwrap_or_default());
+                    md5(&v)
+                },
+                tex: texl,
+                recs: samp_recs,
+                work: 0,
+                vtail: tail,
+            };
+            let k = work_key(&work, &mk) + &format!("{tail:?}");
+            let wi = *work_ix.entry(k).or_insert_with(|| {
+                works.push(work);
+                ctx.push((named_info, engine, BTreeSet::new()));
+                works.len() - 1
+            });
+            list.push(Make { work: wi, ..mk });
+        }
+        makes.push((en.clone(), dg.clone(), err.map_or(Ok(list), Err)));
+    }
+    let built: Vec<Res<Compiled>> = works
+        .par_iter()
+        .zip(ctx.par_iter())
+        .map(|(it, (named, etex, vse))| {
+            let (v, p) = sources(w, it, &trees)?;
+            compile_work(9, &v, &p, named, etex, vse)
+        })
+        .collect();
+    let empty_block = db
+        .params
+        .iter()
+        .position(|p| p.len() == 32 && p.get(0x18) == Some(&0) && p.get(0x1b..0x1f) == Some(&[0, 0, 0, 0]))
+        .ok_or("no empty parameter block in the PC database")?;
+    let mut out = Out {
+        param_ix: db.params.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
+        regs_ix: db.regs.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
+        db,
+        store,
+        empty_block,
+        dx: 9,
+    };
+    let mut drop = HashSet::new();
+    let mut new = Vec::new();
+    let (mut vs_objs, mut ps_objs) = (HashMap::new(), HashMap::new());
+    for (en, dg, list) in makes {
+        let r = list.and_then(|l| commit(&mut out, w, &l, &built, &mut vs_objs, &mut ps_objs, &mut rep));
+        match r {
+            Ok(recs) => {
+                if let Some(g) = pg.get(&dg) {
+                    drop.extend(g.iter().map(|&i| usize::from(i)));
+                }
+                new.extend(recs);
+                rep.translated += 1;
+            }
+            Err(x) => {
+                rep.failed.insert(latin(&en), x);
+            }
+        }
+    }
+    finish(out.db, &drop, new)?;
+    Ok(rep)
+}
