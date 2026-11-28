@@ -70,8 +70,9 @@ pub struct Inputs<'x> {
     pub keep_donor: Vec<String>,
     /// Translate the soldiers with DICE's soldier layouts wired by meaning.
     pub soldier: bool,
-    /// BF1943 builds: also translate the WW2 hand-held weapons and their rifle-grenade projectiles (off: they keep
-    /// their DICE donors, KB K26).
+    /// BF1943 builds: also translate the hand-held weapons whose model is BF1943's own ([`BF1943_WEAPON_MESHES`]; off:
+    /// they keep their DICE donors, KB K26). The weapons built on DICE's BFBC2 models and the rifle grenades keep
+    /// DICE's shaders either way (not BF1943 models).
     pub weapons: bool,
 }
 
@@ -547,7 +548,8 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     let job = Job {
         dx,
         filters: vec!["objects/".into(), "characters/".into(), "levels/".into()],
-        exclude: if inp.weapons { Vec::new() } else { WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect() },
+        // the BF1943-model weapons, when asked for, come through translate_matched's table alone
+        exclude: WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect(),
         keep_donor: inp.keep_donor.clone(),
         bf_layouts: src.bf.clone(),
         soldier: inp.soldier,
