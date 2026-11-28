@@ -1,0 +1,23 @@
+[package]
+name = "x360-frostbite-shaders"
+description = "Frostbite 1.5 PC shader databases built from Xbox 360 ones: the database reader / writer / merger and the translation plan (from bfbc2-tool-suite), the PC back end (d3dcompiler_47, binding tables, parameter blocks), the Dx9 lowering, and the level / scene builders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rayon.workspace = true
+regex.workspace = true
+bumpalo.workspace = true
+libloading.workspace = true
+x360-xenos-shader.workspace = true
+x360-frostbite = { workspace = true, default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

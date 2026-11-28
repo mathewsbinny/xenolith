@@ -23,6 +23,7 @@ members = [
     "middleware/granny",
     "engines/frostbite-core",
     "engines/frostbite",
+    "engines/frostbite-shaders",
     "apps/xenolith",
 ]
 
@@ -42,6 +43,7 @@ x360-havok = { path = "middleware/havok" }
 x360-granny = { path = "middleware/granny" }
 frostbite-core = { path = "engines/frostbite-core" }
 x360-frostbite = { path = "engines/frostbite" }
+x360-frostbite-shaders = { path = "engines/frostbite-shaders" }
 
 thiserror = "=2.0.21"
 rayon = "=1.12.0"
@@ -54,6 +56,9 @@ eframe = { version = "=0.36.2", default-features = false, features = ["accesskit
 egui_dock = { version = "=0.21.1", features = ["serde"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.151"
+# the shader builder: the merge store (as bfbc2-tool-suite) and d3dcompiler_47 loaded at run time
+bumpalo = "=3.20.3"
+libloading = "=0.8.9"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

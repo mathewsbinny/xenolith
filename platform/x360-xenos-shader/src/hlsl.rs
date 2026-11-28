@@ -185,6 +185,17 @@ pub struct Interface {
     pub trace_nan: bool,
     /// `probe` (debug): None when empty.
     pub probe: Option<Vec<String>>,
+    /// Shader model 3 (Direct3D 9, `vs_3_0` / `ps_3_0`) instead of 4 / 5: `sampler2D` / `samplerCUBE` on the
+    /// fetch's own register, `tex2D*` sampling, `POSITION` / `VPOS` / `VFACE` / `COLOR` semantics, float vertex
+    /// inputs, and Direct3D 9's own multiply (0 x anything is 0 in the hardware: no `xmul` select).
+    pub sm3: bool,
+    /// Shader model 3: each 2D texture's (width, height, mip levels) by sampler register, from the texture the
+    /// program binds there; SM3 cannot ask a texture its size, so an unnormalized or point fetch of a texture not
+    /// listed is refused (never guessed).
+    pub texture_dims: HashMap<i64, (u32, u32, u32)>,
+    /// A fetch from the named texture (`texture_<name>`) replaced by this expression (a float4): the Dx9 terrain
+    /// patch's height, which DICE's Dx9 renderer streams as a vertex input instead of a vertex texture.
+    pub fetch_override: HashMap<String, String>,
 }
 
 impl Interface {
@@ -207,6 +218,9 @@ impl Interface {
             fetch_registers: HashMap::new(),
             trace_nan: false,
             probe: None,
+            sm3: false,
+            texture_dims: HashMap::new(),
+            fetch_override: HashMap::new(),
         }
     }
 }
@@ -468,7 +482,23 @@ impl<'a> Emitter<'a> {
             } else {
                 "Texture2D"
             };
-            self.textures.push(format!("{typ} {tex} : register(t{});", c.reg));
+            if self.iface.sm3 {
+                let st = if typ == "TextureCube" {
+                    "samplerCUBE"
+                } else {
+                    "sampler2D"
+                };
+                // SM3 samples through s0 - s15: the register `sampler_registers` gives (compacted), else its own
+                let r = self
+                    .iface
+                    .sampler_registers
+                    .get(&i64::from(c.reg))
+                    .copied()
+                    .unwrap_or(i64::from(c.reg));
+                self.textures.push(format!("{st} {tex} : register(s{r});"));
+            } else {
+                self.textures.push(format!("{typ} {tex} : register(t{});", c.reg));
+            }
             self.samplers.insert(i64::from(c.reg), Sampler { tex, typ, name });
         }
         Ok(())
@@ -811,6 +841,41 @@ impl<'a> Emitter<'a> {
             )));
         };
         let (tex, typ, name) = (s.tex.clone(), s.typ, s.name.clone());
+        if let Some(expr) = self.iface.fetch_override.get(&tex) {
+            let expr = expr.clone();
+            self.w(format!("float4 f{address} = {expr};"));
+            self.fetch_write(ins, &format!("f{address}"));
+            return Ok(());
+        }
+        let sm3 = self.iface.sm3;
+        let dims = self.iface.texture_dims.get(&reg).copied();
+        // SM3: DICE's Dx9 shaders take the shadow map's size from the engine constant (id 37), as here
+        let shadow_size: Option<String> = (sm3 && name == SHADOW).then(|| {
+            let pre = "float4 outdoorLightShadowmapSizeAndInvSize";
+            match self.globals.iter().find(|g| g.starts_with(pre)) {
+                Some(g) if g.as_bytes().get(pre.len()) == Some(&b'[') => {
+                    "outdoorLightShadowmapSizeAndInvSize[0]".to_owned()
+                }
+                Some(_) => "outdoorLightShadowmapSizeAndInvSize".to_owned(),
+                None => {
+                    self.globals.push(format!("{pre};"));
+                    "outdoorLightShadowmapSizeAndInvSize".to_owned()
+                }
+            }
+        });
+        let tdim = |what: &str| -> Result<String> {
+            if !sm3 {
+                return Ok(format!("tdim({tex})"));
+            }
+            if let Some(sz) = &shadow_size {
+                return Ok(format!("{sz}.xy"));
+            }
+            dims.map(|(w, h, _)| format!("float2({w}.0, {h}.0)")).ok_or_else(|| {
+                terr(format!(
+                    "SM3: {what} of {tex} needs its size, and the texture is not known"
+                ))
+            })
+        };
         let sampler = format!(
             "sampler{}",
             self.iface.sampler_registers.get(&reg).copied().unwrap_or(1)
@@ -827,7 +892,7 @@ impl<'a> Emitter<'a> {
             if typ != "Texture2D" {
                 return Err(terr("unnormalized cube sampling is not supported"));
             }
-            src = format!("({src} / tdim({tex}))");
+            src = format!("({src} / {})", tdim("an unnormalized fetch")?);
         }
         let explicit_lod = t.use_register_lod || !t.use_computed_lod || !self.ps;
         let lod = if t.use_register_lod {
@@ -851,8 +916,9 @@ impl<'a> Emitter<'a> {
         }
         let (o0, o1) = (hlsl_float(t.offset_x), hlsl_float(t.offset_y));
         if op.starts_with("getWeights") {
+            let d = tdim("getWeights")?;
             self.w(format!(
-                "float4 f{address} = float4(frac({src} * tdim({tex}) - 0.5 + float2({o0}, {o1})), 0.0, 0.0);"
+                "float4 f{address} = float4(frac({src} * {d} - 0.5 + float2({o0}, {o1})), 0.0, 0.0);"
             ));
             self.fetch_write(ins, &format!("f{address}"));
             return Ok(());
@@ -860,7 +926,24 @@ impl<'a> Emitter<'a> {
         if !op.starts_with("tfetch") {
             return Err(terr(format!("fetch op {op}")));
         }
+        let ps = self.ps;
         let sample = |coord: &str| {
+            if sm3 {
+                let cube = typ == "TextureCube";
+                let (f, sw) = if cube { ("texCUBE", "xyz") } else { ("tex2D", "xy") };
+                let pad = if cube { "" } else { ", 0.0" };
+                return if explicit_lod || !ps {
+                    let l = if explicit_lod { lod.clone() } else { "0.0".into() };
+                    format!("{f}lod({tex}, float4(({coord}).{sw}{pad}, {l}))")
+                } else if t.lod_bias != 0.0 {
+                    format!(
+                        "{f}bias({tex}, float4(({coord}).{sw}{pad}, {}))",
+                        hlsl_float(t.lod_bias)
+                    )
+                } else {
+                    format!("{f}({tex}, ({coord}).{sw})")
+                };
+            }
             if explicit_lod {
                 format!("{tex}.SampleLevel({sampler}, {coord}, {lod})")
             } else if t.lod_bias != 0.0 {
@@ -877,7 +960,23 @@ impl<'a> Emitter<'a> {
             };
             sample(&coord)
         } else if name == SHADOW || (t.mag_filter == "point" && t.min_filter == "point") {
-            if explicit_lod {
+            if sm3 {
+                let dim = format!("fetchDim{address}");
+                let l = if explicit_lod { lod.clone() } else { "0.0".into() };
+                if let Some(size) = &shadow_size {
+                    self.w(format!("float3 {dim} = float3({size}.xy, 0.0);"));
+                } else {
+                    let (w, h, n) = dims.ok_or_else(|| {
+                        terr(format!(
+                            "SM3: a point fetch of {tex} needs its size, and the texture is not known"
+                        ))
+                    })?;
+                    self.w(format!("float3 {dim} = xsizeLod(float3({w}.0, {h}.0, {n}.0), {l});"));
+                }
+                format!(
+                    "tex2Dlod({tex}, float4((clamp(floor(({src}).xy * {dim}.xy + float2({o0}, {o1})), 0.0, {dim}.xy - 1.0) + 0.5) / {dim}.xy, 0.0, {dim}.z))"
+                )
+            } else if explicit_lod {
                 let dim = format!("fetchDim{address}");
                 self.w(format!("float3 {dim} = tsizeLod({tex}, {lod});"));
                 format!(
@@ -892,7 +991,7 @@ impl<'a> Emitter<'a> {
             let coord = if t.offset_x == 0.0 && t.offset_y == 0.0 {
                 src.clone()
             } else {
-                format!("({src} + float2({o0}, {o1}) / tdim({tex}))")
+                format!("({src} + float2({o0}, {o1}) / {})", tdim("an offset fetch")?)
             };
             sample(&coord)
         };
@@ -1010,6 +1109,110 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn has_non_nested_forward_jumps(lst: &[Cf]) -> bool {
+        fn check(lst: &[Cf], start: usize, end: usize) -> std::result::Result<(), bool> {
+            let mut i = start;
+            while i < end {
+                let Some(cf) = lst.get(i) else { break };
+                if cf.op() == "cond_jmp"
+                    && let CfKind::Jump { address, .. } = cf.kind
+                {
+                    match lst.iter().position(|c| c.index == address) {
+                        Some(t) if t > i && t <= end => {
+                            check(lst, i + 1, t)?;
+                            i = t;
+                            continue;
+                        }
+                        Some(t) if t > i => return Err(true),
+                        _ => return Err(false),
+                    }
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        // Only a shader whose every jump the forward emitter takes (forward, not on a bool constant): any other
+        // keeps the nested emitter, so it fails with the same error as before.
+        let all_forward = lst.iter().enumerate().all(|(i, cf)| match cf.kind {
+            CfKind::Jump { address, type_, .. } if cf.op() == "cond_jmp" => {
+                !matches!(type_, CfType::Conditional)
+                    && lst.iter().position(|c| c.index == address).is_some_and(|t| t > i)
+            }
+            _ => true,
+        });
+        all_forward && matches!(check(lst, 0, lst.len()), Err(true))
+    }
+
+    /// Forward-only CFG emitter for shaders with overlapping forward jumps (e.g. if/else blocks).
+    /// Emits `int _cf = 0;` with `if (_cf <= k)` guards so any forward jump `k -> t` (`t > k`)
+    /// is mathematically exact without loops (spec XSH-CF-1). The blocks it takes are the nested emitter's:
+    /// a `cond_exec` on a bool constant is refused as there (`control flow cond_exec is not supported`), not run
+    /// unconditionally.
+    fn cfs_forward(&mut self, lst: &[Cf]) -> Result<()> {
+        let sh = self.sh;
+        self.w("int _cf = 0;");
+        for (i, cf) in lst.iter().enumerate() {
+            let op = cf.op();
+            match op {
+                "exec" | "exec_end" | "cond_exec_pred" | "cond_exec_pred_end" => {
+                    let (is_end, condition) = match cf.kind {
+                        CfKind::Exec { is_end, condition, .. } => (is_end, condition.unwrap_or(0) != 0),
+                        _ => (false, false),
+                    };
+                    if is_end && i != lst.len() - 1 && lst.iter().skip(i + 1).any(|c| c.op() != "alloc") {
+                        return Err(terr("exec_end before the last CF"));
+                    }
+                    self.w(format!("if (_cf <= {i}) {{"));
+                    self.depth += 1;
+                    let pred_block = op.starts_with("cond_exec_pred");
+                    if pred_block {
+                        self.w(format!("if (p0 == {}) {{", py_true(condition)));
+                        self.depth += 1;
+                        self.block_pred = Some(condition);
+                    } else {
+                        self.block_pred = None;
+                    }
+                    for &k in cf.instructions.as_deref().unwrap_or(&[]) {
+                        if let Some(ins) = sh.instructions.get(k) {
+                            self.instr(ins)?;
+                        }
+                    }
+                    if pred_block {
+                        self.depth -= 1;
+                        self.w("}");
+                    }
+                    self.block_pred = None;
+                    self.depth -= 1;
+                    self.w("}");
+                }
+                "alloc" | "nop" => {}
+                "cond_jmp" => {
+                    let CfKind::Jump {
+                        address,
+                        type_,
+                        condition,
+                        ..
+                    } = cf.kind
+                    else {
+                        return Err(TranslateError::Unsupported("a jump without its fields"));
+                    };
+                    let t = match lst.iter().position(|c| c.index == address) {
+                        Some(t) if t > i => t,
+                        _ => return Err(terr(format!("jump to cf {address} is not a nested forward jump"))),
+                    };
+                    let jump_cond = match type_ {
+                        CfType::Unconditional => "true".to_owned(),
+                        CfType::Predicated => format!("p0 == {}", py_true(condition != 0)),
+                        CfType::Conditional => return Err(terr("bool-constant jump")),
+                    };
+                    self.w(format!("if (_cf <= {i} && ({jump_cond})) {{ _cf = {t}; }}"));
+                }
+                _ => return Err(terr(format!("control flow {op} is not supported"))),
+            }
+        }
+        Ok(())
+    }
+
     // ------------------------------------------------------------------------------------------- whole shader
     fn run(mut self) -> Result<String> {
         let sh = self.sh;
@@ -1028,7 +1231,11 @@ impl<'a> Emitter<'a> {
                 self.vfetch_element.insert(el.fetch_address, el.usage_index);
             }
         }
-        self.cfs(&sh.cf, 0, sh.cf.len())?;
+        if Self::has_non_nested_forward_jumps(&sh.cf) {
+            self.cfs_forward(&sh.cf)?;
+        } else {
+            self.cfs(&sh.cf, 0, sh.cf.len())?;
+        }
         let body = std::mem::take(&mut self.lines);
         self.assemble(&body)
     }
@@ -1039,7 +1246,11 @@ impl<'a> Emitter<'a> {
         let mut out = Text(String::with_capacity(body.len() + HELPERS.len() + 4096));
         out.push("// translated from Xbox 360 (Xenos) microcode");
         out.push("#define xsel(c, a, b) ((c) ? (a) : (b))");
-        out.push(HELPERS);
+        if iface.sm3 {
+            out.push(sm3_helpers());
+        } else {
+            out.push(HELPERS);
+        }
         if self.need_world || (!self.ps && iface.instanced) {
             for need in ["worldMatrix", "viewProjMatrix"] {
                 let p = format!("float4 {need}[");
@@ -1055,6 +1266,9 @@ impl<'a> Emitter<'a> {
         let mut slots: Vec<i64> = iface.sampler_registers.values().copied().chain([1]).collect();
         slots.sort_unstable();
         slots.dedup();
+        if iface.sm3 {
+            slots.clear();
+        }
         for slot in slots {
             if !(0..16).contains(&slot) {
                 return Err(terr("Sampler register outside the PC range"));
@@ -1063,7 +1277,13 @@ impl<'a> Emitter<'a> {
         }
         let inter = &iface.interpolators;
         out.push("struct V2P {");
-        out.push("    float4 pos : SV_Position;");
+        if !iface.sm3 {
+            out.push("    float4 pos : SV_Position;");
+        } else if !self.ps {
+            out.push("    float4 pos : POSITION;");
+        } else if inter.is_empty() {
+            out.push("    float4 unused : TEXCOORD0;");
+        }
         out.extend(inter.iter().map(|k| format!("    float4 t{k} : TEXCOORD{k};")));
         out.push("};");
         let mut regs: Vec<i64> = self
@@ -1094,11 +1314,18 @@ impl<'a> Emitter<'a> {
             let outs: Vec<u32> = (0..4).filter(|k| h.outputs() >> k & 1 != 0).collect();
             let mut s = String::from("struct PSOut {");
             for k in &outs {
-                let _ = write!(s, " float4 c{k} : SV_Target{k};");
+                let sem = if iface.sm3 { "COLOR" } else { "SV_Target" };
+                let _ = write!(s, " float4 c{k} : {sem}{k};");
             }
             s.push_str(" };");
             out.push(s);
-            out.push("PSOut main(V2P i, bool frontFace : SV_IsFrontFace) {");
+            if !iface.sm3 {
+                out.push("PSOut main(V2P i, bool frontFace : SV_IsFrontFace) {");
+            } else if h.sc_output_screen_xy() {
+                out.push("PSOut main(V2P i, float2 vpos : VPOS, float vface : VFACE) {");
+            } else {
+                out.push("PSOut main(V2P i) {");
+            }
             out.extend(decl);
             out.extend(outs.iter().map(|k| format!("    float4 oC{k} = 0.0;")));
             for it in &h.interpolators {
@@ -1112,10 +1339,15 @@ impl<'a> Emitter<'a> {
             }
             if h.sc_output_screen_xy() {
                 let n = h.param_gen_pos();
-                out.push(format!("    r{n} = float4(floor(i.pos.xy), 0.0, 0.0);"));
-                out.push(format!(
-                    "    if (!frontFace) r{n}.x = asfloat(asuint(r{n}.x) | 0x80000000u);"
-                ));
+                if iface.sm3 {
+                    out.push(format!("    r{n} = float4(floor(vpos), 0.0, 0.0);"));
+                    out.push(format!("    if (vface < 0.0) r{n}.x = -abs(r{n}.x);"));
+                } else {
+                    out.push(format!("    r{n} = float4(floor(i.pos.xy), 0.0, 0.0);"));
+                    out.push(format!(
+                        "    if (!frontFace) r{n}.x = asfloat(asuint(r{n}.x) | 0x80000000u);"
+                    ));
+                }
             }
             out.0.push_str(body);
             out.push("    PSOut po;");
@@ -1145,7 +1377,10 @@ impl<'a> Emitter<'a> {
             out.push("struct VIn {");
             let mut inputs: Vec<&(i64, String)> = iface.vs_inputs.iter().collect();
             inputs.sort();
-            out.extend(inputs.iter().map(|(k, typ)| format!("    {typ} t{k} : TEXCOORD{k};")));
+            out.extend(inputs.iter().map(|(k, typ)| {
+                let typ = if iface.sm3 { "float4" } else { typ.as_str() };
+                format!("    {typ} t{k} : TEXCOORD{k};")
+            }));
             if iface.instanced {
                 out.extend(
                     INSTANCE_SEMANTICS
@@ -1175,6 +1410,34 @@ impl<'a> Emitter<'a> {
         out.push("}");
         Ok(out.0)
     }
+}
+
+/// [`HELPERS`] for shader model 3: no `GetDimensions` (sizes come from [`Interface::texture_dims`]; `xsizeLod`
+/// gives a level's size and number as `tsizeLod` does), and Direct3D 9's own multiply, which gives 0 for 0 x
+/// anything in the hardware (the rule `xmul` emulates on shader model 4 / 5).
+#[must_use]
+pub fn sm3_helpers() -> String {
+    let mut h = HELPERS.to_owned();
+    if let (Some(a), Some(b)) = (h.find("float3 tsizeLod("), h.find("float4 xcube(")) {
+        h.replace_range(a..b, "");
+    }
+    h = h.replace(
+        "float2 tdim(Texture2D t) { uint w, h; t.GetDimensions(w, h); return float2(w, h); }\n",
+        "",
+    );
+    h = h.replace(
+        "float4 xmul(float4 a, float4 b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }",
+        "float4 xmul(float4 a, float4 b) { return a * b; }",
+    );
+    h = h.replace(
+        "float xmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }",
+        "float xmul1(float a, float b) { return a * b; }",
+    );
+    h.push_str(
+        "\nfloat3 xsizeLod(float3 whn, float lod) { float m = clamp(floor(lod + 0.5), 0.0, whn.z - 1.0); \
+         return float3(max(float2(1.0, 1.0), floor(whn.xy / exp2(m))), m); }",
+    );
+    h
 }
 
 /// `translate(sh, iface)`: the program as HLSL with entry point `main`.

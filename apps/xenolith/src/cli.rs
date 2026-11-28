@@ -39,6 +39,18 @@ Usage:
   xenolith export-atlas-sprite <fbrb> <prefix> <id> <out.png>
                                                Crop a UI.UITextureAtlasInfo sprite to RGBA PNG
   xenolith export-bf1943-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
+  xenolith shaderdb-stats <bundle|db> [dx]     Entries, programs, compilers and checks of PC shader databases
+  xenolith shader-coverage [--stock list] <bundle...>
+                                               Ported mesh sets by group and status per renderer (CA0's method)
+  xenolith mesh-names <bundle...>              Mesh-set names (the stock list for shader-coverage)
+  xenolith shader-inventory <bundle...>        Every routed PC entry not fully translated (API, status, entry, mesh)
+  xenolith xbox-entries <bundle...>            Entry names of a bundle's Xbox 360 shader databases
+  xenolith bfbc1-level-shaders <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>
+                                               Rebuild a ported BFBC1 level's Dx9/10/11 databases from its Xbox one
+  xenolith gunrack-shaders <xbox_mainmenu> <pc_mainmenu> <bfbc2_dir> <cache_dir> <out.fbrb>
+                                               Per-scene Dx9/10/11 databases for BFBC1's Gunrack weapons
+  xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons]
+                                               Translate a BF1943 level's installed databases on Dx9/10/11
 ";
 
 fn outln(msg: &str) {
@@ -338,6 +350,137 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 outp,
                 pc.len()
             ));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "shader-coverage" | "mesh-names" | "shader-inventory" | "xbox-entries" => {
+            let mut stock = std::collections::HashSet::new();
+            let mut files = Vec::new();
+            let mut i = 1;
+            while let Some(a) = args.get(i) {
+                if a == "--stock" {
+                    let f = args.get(i + 1).ok_or("--stock needs a file")?;
+                    let t = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
+                    stock.extend(t.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()));
+                    i += 2;
+                } else {
+                    files.push(a.clone());
+                    i += 1;
+                }
+            }
+            for f in &files {
+                let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
+                let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
+                drop(raw);
+                if cmd == "shader-inventory" {
+                    for l in x360_frostbite_shaders::coverage::inventory(&arc)? {
+                        outln(&l);
+                    }
+                    continue;
+                }
+                if cmd == "xbox-entries" {
+                    for l in x360_frostbite_shaders::coverage::xbox_entries(&arc) {
+                        outln(&l);
+                    }
+                    continue;
+                }
+                if cmd == "mesh-names" {
+                    for n in x360_frostbite_shaders::coverage::mesh_names(&arc) {
+                        outln(&n);
+                    }
+                    continue;
+                }
+                let (own, twins, tables) = x360_frostbite_shaders::coverage::coverage(&arc, &stock)?;
+                outln(&format!(
+                    "== {f}: own mesh sets {own} (stock-named twins left out: {twins})"
+                ));
+                for (dx, routed, table) in tables {
+                    let mut tot: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+                    for row in table.values() {
+                        for (k, v) in row {
+                            *tot.entry(k).or_default() += v;
+                        }
+                    }
+                    outln(&format!("Dx{dx} ({routed} routed databases) total {tot:?}"));
+                    for (g, row) in &table {
+                        outln(&format!("   {g:22} {row:?}"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "shaderdb-stats" => {
+            let inp = args.get(1).ok_or("usage: xenolith shaderdb-stats <bundle|db> [dx]")?;
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            if raw.starts_with(b"FbRB") {
+                let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+                for e in &arc.entries {
+                    let dx = match e.type_name.as_str() {
+                        "Dx9ShaderDatabase" if !x360_frostbite_shaders::shaderdb::is_big_endian(&e.data) => 9,
+                        "Dx10ShaderDatabase" => 10,
+                        "Dx11ShaderDatabase" => 11,
+                        "ShaderDatabase" | "Dx9ShaderDatabase" => 0,
+                        _ => continue,
+                    };
+                    let line = x360_frostbite_shaders::bundles::stats(&e.data, dx.max(9))
+                        .unwrap_or_else(|x| format!("unreadable: {x}"));
+                    let what = if dx == 0 {
+                        "Xbox 360".to_owned()
+                    } else {
+                        format!("Dx{dx}")
+                    };
+                    outln(&format!("{} [{what}] {line}", e.name));
+                }
+            } else {
+                let dx: u32 = args.get(2).and_then(|d| d.parse().ok()).unwrap_or(9);
+                outln(&x360_frostbite_shaders::bundles::stats(&raw, dx)?);
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "bfbc1-level-shaders" | "gunrack-shaders" => {
+            let a: Vec<&Path> = args.iter().skip(1).map(Path::new).collect();
+            let [xbox, pc, bfbc2, cache, out] = a.as_slice() else {
+                return Err(format!(
+                    "usage: xenolith {cmd} <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>"
+                ));
+            };
+            let mut log = |m: &str| outln(m);
+            if cmd == "gunrack-shaders" {
+                x360_frostbite_shaders::bundles::gunrack(xbox, pc, bfbc2, cache, out, &mut log)?;
+            } else {
+                x360_frostbite_shaders::bundles::bfbc1_level(xbox, pc, bfbc2, cache, out, &mut log)?;
+            }
+            outln(&format!("wrote {}", out.display()));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "bf1943-level-shaders" => {
+            let (Some(xbox), Some(pc), Some(out)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons]".into(),
+                );
+            };
+            // --weapons (`ww2_weapon_shaders = translated`): every WW2 hand-held weapon entry, rifle grenade and
+            // scope / glass part translated too (default: their DICE donors, as installed)
+            let weapons = args.iter().any(|a| a == "--weapons");
+            let shared: Vec<std::path::PathBuf> = args
+                .iter()
+                .skip(4)
+                .filter(|a| *a != "--weapons")
+                .map(std::path::PathBuf::from)
+                .collect();
+            let mut log = |m: &str| outln(m);
+            x360_frostbite_shaders::bundles::bf1943_level(
+                Path::new(xbox),
+                Path::new(pc),
+                &shared,
+                Path::new(out),
+                weapons,
+                &mut log,
+            )?;
+            outln(&format!("wrote {out}"));
             Ok(())
         }
         #[cfg(feature = "frostbite")]
