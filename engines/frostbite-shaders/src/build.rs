@@ -91,6 +91,8 @@ pub struct Summary {
     pub parts: usize,
     /// Layouts made for source vertex formats no stock layout has.
     pub layouts_made: usize,
+    /// BF1943's soldiers and BF1943-model weapons, translated under BF1943's names for them (`match_entries`).
+    pub matched: Report,
 }
 
 fn latin(b: &[u8]) -> String {
@@ -537,9 +539,12 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         }
     }
     let (w_patches, w_strips) = terrain_templates(&store, &mut db, &kind, w, dx)?;
+    // the WW2 hand-held weapons and their rifle-grenade projectiles keep their DICE donors (the user, 2026-11-15:
+    // "stay as they are"; KB K26 open against 2026-11-27's 100 % coverage)
     let job = Job {
         dx,
         filters: vec!["objects/".into(), "characters/".into(), "levels/".into()],
+        exclude: WW2_WEAPONS.iter().map(|s| (*s).to_owned()).collect(),
         keep_donor: inp.keep_donor.clone(),
         bf_layouts: src.bf.clone(),
         soldier: inp.soldier,
@@ -566,6 +571,9 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
             translate::translate_db(w, &mut db, st, &j, inp.textures)?
         };
     }
+    if inp.soldier {
+        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, &[])?;
+    }
     let bytes = shaderdb::write(&db);
     let fin = shaderdb::parse(&bytes, parse_kind(dx), false).map_err(|e| format!("result: {e}"))?;
     let problems = crate::check(&fin);
@@ -578,6 +586,138 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     sum.programs = fin.programs.len();
     sum.entries = fin.entries.len();
     Ok((bytes, sum))
+}
+
+/// The WW2 hand-held weapons and their rifle-grenade projectiles (entry name parts, lower case), which a BF1943
+/// build leaves on their DICE donors unless asked to translate them.
+pub const WW2_WEAPONS: [&str; 2] = ["objects/weapons/handheld/", "projectile"];
+
+/// OPFOR's soldier texture names (`soldiers.texture_name`): BF1943's `Characters/Beach/<path>/<file>` converted as
+/// `Characters/WW2/<path>/Textures/<file>` (BFBC2 has DICE's different textures under the Beach names).
+fn soldier_texture(n: &[u8]) -> Option<Vec<u8>> {
+    let pre = b"characters/beach/";
+    if !n.to_ascii_lowercase().starts_with(pre) {
+        return None;
+    }
+    let mut v = b"Characters/WW2/".to_vec();
+    v.extend_from_slice(&n[pre.len()..]);
+    if v.to_ascii_lowercase().windows(10).any(|x| x == b"/textures/") {
+        return Some(v);
+    }
+    let cut = v.iter().rposition(|&c| c == b'/')?;
+    let mut out = v[..cut].to_vec();
+    out.extend_from_slice(b"/Textures");
+    out.extend_from_slice(&v[cut..]);
+    Some(out)
+}
+
+/// Each entry's program permutations its parts draw with: (pass, layout, kind, instanced).
+fn perms(db: &ShaderDb<'_>, names: &HashSet<Vec<u8>>) -> HashMap<Vec<u8>, HashSet<(u8, Vec<u8>, u8, u8)>> {
+    let gl: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    let mut out = HashMap::new();
+    for e in db.entries.iter().filter(|e| names.contains(&*e.name)) {
+        let set = gl
+            .get(e.guid)
+            .copied()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|&i| db.keys.get(usize::from(i)))
+            .filter_map(|k| Some((*k.get(0x30)?, k.get(0x20..0x30)?.to_vec(), *k.get(0x33)?, *k.get(0x34)?)))
+            .collect();
+        out.insert(e.name.to_vec(), set);
+    }
+    out
+}
+
+/// The soldiers (`Characters/WW2/` <- BF1943's `Characters/Beach/`) and the BF1943-model weapons, which BF1943
+/// names under its own meshes (`match_entries`), translated over an alias of BF1943's database that holds BF1943's
+/// entries under our names, their soldier textures renamed to the WW2 copies (OPFOR `ww2_char_shaders.translate`,
+/// without its offer of the other skinning kind: an entry that would lose a permutation its parts draw with keeps its
+/// donor). Soldiers only where `soldiers` (Dx9: OPFOR's WW2 pipeline translates them on Dx10 / 11 already).
+fn translate_matched<'a>(
+    store: &'a ArenaStore,
+    w: &ShaderDb<'_>,
+    db: &mut ShaderDb<'a>,
+    job: &Job,
+    tex: &dyn Textures,
+    soldiers: bool,
+    weapons: &[(Vec<u8>, Vec<u8>)],
+) -> Res<Report> {
+    let keep: Vec<Vec<u8>> = job.keep_donor.iter().map(|k| k.to_ascii_lowercase().into_bytes()).collect();
+    let mut matched = crate::plan::match_entries(w, db, &keep, weapons);
+    if !soldiers {
+        matched.retain(|(o, _)| !o.to_ascii_lowercase().starts_with(b"characters/"));
+    }
+    let mut rep = Report::default();
+    if matched.is_empty() {
+        return Ok(rep);
+    }
+    let guid: HashMap<&[u8], &[u8]> = w.entries.iter().map(|e| (&*e.name, e.guid)).collect();
+    let theirs: HashSet<Vec<u8>> = matched.iter().map(|(_, t)| t.clone()).collect();
+    let mut wa = w.clone();
+    wa.entries = matched
+        .iter()
+        .filter_map(|(o, t)| guid.get(t.as_slice()).map(|g| Named { name: std::borrow::Cow::Owned(o.clone()), guid: *g }))
+        .chain(w.entries.iter().filter(|e| !theirs.contains(&*e.name)).cloned())
+        .collect();
+    // the soldiers' textures renamed in the blocks their programs use
+    let groups: HashMap<&[u8], &[u16]> = w.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    let mut blocks: BTreeSet<usize> = BTreeSet::new();
+    for t in &theirs {
+        if let Some(g) = guid.get(t.as_slice()) {
+            for &i in groups.get(g).copied().unwrap_or_default() {
+                if let Some(r) = w.programs.get(usize::from(i)).and_then(|p| crate::shaderdb::query::program_refs(p, true)) {
+                    blocks.insert(r[3] as usize);
+                }
+            }
+        }
+    }
+    for bi in blocks {
+        let Some(blk) = wa.params.get(bi).copied() else { continue };
+        let ren: Vec<(Vec<u8>, Vec<u8>)> = crate::shaderdb::query::block_textures(blk, true)
+            .iter()
+            .filter_map(|t| soldier_texture(t.name).map(|n| (t.name.to_vec(), n)))
+            .collect();
+        if ren.is_empty() {
+            continue;
+        }
+        let none: Option<&mut HashMap<Vec<u8>, usize>> = None;
+        if let Ok(nb) = crate::shaderdb::merge::retexture(blk, &ren, "soldier block", none) {
+            let k = (&store).keep(&nb);
+            if let Some(slot) = wa.params.get_mut(bi) {
+                *slot = k;
+            }
+        }
+    }
+    let mut only: HashSet<Vec<u8>> = matched.iter().map(|(o, _)| o.clone()).collect();
+    let before = perms(db, &only);
+    let st: &dyn Store<'_> = &store;
+    for _ in 0..3 {
+        let snapshot = shaderdb::write(db);
+        let mut trial = shaderdb::parse((&store).keep(&snapshot), parse_kind(job.dx), false).map_err(|e| e.to_string())?;
+        let j = Job { filters: vec![String::new()], only: Some(only.clone()), soldier: true, ..job.clone() };
+        let r = translate::translate_db(&wa, &mut trial, st, &j, tex)?;
+        let after = perms(&trial, &only);
+        let lost: Vec<Vec<u8>> = only
+            .iter()
+            .filter(|n| !r.failed.contains_key(&latin(n)))
+            .filter(|n| before.get(*n).is_some_and(|b| after.get(*n).is_none_or(|a| !b.is_subset(a))))
+            .cloned()
+            .collect();
+        if lost.is_empty() {
+            *db = trial;
+            rep = r;
+            return Ok(rep);
+        }
+        for n in lost {
+            rep.failed.insert(latin(&n), "would lose a permutation its parts draw with".into());
+            only.remove(&n);
+        }
+        if only.is_empty() {
+            break;
+        }
+    }
+    Ok(rep)
 }
 
 /// A database with only `names`' entries of `db` (and their programs, shaders, blocks, layouts, fragments and the
