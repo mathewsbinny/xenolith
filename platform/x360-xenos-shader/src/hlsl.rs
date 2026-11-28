@@ -1433,6 +1433,26 @@ pub fn sm3_helpers() -> String {
         "float xmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }",
         "float xmul1(float a, float b) { return a * b; }",
     );
+    // ps_3_0 / vs_3_0 allow no infinite literal (X4579): fxc folds a reciprocal of a constant 0 (BF1943's terrain
+    // patches: an unused layer's scale) into one. Xenos gives +-inf there; the largest float stands in, as the
+    // translator writes every infinite constant (`hlsl_float`) - SC1b-2
+    h = h.replace(
+        "float xrcp(float a) { return a == 1.0 ? 1.0 : 1.0 / a; }",
+        "float xrcp(float a) { return a == 1.0 ? 1.0 : (a == 0.0 ? 3.402823466e+38 : 1.0 / a); }",
+    );
+    h = h.replace(
+        "float xrsq(float a) { return a == 1.0 ? 1.0 : rsqrt(a); }",
+        "float xrsq(float a) { return a == 1.0 ? 1.0 : (a == 0.0 ? 3.402823466e+38 : rsqrt(a)); }",
+    );
+    // the flushing forms still give 0 for 0 (rcpf / rsqf: inf -> 0)
+    h = h.replace(
+        "float xrcpf(float a) { float t = xrcp(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+        "float xrcpf(float a) { float t = a == 0.0 ? 0.0 : xrcp(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+    );
+    h = h.replace(
+        "float xrsqf(float a) { float t = xrsq(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+        "float xrsqf(float a) { float t = a == 0.0 ? 0.0 : xrsq(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+    );
     h.push_str(
         "\nfloat3 xsizeLod(float3 whn, float lod) { float m = clamp(floor(lod + 0.5), 0.0, whn.z - 1.0); \
          return float3(max(float2(1.0, 1.0), floor(whn.xy / exp2(m))), m); }",

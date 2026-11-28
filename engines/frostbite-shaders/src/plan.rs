@@ -144,6 +144,10 @@ pub type Input = (u32, u32, u32, u32);
 
 /// One program of the plan, in the order `translate_db` makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a program's independent flags (SC1b-2 added meshless)"
+)]
 pub struct Program {
     /// The PC layout GUID.
     pub layout: Vec<u8>,
@@ -171,6 +175,9 @@ pub struct Program {
     pub strip: bool,
     /// A terrain patch program.
     pub patch: bool,
+    /// Planned on the template's own engine layouts (a meshless entry, SC1b-2): translated under the engine
+    /// contract check (`Job::strict`).
+    pub meshless: bool,
     /// The renderer fragment, or why there is none.
     pub fragment: Result<Vec<u8>, Fail>,
     /// The translated program's key (its fragment's place zero where there is none).
@@ -221,6 +228,10 @@ pub struct Options {
     pub terrain_fragments: (Vec<u8>, Vec<u8>),
     /// DICE's soldier layouts wired by meaning (`ww2_char_shaders.soldier_wiring`).
     pub soldier: bool,
+    /// Plan a meshless entry (no mesh part, no planned part) on its template's own engine layouts that the source's
+    /// programs name too (tree billboards, engine system shaders: SC1b-2). Off for OPFOR's WW2 pipeline, whose
+    /// oracle holds those entries on their donors; xenolith's builds turn it on with the engine contract check.
+    pub meshless: bool,
 }
 
 /// The parts the install will register (`planned_parts`), asked for once, when an entry has no other layout.
@@ -794,6 +805,47 @@ impl Planner<'_, '_, '_, '_> {
                 }
             }
         }
+        // a meshless entry (a tree billboard, an engine system shader: decals, soot, undergrowth masks) is drawn with
+        // the engine's own vertex layouts, which its PC programs name; planned on those of them the source's
+        // programs name too (one engine layout GUID on both: Overgrowth's billboard 817b3133..., SC1b-2), each
+        // layout's programs from the template's on it. A template layout the source has no program for refuses the
+        // entry (the renderer would ask for a permutation it lost).
+        let mut own_layouts = false;
+        if part_l.is_empty() && !patch && !strip && self.o.meshless {
+            let Some(&tprogs) = self.t.pg.get(g) else {
+                fail!(out, Fail::KeyBytes(g.to_vec()))
+            };
+            let xls = xl()?;
+            let mut lost: Vec<String> = Vec::new();
+            for &i in tprogs {
+                let k = self
+                    .db
+                    .keys
+                    .get(usize::from(i))
+                    .ok_or(Fatal::Short("the program keys"))?;
+                let lg = slice(k, 0x20..0x30).to_vec();
+                let sx = swap_guid(&lg);
+                match (xls.contains(sx.as_slice()), self.t.w_layouts.get(sx.as_slice())) {
+                    (true, Some(rec)) if self.t.layouts.contains_key(lg.as_slice()) => {
+                        set_l(&mut part_l, &lg, byte(k, 0x34, "a program key")? != 0);
+                        part_bf.insert(lg, rec.to_vec());
+                    }
+                    _ => lost.push(crate::shaderdb::merge::hex(&lg)),
+                }
+            }
+            if !part_l.is_empty() && !lost.is_empty() {
+                lost.sort();
+                lost.dedup();
+                fail!(
+                    out,
+                    Fail::Translate(format!(
+                        "meshless: the source has no program on the engine layout(s) {}",
+                        lost.join(", ")
+                    ))
+                );
+            }
+            own_layouts = !part_l.is_empty();
+        }
         if part_l.is_empty() {
             fail!(out, Fail::Translate("no mesh parts in the database".into()));
         }
@@ -828,7 +880,7 @@ impl Planner<'_, '_, '_, '_> {
         for &i in tprogs {
             let i = usize::from(i);
             let k = self.db.keys.get(i).ok_or(Fatal::Short("the program keys"))?;
-            let tl = if patch {
+            let tl = if patch || own_layouts {
                 slice(k, 0x20..0x30).to_vec()
             } else {
                 Vec::new()
@@ -863,7 +915,7 @@ impl Planner<'_, '_, '_, '_> {
             };
             for ((tl, perm), &ti) in &templ {
                 let p4 = byte(perm, 4, "a program key")?;
-                if p4 != u8::from(inst) || (patch && *tl != lg) {
+                if p4 != u8::from(inst) || ((patch || own_layouts) && *tl != lg) {
                     continue;
                 }
                 let cands: Vec<usize> = if byte(perm, 0, "a program key")? == 5 {
@@ -1009,6 +1061,7 @@ impl Planner<'_, '_, '_, '_> {
                     kind,
                     strip,
                     patch,
+                    meshless: own_layouts,
                     fragment,
                     key,
                     pid: md5(&id),

@@ -3,7 +3,7 @@
 //! back with a `shaders.dbx` that names them as DICE's PC files do (`<Name>/Dx9_Single`, `Dx10_Single`,
 //! `Dx11_Single` on render paths `ShaderRenderPath_Dx9/10/11`), every console shader database stripped.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -201,6 +201,7 @@ fn build_one(
         keep_donor: keep_donor.iter().map(|s| (*s).to_owned()).collect(),
         soldier: false,
         weapons: false,
+        twins: HashSet::new(),
     };
     build::build(&mut inp)
 }
@@ -209,7 +210,7 @@ fn build_one(
 #[must_use]
 pub fn describe(dx: u32, s: &Summary) -> String {
     format!(
-        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | matched {}/{} | weapons {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
+        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | matched {}/{} | weapons {}/{} | systems {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
         s.entries,
         s.programs,
         s.objects.translated,
@@ -222,6 +223,8 @@ pub fn describe(dx: u32, s: &Summary) -> String {
         s.matched.planned,
         s.weapons.translated,
         s.weapons.planned,
+        s.systems.translated,
+        s.systems.planned,
         s.cloned,
         s.parts,
         s.layouts_made,
@@ -255,6 +258,7 @@ pub fn failures(s: &Summary) -> Vec<String> {
         ("patch", &s.patches),
         ("matched", &s.matched),
         ("weapon", &s.weapons),
+        ("system", &s.systems),
     ] {
         for (e, why) in &r.failed {
             v.push(format!("{what} kept on donor: {e}: {}", one_line(why)));
@@ -435,6 +439,7 @@ pub fn bf1943_level(
     shared: &[PathBuf],
     out: &Path,
     weapons: bool,
+    twins: &HashSet<Vec<u8>>,
     log: &mut dyn FnMut(&str),
 ) -> Res<()> {
     let xa = read(xbox)?;
@@ -476,6 +481,7 @@ pub fn bf1943_level(
             keep_donor: BF1943_KEEP_DONOR.iter().map(|s| (*s).to_owned()).collect(),
             soldier: true,
             weapons,
+            twins: twins.clone(),
         };
         let (b, s) = build::build_onto(&mut inp)?;
         log(&describe(dx, &s));

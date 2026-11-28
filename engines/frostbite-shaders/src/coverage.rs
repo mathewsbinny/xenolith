@@ -14,6 +14,19 @@ fn strip_res(p: &str) -> String {
     l.strip_suffix(".res").map(str::to_owned).unwrap_or(l)
 }
 
+/// An entry's mesh (lower): the translator's `mesh_of`, and a soldier's (`<mesh>_Mesh/Characters/...`), which
+/// `mesh_of` cuts at the material's last folder (`SC1a`'s "missing 9": every WW2 soldier mesh set counted as having
+/// no entry though its entries are there).
+#[must_use]
+pub fn entry_mesh(name: &[u8]) -> Vec<u8> {
+    let low = name.to_ascii_lowercase();
+    let at = |p: &[u8]| low.windows(p.len()).position(|x| x == p);
+    match at(b"_mesh/characters/") {
+        Some(k) if at(b"_mesh/objects/").is_none_or(|o| k < o) => low[..k + 5].to_vec(),
+        _ => crate::plan::mesh_of(name),
+    }
+}
+
 fn is_mesh_set(e: &BundleEntry) -> bool {
     matches!(
         e.type_name.as_str(),
@@ -107,10 +120,32 @@ pub type Table = BTreeMap<&'static str, BTreeMap<&'static str, usize>>;
 /// A database that does not read.
 #[allow(clippy::too_many_lines)]
 pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
+    coverage_with(arc, stock, &[])
+}
+
+/// [`coverage`] with more mesh sets counted as the bundle's own: those of a shared bundle the level's databases draw
+/// (`extra`, lower, no `.res`: BF1943's `ww2_common`, which holds 546 mesh sets and no database - SC1b-2).
+///
+/// # Errors
+/// A database that does not read.
+#[allow(clippy::too_many_lines)]
+pub fn coverage_with(
+    arc: &Bundle,
+    stock: &HashSet<String>,
+    extra: &[String],
+) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
-    for e in arc.entries.iter().filter(|e| is_mesh_set(e)) {
-        let m = strip_res(&e.name);
+    let mine: Vec<String> = arc
+        .entries
+        .iter()
+        .filter(|e| is_mesh_set(e))
+        .map(|e| strip_res(&e.name))
+        .chain(extra.iter().cloned())
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    for m in mine {
         if stock.contains(&m) {
             twins += 1;
         } else {
@@ -146,7 +181,7 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
             let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
             let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
             for en in &db.entries {
-                let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                let mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
                 if !own.contains_key(&mesh) {
                     continue;
                 }
@@ -240,7 +275,7 @@ pub fn inventory(arc: &Bundle) -> Result<Vec<String>, String> {
                 if d == 0 {
                     continue;
                 }
-                let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                let mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
                 out.push(format!(
                     "Dx{dx}\t{}\t{coll}\t{}\t{}",
                     if o == 0 { "donor" } else { "mixed" },
