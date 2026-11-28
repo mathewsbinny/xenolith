@@ -488,7 +488,14 @@ impl<'a> Emitter<'a> {
                 } else {
                     "sampler2D"
                 };
-                self.textures.push(format!("{st} {tex} : register(s{});", c.reg));
+                // SM3 samples through s0 - s15: the register `sampler_registers` gives (compacted), else its own
+                let r = self
+                    .iface
+                    .sampler_registers
+                    .get(&i64::from(c.reg))
+                    .copied()
+                    .unwrap_or(i64::from(c.reg));
+                self.textures.push(format!("{st} {tex} : register(s{r});"));
             } else {
                 self.textures.push(format!("{typ} {tex} : register(t{});", c.reg));
             }
