@@ -111,14 +111,20 @@ fn check(path: &Path, t: &mut Tally) {
         t.dbx += 1;
         match EditDbx::parse(&e.data).and_then(|d| d.write()) {
             Ok(w) if w == e.data => t.dbx_edit_exact += 1,
-            Ok(_) => t.dbx_fail.push(format!("{} {}: EditDbx differs", path.display(), e.name)),
+            Ok(_) => t
+                .dbx_fail
+                .push(format!("{} {}: EditDbx differs", path.display(), e.name)),
             Err(x) => t.dbx_fail.push(format!("{} {}: EditDbx {x}", path.display(), e.name)),
         }
         match dbx::to_xml(&e.data) {
             Ok(xml) => match dbxedit::reimport(&xml, &e.data) {
                 Ok((w, _)) if w == e.data => t.dbx_reimport_exact += 1,
-                Ok(_) => t.dbx_fail.push(format!("{} {}: reimport differs", path.display(), e.name)),
-                Err(x) => t.dbx_fail.push(format!("{} {}: reimport {x:?}", path.display(), e.name)),
+                Ok(_) => t
+                    .dbx_fail
+                    .push(format!("{} {}: reimport differs", path.display(), e.name)),
+                Err(x) => t
+                    .dbx_fail
+                    .push(format!("{} {}: reimport {x:?}", path.display(), e.name)),
             },
             Err(x) => t.dbx_fail.push(format!("{} {}: to_xml {x}", path.display(), e.name)),
         }
