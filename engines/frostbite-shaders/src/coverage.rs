@@ -1,6 +1,6 @@
 //! `shader-coverage` (round SC1, CA0's method in Rust): for each PC renderer, a bundle's own mesh sets by content
 //! group and status. A shader is DICE's when its code names DICE's compiler (HLSL 9.27.952.3022); ours name
-//! d3dcompiler_47's (10.1).
+//! `d3dcompiler_47`'s (10.1).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -201,7 +201,76 @@ pub fn mesh_names(arc: &FbrbArchive) -> Vec<String> {
         .collect()
 }
 
+/// `shader-inventory`: every entry of every PC database the bundle's `shaders.dbx` routes that is not fully ours
+/// (some program DICE-compiled), one tab-separated line each: API, status (`donor` / `mixed`), collection, entry,
+/// its mesh (`-` for none). Every shaded thing counts, not only meshes: terrain, water, sky, decals.
+///
+/// # Errors
+/// A database that does not read.
+pub fn inventory(arc: &FbrbArchive) -> Result<Vec<String>, String> {
+    let routes = routes(arc);
+    let mut out = Vec::new();
+    for dx in [9u32, 10, 11] {
+        let want = format!("ShaderRenderPath_Dx{dx}");
+        let ext = format!("Dx{dx}ShaderDatabase");
+        for e in arc.entries.iter().filter(|e| e.ext == ext && !is_big_endian(&e.data)) {
+            let coll = strip_res(&e.path);
+            if !routes.iter().any(|(n, p)| *p == want && *n == coll) {
+                continue;
+            }
+            let db = shaderdb::parse(&e.data, if dx == 9 { 9 } else { 10 }, false)
+                .map_err(|x| format!("{}: {x}", e.path))?;
+            let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
+            let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
+            let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
+            let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+            for en in &db.entries {
+                let (mut d, mut o) = (0, 0);
+                for &i in groups.get(en.guid).copied().unwrap_or_default() {
+                    if let Ok([v, f, _, _]) = shaderdb::merge::program_refs(&db, usize::from(i)) {
+                        for is in [cv.get(v).copied().unwrap_or(false), cp.get(f).copied().unwrap_or(false)] {
+                            if is {
+                                d += 1;
+                            } else {
+                                o += 1;
+                            }
+                        }
+                    }
+                }
+                if d == 0 {
+                    continue;
+                }
+                let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                out.push(format!(
+                    "Dx{dx}\t{}\t{coll}\t{}\t{}",
+                    if o == 0 { "donor" } else { "mixed" },
+                    String::from_utf8_lossy(&en.name),
+                    if mesh.is_empty() { "-".to_owned() } else { mesh }
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The entry names of every Xbox 360 shader database in a bundle (the source names an inventory joins against).
+#[must_use]
+pub fn xbox_entries(arc: &FbrbArchive) -> Vec<String> {
+    let mut out = Vec::new();
+    for e in arc
+        .entries
+        .iter()
+        .filter(|e| e.ext.contains("ShaderDatabase") && is_big_endian(&e.data))
+    {
+        if let Ok(db) = shaderdb::parse(&e.data, 9, true) {
+            out.extend(db.entries.iter().map(|n| String::from_utf8_lossy(&n.name).into_owned()));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
     use super::group;
 

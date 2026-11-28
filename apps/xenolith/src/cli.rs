@@ -43,6 +43,8 @@ Usage:
   xenolith shader-coverage [--stock list] <bundle...>
                                                Ported mesh sets by group and status per renderer (CA0's method)
   xenolith mesh-names <bundle...>              Mesh-set names (the stock list for shader-coverage)
+  xenolith shader-inventory <bundle...>        Every routed PC entry not fully translated (API, status, entry, mesh)
+  xenolith xbox-entries <bundle...>            Entry names of a bundle's Xbox 360 shader databases
   xenolith bfbc1-level-shaders <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>
                                                Rebuild a ported BFBC1 level's Dx9/10/11 databases from its Xbox one
   xenolith gunrack-shaders <xbox_mainmenu> <pc_mainmenu> <bfbc2_dir> <cache_dir> <out.fbrb>
@@ -338,7 +340,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         #[cfg(feature = "frostbite")]
-        "shader-coverage" | "mesh-names" => {
+        "shader-coverage" | "mesh-names" | "shader-inventory" | "xbox-entries" => {
             let mut stock = std::collections::HashSet::new();
             let mut files = Vec::new();
             let mut i = 1;
@@ -357,6 +359,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
                 let arc = x360_frostbite::fbrb::FbrbArchive::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
                 drop(raw);
+                if cmd == "shader-inventory" {
+                    for l in x360_frostbite_shaders::coverage::inventory(&arc)? {
+                        outln(&l);
+                    }
+                    continue;
+                }
+                if cmd == "xbox-entries" {
+                    for l in x360_frostbite_shaders::coverage::xbox_entries(&arc) {
+                        outln(&l);
+                    }
+                    continue;
+                }
                 if cmd == "mesh-names" {
                     for n in x360_frostbite_shaders::coverage::mesh_names(&arc) {
                         outln(&n);
@@ -438,8 +452,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             // --weapons (`ww2_weapon_shaders = translated`): every WW2 hand-held weapon entry, rifle grenade and
             // scope / glass part translated too (default: their DICE donors, as installed)
             let weapons = args.iter().any(|a| a == "--weapons");
-            let shared: Vec<std::path::PathBuf> =
-                args.iter().skip(4).filter(|a| *a != "--weapons").map(std::path::PathBuf::from).collect();
+            let shared: Vec<std::path::PathBuf> = args
+                .iter()
+                .skip(4)
+                .filter(|a| *a != "--weapons")
+                .map(std::path::PathBuf::from)
+                .collect();
             let mut log = |m: &str| outln(m);
             x360_frostbite_shaders::bundles::bf1943_level(
                 Path::new(xbox),

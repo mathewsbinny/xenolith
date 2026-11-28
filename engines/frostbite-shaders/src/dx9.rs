@@ -9,7 +9,7 @@ type Res<T> = Result<T, String>;
 
 /// DICE's Dx9 terrain patch position (`MainBuffer`): the grid in `v0` (x, z), the height in `v1.x` as
 /// `v1.x * 0.5 + 0.5` (SHORT4N), placed by `posScale` / `posOffset` and projected by `viewProjMatrix` - read from
-/// the disassembly of DICE's own Dx9 patch vertex shaders (mp_012gr: `mad r0.y, v1.x, c4.x, c4.x`,
+/// the disassembly of DICE's own Dx9 patch vertex shaders (`mp_012gr`: `mad r0.y, v1.x, c4.x, c4.x`,
 /// `mad r0.xyz, r0, c9, c10`, four `dp4 o0`). The translated shader's own height fetch is replaced by the same
 /// value ([`x360_xenos_shader::hlsl::Interface::fetch_override`]).
 ///
@@ -136,6 +136,7 @@ pub fn pack_interpolators(vsrc: &str, psrc: &str) -> Res<(String, String)> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
     use super::*;
 

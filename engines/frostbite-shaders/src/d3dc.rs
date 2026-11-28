@@ -95,7 +95,7 @@ unsafe fn take_blob(blob: *mut c_void) -> Vec<u8> {
     }
 }
 
-/// `D3DCompile(src, entry, profile, flags)` -> bytecode (D3D9 tokens for `vs_3_0` / `ps_3_0`, DXBC for 4_0 / 5_0).
+/// `D3DCompile(src, entry, profile, flags)` -> bytecode (D3D9 tokens for `vs_3_0` / `ps_3_0`, DXBC for `4_0` / `5_0`).
 ///
 /// # Errors
 /// The compiler's message, or the DLL missing.

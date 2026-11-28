@@ -228,18 +228,35 @@ pub fn describe(dx: u32, s: &Summary) -> String {
     )
 }
 
+/// A failure reason on one line: a compiler message's error lines (its warnings dropped: fxc's first line is often a
+/// warning such as X4008, the error that failed the compile on a later line), joined by ` | `, at most 600 chars.
+fn one_line(why: &str) -> String {
+    let lines: Vec<&str> = why.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let errors: Vec<&str> = lines.iter().copied().filter(|l| l.contains("error")).collect();
+    if errors.is_empty() || lines.first().is_some_and(|l| l.contains("error")) {
+        return lines.join(" | ").chars().take(600).collect();
+    }
+    // the first line's head ("CompileError: ps_3_0 main") before the errors it was followed by
+    let head: Vec<&str> = lines.first().map_or("", |l| *l).splitn(3, ": ").take(2).collect();
+    format!("{}: {}", head.join(": "), errors.join(" | "))
+        .chars()
+        .take(600)
+        .collect()
+}
+
 /// The failures of a build, one per line.
 #[must_use]
 pub fn failures(s: &Summary) -> Vec<String> {
     let mut v = Vec::new();
-    for (what, r) in
-        [("object", &s.objects), ("strip", &s.strips), ("patch", &s.patches), ("matched", &s.matched), ("weapon", &s.weapons)]
-    {
+    for (what, r) in [
+        ("object", &s.objects),
+        ("strip", &s.strips),
+        ("patch", &s.patches),
+        ("matched", &s.matched),
+        ("weapon", &s.weapons),
+    ] {
         for (e, why) in &r.failed {
-            v.push(format!(
-                "{what} kept on donor: {e}: {}",
-                why.chars().take(200).collect::<String>()
-            ));
+            v.push(format!("{what} kept on donor: {e}: {}", one_line(why)));
         }
     }
     v
@@ -250,7 +267,14 @@ pub fn failures(s: &Summary) -> Vec<String> {
 ///
 /// # Errors
 /// A bundle that does not read, a missing Xbox database, a build failing.
-pub fn bfbc1_level(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, log: &mut dyn FnMut(&str)) -> Res<()> {
+pub fn bfbc1_level(
+    xbox: &Path,
+    pc: &Path,
+    bfbc2: &Path,
+    cache: &Path,
+    out: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Res<()> {
     cache_donors(bfbc2, cache)?;
     let win32 = bfbc2.join("Dist").join("win32");
     let xa = read(xbox)?;
@@ -260,16 +284,30 @@ pub fn bfbc1_level(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Pat
         .entries
         .iter()
         .filter(|e| is_shader_db(e) && is_big_endian(&e.data))
-        .filter_map(|e| e.path.to_ascii_lowercase().strip_suffix("/shaders/single.res").map(|p| (p.to_owned(), e.data.clone())))
+        .filter_map(|e| {
+            e.path
+                .to_ascii_lowercase()
+                .strip_suffix("/shaders/single.res")
+                .map(|p| (p.to_owned(), e.data.clone()))
+        })
         .collect();
     dbs.sort_by_key(|(p, _)| p.matches('/').count());
-    let Some((level_prefix, _)) = dbs.first().filter(|(p, _)| p.starts_with("levels/") && p.matches('/').count() == 1).cloned() else {
+    let Some((level_prefix, _)) = dbs
+        .first()
+        .filter(|(p, _)| p.starts_with("levels/") && p.matches('/').count() == 1)
+        .cloned()
+    else {
         return Err("no Xbox levels/<lv>/shaders/single.res in the Xbox level".into());
     };
     let mut pa = read(pc)?;
     let mut tex = TexIndex::default();
     tex.add(&pa);
-    for rel in ["levels/sp_common/level-00.fbrb", "levels/mp_common/level-00.fbrb", "async/startup-00.fbrb", "overlay-00.fbrb"] {
+    for rel in [
+        "levels/sp_common/level-00.fbrb",
+        "levels/mp_common/level-00.fbrb",
+        "async/startup-00.fbrb",
+        "overlay-00.fbrb",
+    ] {
         if let Ok(a) = read(&win32.join(rel)) {
             tex.add(&a);
         }
@@ -286,7 +324,7 @@ pub fn bfbc1_level(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Pat
             .ok_or_else(|| format!("no {prefix}/shaders.dbx in the PC level"))?;
         let (dbx_bytes, name) = shaders_dbx(&pa.entries[key].data, None)?;
         let scene: Option<BTreeSet<Vec<u8>>> = (prefix != &level_prefix).then(|| {
-            shaderdb::parse(xenon, 9, true).map(|w| w.entries.iter().map(|e| e.name.to_vec()).collect()).unwrap_or_default()
+            shaderdb::parse(xenon, 9, true).map_or_default(|w| w.entries.iter().map(|e| e.name.to_vec()).collect())
         });
         for dx in [9u32, 10, 11] {
             let base = fs::read(cached(cache, "mp_012gr", dx)).map_err(|e| format!("mp_012gr Dx{dx}: {e}"))?;
@@ -307,7 +345,8 @@ pub fn bfbc1_level(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Pat
     for (k, v) in dbx_new {
         pa.entries[k].data = v;
     }
-    pa.entries.retain(|e| !is_shader_db(e) && !matches!(e.ext.as_str(), "XenonVertexShader" | "XenonPixelShader"));
+    pa.entries
+        .retain(|e| !is_shader_db(e) && !matches!(e.ext.as_str(), "XenonVertexShader" | "XenonPixelShader"));
     pa.entries.extend(new);
     write(out, &pa)
 }
@@ -388,7 +427,7 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
 
 /// `bf1943-level-shaders`: a BF1943 level's installed PC databases (OPFOR's WW2 pipeline: parts, layouts and
 /// entries in place) with every entry BF1943's database has translated on Dx9, Dx10 and Dx11 (objects with their
-/// hand-held weapons, characters, level parts, terrain strips and patches), the KEEP_DONOR materials kept.
+/// hand-held weapons, characters, level parts, terrain strips and patches), the `KEEP_DONOR` materials kept.
 ///
 /// # Errors
 /// As [`bfbc1_level`].

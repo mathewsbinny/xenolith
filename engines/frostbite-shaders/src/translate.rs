@@ -9,7 +9,7 @@
 //! - **Dx9 sampler states are Dx9 records** (8 bytes, D3D9 enums) keyed by the shader's own registers, translated
 //!   from the Xbox block ([`pcbuild::source_samplers`]); the script kept the donor's, keyed by the donor's registers.
 //! - **No fabricated shaders**: the script replaced Dx9 terrain patches it could not compile with a made-up
-//!   four-layer average ("texture_Layer" PS, 156 programs on sp_01) and dropped normal maps on the claim that DICE's
+//!   four-layer average ("`texture_Layer`" PS, 156 programs on `sp_01`) and dropped normal maps on the claim that DICE's
 //!   Dx9 patches have none (DICE's have one: SC1 audit); here a program that does not compile keeps its entry on
 //!   the donor and is reported.
 //! - **No by-index fallback**: entries the plan refuses keep their donor and are reported (the script wired the
@@ -227,8 +227,12 @@ fn engine_textures(w: &ShaderDb<'_>, b: usize) -> Vec<(String, u16)> {
 /// SM3's sampler registers for a pixel shader: its textures' and engine textures' Xenos registers (its constant
 /// table) kept where below 16, the others moved to free registers below 16 (`None` when more than 16 are used).
 fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Option<BTreeMap<i64, i64>> {
-    let mut regs: BTreeSet<i64> =
-        ps.constants().iter().filter(|c| c.regset.is("sampler")).map(|c| i64::from(c.reg)).collect();
+    let mut regs: BTreeSet<i64> = ps
+        .constants()
+        .iter()
+        .filter(|c| c.regset.is("sampler"))
+        .map(|c| i64::from(c.reg))
+        .collect();
     regs.extend(texl.iter().map(|t| i64::from(t.0)));
     if regs.len() > 16 {
         return None;
@@ -249,7 +253,7 @@ fn sm3_remap(texl: &mut [(u8, u8, Vec<u8>)], recs: &mut [u8], m: &BTreeMap<i64, 
     for t in texl.iter_mut() {
         t.0 = to(t.0);
     }
-    for r in recs.chunks_exact_mut(8) {
+    for r in recs.as_chunks_mut::<8>().0 {
         r[0] = to(r[0]);
     }
 }
@@ -493,7 +497,7 @@ impl<'a> Out<'a, '_> {
 /// this shader's register (the shadow map's point / clamp / flag-1 state, the reflection cube's).
 fn dx9_records(src: &[u8], donor_ps_regs: &[u8], donor_block: &[u8], own_regs: &[u8]) -> Vec<u8> {
     let mut out = src.to_vec();
-    let have: HashSet<u8> = src.chunks_exact(8).map(|r| r[0]).collect();
+    let have: HashSet<u8> = src.as_chunks::<8>().0.iter().map(|r| r[0]).collect();
     let donor_slot = |pid: u8| -> Option<u8> {
         let n = u32le(donor_ps_regs, 0) as usize;
         (0..n).find_map(|k| {
@@ -1228,8 +1232,12 @@ pub fn translate_dx9_patches<'a>(
             }
             let mut viface = iface.clone();
             // the patch VS's height-map fetch constant -> its sampler register (as the object path's vs_fetch)
-            let vct: HashMap<String, i64> =
-                vsh.constants().iter().filter(|c| c.regset.is("sampler")).map(|c| (c.name.clone(), i64::from(c.reg))).collect();
+            let vct: HashMap<String, i64> = vsh
+                .constants()
+                .iter()
+                .filter(|c| c.regset.is("sampler"))
+                .map(|c| (c.name.clone(), i64::from(c.reg)))
+                .collect();
             let mut vs_fetch: HashMap<i64, i64> = HashMap::new();
             for b in [wvs, bb1] {
                 for (en, reg) in engine_textures(w, b) {
@@ -1277,7 +1285,7 @@ pub fn translate_dx9_patches<'a>(
                 strip: false,
                 patch: true,
                 perm0: 0,
-                key: db.keys.get(ti).map(|k| k.to_vec()).unwrap_or_default(),
+                key: db.keys.get(ti).map_or_default(|k| k.to_vec()),
                 pid: {
                     let mut v = b"sc1_dx9_patch:".to_vec();
                     v.extend_from_slice(en);

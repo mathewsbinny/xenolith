@@ -102,8 +102,8 @@ pub const fn int_format(f: u32) -> Option<&'static str> {
     }
 }
 
-/// DXGI vertex format -> `D3DDECLTYPE`, checked against every DICE Dx9 declaration of mp_012gr (SC1 audit:
-/// FLOAT1..4 0-3, UBYTE4 5, SHORT2 6, UBYTE4N 8, SHORT2N 9, SHORT4N 10, FLOAT16_2 15, FLOAT16_4 16).
+/// DXGI vertex format -> `D3DDECLTYPE`, checked against every DICE Dx9 declaration of `mp_012gr` (SC1 audit:
+/// FLOAT1..4 0-3, UBYTE4 5, SHORT2 6, UBYTE4N 8, SHORT2N 9, SHORT4N 10, `FLOAT16_2` 15, `FLOAT16_4` 16).
 #[must_use]
 pub const fn d3d9_decl_type(dxgi: u32) -> Option<u8> {
     Some(match dxgi {
@@ -304,7 +304,7 @@ pub fn binding_table(consts: &[(String, u32, u32)], first: u32, bone_div: u32) -
 }
 
 /// The engine's own textures and their (id, kind) in a register table (SHDB-REG-1; DICE's Dx9 and Dx10/11 alike:
-/// the shadow map 38 / 0x40, the reflection cube 39 / 0x42 - every record of mp_012gr's three databases).
+/// the shadow map 38 / 0x40, the reflection cube 39 / 0x42 - every record of `mp_012gr`'s three databases).
 #[must_use]
 pub fn engine_texture_id(name: &str) -> Option<(u8, u8)> {
     match name {
@@ -592,7 +592,7 @@ const fn xenos_filter(f: (u8, u8, u8)) -> Option<u32> {
         (1, 0, 0) => 0x10,
         (1, 1, 0) => 0x14,
         (1, 1, 1) => 0x15,
-        (4, 1, 1) | (4, 4, 0) | (4, 4, 1) => 0x55,
+        (4, 1 | 4, 1) | (4, 4, 0) => 0x55,
         _ => return None,
     })
 }
@@ -628,8 +628,8 @@ fn sampler_desc(filter: u32, u: u32, v: u32, w: u32, aniso: bool) -> Vec<u8> {
 /// - Dx10 / 11 (`dx9` false): 60-byte `D3D11_SAMPLER_DESC` records, one slot per distinct state from 1 (`wake_samplers`).
 /// - Dx9 (`dx9` true): SM3 samples a texture through the sampler of its own register, so one 8-byte record per
 ///   register - `u8 register, min, mag, mip filter (D3DTEXTUREFILTERTYPE), address U, V, W (D3DTEXTUREADDRESS),
-///   flag` - DICE's own Dx9 layout (SC1 audit: every program block of mp_012gr's Dx9 database), the values as
-///   DICE's Xbox -> PC Dx9 twins of mp_005 map them (3,346 records: filter 0/1/4 -> 1/2/3, address 0/2 -> 1/3).
+///   flag` - DICE's own Dx9 layout (SC1 audit: every program block of `mp_012gr`'s Dx9 database), the values as
+///   DICE's Xbox -> PC Dx9 twins of `mp_005` map them (3,346 records: filter 0/1/4 -> 1/2/3, address 0/2 -> 1/3).
 ///
 /// Empty where the block has a state this does not know (the PC donor's states are kept then).
 #[must_use]
@@ -705,7 +705,7 @@ pub fn source_samplers(block: &[u8], dx9: bool) -> (std::collections::BTreeMap<i
 /// One Dx9 sampler-state record (SC1 audit; not the 60 bytes of Dx10 / 11).
 pub const SAMPLER_STATE_DX9: usize = 8;
 
-/// Xenos filter -> `D3DTEXTUREFILTERTYPE`, as DICE's mp_005 twins map them (point, linear, anisotropic).
+/// Xenos filter -> `D3DTEXTUREFILTERTYPE`, as DICE's `mp_005` twins map them (point, linear, anisotropic).
 const fn d3d9_filter(f: u8) -> Option<u8> {
     match f {
         0 => Some(1),
@@ -807,6 +807,7 @@ pub fn engine_texture_slots_dx9(code: &[u8], names: &std::collections::BTreeSet<
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
     use super::*;
 

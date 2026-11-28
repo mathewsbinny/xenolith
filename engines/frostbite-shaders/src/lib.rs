@@ -9,6 +9,25 @@
 //!
 //! The format: bfbc2-tool-suite `spec/formats/shaderdb.md`; the translation: `spec/transforms/shaders.md`.
 
+// Records are read at the fixed offsets the format gives, after their lengths are checked (SHDB-PB-1, SHDB-PROG-1,
+// TEX-HDR-1), as in the vendored bc2-formats / bc2-convert code; HLSL text is built line by line; the driver keeps
+// the shapes of the Python it ports (long functions, short names); the two hash-map loops are order-independent.
+#![allow(
+    clippy::indexing_slicing,
+    clippy::type_complexity,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    clippy::items_after_statements,
+    clippy::iter_over_hash_type,
+    clippy::format_collect,
+    clippy::format_push_string,
+    clippy::match_same_arms,
+    clippy::implicit_hasher,
+    clippy::trivially_copy_pass_by_ref,
+    reason = "see the comment above"
+)]
+
 pub mod build;
 pub mod bundles;
 pub mod coverage;
@@ -46,7 +65,7 @@ pub fn check(db: &ShaderDb<'_>) -> Vec<String> {
 }
 
 /// The compiler string of a shader's code (`Microsoft (R) HLSL Shader Compiler <v>` / `D3DX9 Shader Compiler`):
-/// DICE's PC shaders say 9.27.952.3022, d3dcompiler_47's 10.1. `None` when the code names none.
+/// DICE's PC shaders say 9.27.952.3022, `d3dcompiler_47`'s 10.1. `None` when the code names none.
 #[must_use]
 pub fn compiler_of(code: &[u8]) -> Option<String> {
     for pre in [
