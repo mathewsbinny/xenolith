@@ -1,0 +1,22 @@
+[package]
+name = "frostbite-core"
+description = "Frostbite 1 / 1.5 file formats (FbRB bundles, binary DBX and DbxEdit's XML, APT / BIGF movies): the bfbc2-tool-suite's bc2-formats readers and writers, moved (round XM3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+rayon.workspace = true
+# gzip of FbRB bundles: raw deflate (the gzip framing is read here, by the reference's rules) and CRC-32
+flate2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+# the game-gated corpus test's fingerprints (tests/corpus.rs)
+sha1_smol.workspace = true
+
+[lints]
+workspace = true
