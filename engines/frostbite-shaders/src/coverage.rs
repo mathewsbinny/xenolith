@@ -347,7 +347,15 @@ pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>,
                     if let Some(blk) = db.params.get(r[bi] as usize) {
                         let named: Vec<String> = shaderdb::query::block_constants(blk, be)
                             .iter()
-                            .map(|c| format!("{}@c{}", String::from_utf8_lossy(c.name), c.register))
+                            .map(|c| {
+                                format!(
+                                    "{}@c{}={:?}/{}",
+                                    String::from_utf8_lossy(c.name),
+                                    c.register,
+                                    c.values,
+                                    c.components
+                                )
+                            })
                             .collect();
                         out.push(format!("    program block {} constants: {}", bi - 1, named.join(" ")));
                     }
@@ -384,7 +392,15 @@ pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>,
                     if let Some(blk) = db.params.get(sh.param as usize) {
                         let named: Vec<String> = shaderdb::query::block_constants(blk, be)
                             .iter()
-                            .map(|c| format!("{}@c{}", String::from_utf8_lossy(c.name), c.register))
+                            .map(|c| {
+                                format!(
+                                    "{}@c{}={:?}/{}",
+                                    String::from_utf8_lossy(c.name),
+                                    c.register,
+                                    c.values,
+                                    c.components
+                                )
+                            })
                             .collect();
                         out.push(format!("    {what} own block constants: {}", named.join(" ")));
                     }

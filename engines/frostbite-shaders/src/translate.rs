@@ -211,7 +211,8 @@ fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2]) ->
         for b in blocks {
             for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
                 let n = latin(c.name);
-                if pc::ENGINE_NAMED.contains(&n.as_str()) {
+                let system = pc::ENGINE_NAMED_SYSTEMS.contains(&n.as_str()) && c.values.iter().all(|&v| v == 0.0);
+                if pc::ENGINE_NAMED.contains(&n.as_str()) || system {
                     named.entry(i64::from(c.register)).or_insert_with(|| n.clone());
                     info.entry(n).or_insert((c.components, c.values));
                 }
@@ -487,7 +488,10 @@ fn sources(
         v = dx9::patch_position(&v)?;
     } else if it.patch {
         v = pc_patch_position(&v)?;
-    } else if it.strip {
+    } else if it.strip && v.contains("heightmapDecalOffsetY") {
+        // the strips' decal offset (DICE's PC strip contract); a system drawn on the strip layout whose source
+        // never offsets (Systems/Terrain/Surface/DynamicDecalMask: DICE's PC block names no decal offset either,
+        // its VS places the mask quad from posScaleAndOffsetXZ / z) keeps its own position (SC1b-2b)
         v = pc_strip_position(&v)?;
     }
     if let Some(c) = it.cutout {
@@ -517,6 +521,29 @@ fn compile(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
                 .map_err(|e| format!("CompileError: {e}"))
         }
         Err(e) => Err(format!("CompileError: {e}")),
+    }
+}
+
+/// A work item's sources compiled; a Dx9 pixel shader fxc cannot fit in shader model 3's temporaries (X4505,
+/// after every retry) is translated again with its branch fetches on gradients carried from the interpolated
+/// coordinates (`hlsl::Interface::grad_from_base`, SC1b-2b), so its layer branches are real branches - no layer,
+/// normal map or LOD given up. Every shader that compiled as it was keeps its translation byte for byte.
+fn build_work(
+    dx: u32,
+    w: &ShaderDb<'_>,
+    it: &Work,
+    trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
+    (named, etex, vse): (&BTreeMap<String, (u8, [f32; 4])>, &BTreeSet<String>, &BTreeSet<String>),
+) -> Res<Compiled> {
+    let (v, p) = sources(w, it, trees)?;
+    match compile_work(dx, &v, &p, named, etex, vse) {
+        Err(e) if dx == 9 && e.contains("X4505") => {
+            let mut g = it.clone();
+            g.ps.grad_from_base = true;
+            let (v, p) = sources(w, &g, trees)?;
+            compile_work(dx, &v, &p, named, etex, vse)
+        }
+        r => r,
     }
 }
 
@@ -787,10 +814,7 @@ pub fn translate_db<'a>(
     let built: Vec<Res<Compiled>> = works
         .par_iter()
         .zip(ctx.par_iter())
-        .map(|(it, (named, etex, vse))| {
-            let (v, p) = sources(w, it, &trees)?;
-            compile_work(dx, &v, &p, named, etex, vse)
-        })
+        .map(|(it, (named, etex, vse))| build_work(dx, w, it, &trees, (named, etex, vse)))
         .collect();
 
     let empty_block = db
@@ -1461,10 +1485,7 @@ pub fn translate_dx9_patches<'a>(
     let built: Vec<Res<Compiled>> = works
         .par_iter()
         .zip(ctx.par_iter())
-        .map(|(it, (named, etex, vse))| {
-            let (v, p) = sources(w, it, &trees)?;
-            compile_work(9, &v, &p, named, etex, vse)
-        })
+        .map(|(it, (named, etex, vse))| build_work(9, w, it, &trees, (named, etex, vse)))
         .collect();
     let empty_block = db
         .params
