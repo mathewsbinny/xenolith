@@ -1,6 +1,6 @@
 //! End-to-end pure-Rust Frostbite `FbRB` level/asset bundle porting orchestrator.
 //!
-//! Walks an Xbox 360 [`FbrbArchive`], dispatches each entry in parallel via Rayon to the
+//! Walks an Xbox 360 [`Bundle`], dispatches each entry in parallel via Rayon to the
 //! appropriate `x360-frostbite`, `x360-granny`, or `x360-havok` converter, preserves
 //! passthrough entries (such as `{binary}` DBX partitions and tombstones) byte-for-byte,
 //! and repacks the converted entries into a PC-ready `FbRB` bundle alongside a structured
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rayon::prelude::*;
 
-use crate::fbrb::{FbrbArchive, FbrbEntry, FbrbError};
+use crate::fbrb::{Bundle, BundleEntry, FbrbError, PackError};
 use crate::{aimanim, apt, bfbc1, dbx, meshconv, meshdata, shader_db, sns, terrain, texture, wavport};
 
 /// Configuration options for [`port_archive`] and [`port_fbrb_bytes`].
@@ -38,7 +38,7 @@ pub struct PortOptions<'a> {
     pub bone_map: Option<&'a HashMap<u32, u32>>,
     /// Optional external streaming audio archive (e.g. BFBC1 `streaming_sounds-00.fbrb`)
     /// used to resolve header-only `Wave` stubs (`<stem>_wave.res` -> `<stem>_waveDataSns_{0,1,2}.res`).
-    pub streaming_sounds: Option<&'a FbrbArchive>,
+    pub streaming_sounds: Option<&'a Bundle>,
 }
 
 impl Default for PortOptions<'_> {
@@ -100,20 +100,20 @@ fn lookup_wave_streams<'a>(path: &str, streams: &StreamMap<'a>) -> [Option<&'a [
 
 #[allow(clippy::too_many_lines)]
 fn convert_one(
-    entry: &FbrbEntry,
+    entry: &BundleEntry,
     opts: &PortOptions<'_>,
     layouts: &LayoutMap,
     streams: &StreamMap<'_>,
-) -> (FbrbEntry, EntryStatus) {
+) -> (BundleEntry, EntryStatus) {
     if entry.data.is_empty() || entry.flags == 0 {
         return (entry.clone(), EntryStatus::Passthrough);
     }
 
     let mut out = entry.clone();
-    match entry.ext.as_str() {
+    match entry.type_name.as_str() {
         "XenonTexture" => match texture::convert(&entry.data) {
             Ok(pc) => {
-                "ITexture".clone_into(&mut out.ext);
+                "ITexture".clone_into(&mut out.type_name);
                 out.data = pc;
                 (out, EntryStatus::Converted("XenonTexture -> ITexture"))
             }
@@ -174,7 +174,7 @@ fn convert_one(
             Err(e) => (out, EntryStatus::Skipped(format!("SootMesh: {e:?}"))),
         },
         "Wave" => {
-            let sns_slices = lookup_wave_streams(&entry.path, streams);
+            let sns_slices = lookup_wave_streams(&entry.name, streams);
             if let Some(pc) = wavport::convert(&entry.data, opts.source_game, &sns_slices, 0) {
                 out.data = pc;
                 (out, EntryStatus::Converted("Wave -> EA-XAS"))
@@ -269,7 +269,7 @@ fn convert_one(
             (out, EntryStatus::Converted("OccluderMesh -> PC"))
         }
         "RigidMeshSet" | "CompositeMeshSet" | "SkinnedMeshSet" | "TreeMeshSet" => {
-            if let Some(kind) = meshdata::Kind::of(&entry.ext) {
+            if let Some(kind) = meshdata::Kind::of(&entry.type_name) {
                 let flag_hint = match kind {
                     meshdata::Kind::Rigid | meshdata::Kind::Skinned => Some(false),
                     meshdata::Kind::Composite | meshdata::Kind::Tree => Some(true),
@@ -283,7 +283,7 @@ fn convert_one(
                     }
                     Err(_) => (
                         out,
-                        EntryStatus::Skipped(format!("{}: unsupported MeshSet layout", entry.ext)),
+                        EntryStatus::Skipped(format!("{}: unsupported MeshSet layout", entry.type_name)),
                     ),
                 }
             } else {
@@ -292,7 +292,7 @@ fn convert_one(
         }
         "MeshData" => {
             if let Ok(hdr) = meshdata::parse_mesh(&entry.data, true) {
-                let norm_path = entry.path.replace('\\', "/").to_ascii_lowercase();
+                let norm_path = entry.name.replace('\\', "/").to_ascii_lowercase();
                 let lod_pref = norm_path.strip_suffix("_data.res").unwrap_or(&norm_path);
                 let mut pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(hdr.parts.len());
                 let mut key_buf: Vec<u8> = Vec::with_capacity(128);
@@ -409,14 +409,14 @@ fn convert_one(
 
 /// Converts all recognized Xbox 360 entries inside `arc` in parallel, preserving entry order.
 #[must_use]
-pub fn port_archive(arc: &FbrbArchive, opts: &PortOptions<'_>) -> (FbrbArchive, BundlePortReport) {
+pub fn port_archive(arc: &Bundle, opts: &PortOptions<'_>) -> (Bundle, BundlePortReport) {
     let mut layouts = LayoutMap::new();
     let mut streams = StreamMap::new();
     for entry in &arc.entries {
-        if (entry.ext == "ShaderDatabase"
-            || entry.ext == "Dx9ShaderDatabase"
-            || entry.ext == "Dx10ShaderDatabase"
-            || entry.ext == "Dx11ShaderDatabase")
+        if (entry.type_name == "ShaderDatabase"
+            || entry.type_name == "Dx9ShaderDatabase"
+            || entry.type_name == "Dx10ShaderDatabase"
+            || entry.type_name == "Dx11ShaderDatabase")
             && !entry.data.is_empty()
         {
             for (name, console_body) in meshconv::console_layouts(&entry.data) {
@@ -433,21 +433,21 @@ pub fn port_archive(arc: &FbrbArchive, opts: &PortOptions<'_>) -> (FbrbArchive, 
                 }
             }
         }
-        if !entry.data.is_empty() && entry.path.to_ascii_lowercase().contains("wavedatasns") {
-            let key = entry.path.replace('\\', "/").to_ascii_lowercase();
+        if !entry.data.is_empty() && entry.name.to_ascii_lowercase().contains("wavedatasns") {
+            let key = entry.name.replace('\\', "/").to_ascii_lowercase();
             streams.insert(key, entry.data.as_slice());
         }
     }
     if let Some(ext_arc) = opts.streaming_sounds {
         for entry in &ext_arc.entries {
-            if !entry.data.is_empty() && entry.path.to_ascii_lowercase().contains("wavedatasns") {
-                let key = entry.path.replace('\\', "/").to_ascii_lowercase();
+            if !entry.data.is_empty() && entry.name.to_ascii_lowercase().contains("wavedatasns") {
+                let key = entry.name.replace('\\', "/").to_ascii_lowercase();
                 streams.entry(key).or_insert(entry.data.as_slice());
             }
         }
     }
 
-    let results: Vec<(FbrbEntry, EntryStatus)> = arc
+    let results: Vec<(BundleEntry, EntryStatus)> = arc
         .entries
         .par_iter()
         .map(|entry| convert_one(entry, opts, &layouts, &streams))
@@ -469,14 +469,15 @@ pub fn port_archive(arc: &FbrbArchive, opts: &PortOptions<'_>) -> (FbrbArchive, 
             }
             EntryStatus::Skipped(reason) => {
                 report.skipped += 1;
-                report.warnings.push((entry.path.clone(), reason));
+                report.warnings.push((entry.name.clone(), reason));
             }
         }
         entries.push(entry);
     }
 
-    let out_arc = FbrbArchive {
+    let out_arc = Bundle {
         version: arc.version,
+        layout: arc.layout,
         entries,
     };
     (out_arc, report)
@@ -486,12 +487,23 @@ pub fn port_archive(arc: &FbrbArchive, opts: &PortOptions<'_>) -> (FbrbArchive, 
 /// resulting `FbRB` archive.
 ///
 /// # Errors
-/// Returns [`FbrbError`] if parsing the input archive or compressing the output archive fails.
-pub fn port_fbrb_bytes(raw: &[u8], opts: &PortOptions<'_>) -> Result<(Vec<u8>, BundlePortReport), FbrbError> {
-    let arc = FbrbArchive::parse(raw)?;
+/// Returns [`BundleIoError`] if parsing the input archive or packing the output archive fails.
+pub fn port_fbrb_bytes(raw: &[u8], opts: &PortOptions<'_>) -> Result<(Vec<u8>, BundlePortReport), BundleIoError> {
+    let arc = Bundle::parse(raw)?;
     let (ported, report) = port_archive(&arc, opts);
-    let bytes = ported.to_bytes(opts.compress_output)?;
+    let bytes = ported.to_bytes_zipped(opts.compress_output)?;
     Ok((bytes, report))
+}
+
+/// Why a bundle could not be read ([`FbrbError`]) or written ([`PackError`]).
+#[derive(Debug, thiserror::Error)]
+pub enum BundleIoError {
+    /// The input bundle is damaged or could not be read.
+    #[error(transparent)]
+    Read(#[from] FbrbError),
+    /// The output bundle could not be packed.
+    #[error(transparent)]
+    Write(#[from] PackError),
 }
 
 fn read_be_u32(d: &[u8], off: usize) -> Option<u32> {
@@ -628,7 +640,7 @@ fn lookup_mesh_layout<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dbx::{DbxFile, Element, KIND_CONTAINER};
+    use crate::dbx::{self, DbxFile, Element};
 
     #[test]
     fn ports_mixed_fbrb_bundle_end_to_end() {
@@ -641,44 +653,19 @@ mod tests {
         tex.extend(vec![7u8; 4096]);
 
         // 2. Binary DBX passthrough
-        let dbx_bytes = DbxFile {
-            roots: vec![Element {
-                tag: "partition".to_owned(),
-                kind: KIND_CONTAINER,
-                attributes: vec![("guid".to_owned(), "TEST".to_owned())],
-                text: String::new(),
-                raw: Vec::new(),
-                children: Vec::new(),
-            }],
-        }
-        .to_bytes();
+        let mut f = DbxFile::default();
+        let part = Element::container(&mut f, "partition", &[("guid", "TEST")], Vec::new());
+        f.roots.push(part);
+        let dbx_bytes = dbx::write(&f).unwrap_or_default();
 
-        // 3. Deleted tombstone entry
-        let arc = FbrbArchive {
-            version: 2,
-            entries: vec![
-                FbrbEntry {
-                    path: "textures/test.res".to_owned(),
-                    ext: "XenonTexture".to_owned(),
-                    flags: 0x0001_0000,
-                    data: tex,
-                },
-                FbrbEntry {
-                    path: "levels/test.dbx".to_owned(),
-                    ext: "<non-resource>".to_owned(),
-                    flags: 0x0001_0000,
-                    data: dbx_bytes.clone(),
-                },
-                FbrbEntry {
-                    path: "deleted/slot".to_owned(),
-                    ext: "<non-resource>".to_owned(),
-                    flags: 0,
-                    data: Vec::new(),
-                },
-            ],
-        };
+        // 3. Deleted marker
+        let arc = Bundle::new(vec![
+            BundleEntry::new("textures/test.res", "XenonTexture", tex),
+            BundleEntry::new("levels/test.dbx", "<non-resource>", dbx_bytes.clone()),
+            BundleEntry::marker("deleted/slot"),
+        ]);
 
-        let raw_in = arc.to_bytes(false).ok();
+        let raw_in = arc.to_bytes_zipped(false).ok();
         assert!(raw_in.is_some());
         if let Some(raw) = raw_in {
             let res = port_fbrb_bytes(&raw, &PortOptions::default()).ok();
@@ -690,10 +677,10 @@ mod tests {
                 assert_eq!(report.skipped, 0);
                 assert_eq!(report.by_kind.get("XenonTexture -> ITexture"), Some(&1));
 
-                let reparsed = FbrbArchive::parse(&out_bytes).ok();
+                let reparsed = Bundle::parse(&out_bytes).ok();
                 assert!(reparsed.is_some());
                 if let Some(p) = reparsed {
-                    assert_eq!(p.entries.first().map(|e| e.ext.as_str()), Some("ITexture"));
+                    assert_eq!(p.entries.first().map(|e| e.type_name.as_str()), Some("ITexture"));
                     assert_eq!(p.entries.first().map(|e| e.data.len()), Some(texture::HEADER + 64));
                     assert_eq!(p.entries.get(1).map(|e| e.data.as_slice()), Some(dbx_bytes.as_slice()));
                 }

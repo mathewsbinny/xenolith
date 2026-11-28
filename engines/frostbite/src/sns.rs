@@ -414,18 +414,18 @@ pub struct StreamingPortReport {
 /// hold the 8-byte big-endian SNR headers required to decode BFBC1/BF1943 SNS v0 payloads.
 #[must_use]
 pub fn port_streaming_sounds_archive(
-    sns_arc: &crate::fbrb::FbrbArchive,
-    wave_archives: &[&crate::fbrb::FbrbArchive],
-) -> (crate::fbrb::FbrbArchive, StreamingPortReport) {
+    sns_arc: &crate::fbrb::Bundle,
+    wave_archives: &[&crate::fbrb::Bundle],
+) -> (crate::fbrb::Bundle, StreamingPortReport) {
     use std::collections::HashMap;
 
     let mut snr_headers: HashMap<String, [u8; 8]> = HashMap::new();
     for arc in wave_archives {
         for entry in &arc.entries {
-            if entry.ext != "Wave" {
+            if entry.type_name != "Wave" {
                 continue;
             }
-            let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+            let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
             let Some(stem) = lower.strip_suffix("_wave.res") else {
                 continue;
             };
@@ -446,7 +446,7 @@ pub fn port_streaming_sounds_archive(
         }
     }
 
-    let results: Vec<(crate::fbrb::FbrbEntry, u8)> = sns_arc
+    let results: Vec<(crate::fbrb::BundleEntry, u8)> = sns_arc
         .entries
         .par_iter()
         .map(|entry| {
@@ -461,7 +461,7 @@ pub fn port_streaming_sounds_archive(
                     Err(_) => return (out, 0),
                 }
             }
-            let key = entry.path.replace('\\', "/").to_ascii_lowercase();
+            let key = entry.name.replace('\\', "/").to_ascii_lowercase();
             if let Some(hdr) = snr_headers.get(&key)
                 && let Ok(sps) = transcode_snr_sns_to_sps(hdr, &entry.data)
             {
@@ -493,8 +493,9 @@ pub fn port_streaming_sounds_archive(
         }
     }
     (
-        crate::fbrb::FbrbArchive {
+        crate::fbrb::Bundle {
             version: sns_arc.version,
+            layout: sns_arc.layout,
             entries,
         },
         report,

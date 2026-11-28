@@ -59,6 +59,9 @@ pub enum Bfbc1Error {
     /// Underlying DBX parse/serialize error.
     #[error(transparent)]
     Dbx(#[from] DbxError),
+    /// A partition the in-place editor ([`crate::dbx::edit::EditDbx`]) cannot read or write.
+    #[error("DBX edit failed: {0}")]
+    DbxEdit(String),
     /// Terrain heightfield conversion failed.
     #[error("BFBC1 heightfield upgrade failed: {0}")]
     Terrain(String),
@@ -109,92 +112,68 @@ mod tests {
     use std::collections::BTreeSet;
 
     use crate::dbx::{self, DbxFile, Element};
-    use crate::fbrb::FbrbArchive;
+    use crate::fbrb::Bundle;
     use crate::terrain;
 
     use super::terrain::{read_u16_le, read_u32_le};
     use super::*;
 
+    /// A partition of these instances, written by the suite's writer.
+    fn partition(build: impl FnOnce(&mut DbxFile) -> Vec<Element>) -> Vec<u8> {
+        let mut f = DbxFile::default();
+        let kids = build(&mut f);
+        let part = Element::container(
+            &mut f,
+            "partition",
+            &[("guid", "11111111-2222-3333-4444-555555555555")],
+            kids,
+        );
+        f.roots.push(part);
+        dbx::write(&f).unwrap()
+    }
+
+    fn inst(f: &mut DbxFile, guid: &str, ty: &str, kids: Vec<Element>) -> Element {
+        Element::container(f, "instance", &[("guid", guid), ("type", ty)], kids)
+    }
+
+    fn text(f: &mut DbxFile, name: &str, value: &str) -> Element {
+        Element::text(f, "field", &[("name", name)], value)
+    }
+
+    fn ref_field(f: &mut DbxFile, name: &str, r: &str) -> Element {
+        Element::text(f, "field", &[("name", name), ("ref", r)], "")
+    }
+
     #[test]
     fn upgrades_bfbc1_dbx_empirical_schema_rules() {
-        let root = Element {
-            tag: "partition".into(),
-            kind: dbx::KIND_CONTAINER,
-            attributes: vec![("guid".into(), "11111111-2222-3333-4444-555555555555".into())],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                // Deprecated BFBC1-only instances that must be dropped:
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "00000000-0000-0000-0000-000000000001".into()),
-                        ("type".into(), "Audio.ValueRef".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: Vec::new(),
-                },
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "00000000-0000-0000-0000-000000000002".into()),
-                        ("type".into(), "GameSharedResources.LevelReferencedAssetsData".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: Vec::new(),
-                },
-                // Renamed SP class + wrapped Mesh1p + EIA enum + BoneId + console ref:
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into()),
-                        ("type".into(), "GameSharedResources.RegroupOrderEntityData".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: vec![
-                        Element {
-                            tag: "field".into(),
-                            kind: dbx::KIND_TEXT,
-                            attributes: vec![("name".into(), "Mesh1p".into())],
-                            text: "weapons/xm8/xm8_1p.xenonTexture".into(),
-                            raw: Vec::new(),
-                            children: Vec::new(),
-                        },
-                        Element {
-                            tag: "field".into(),
-                            kind: dbx::KIND_TEXT,
-                            attributes: vec![("name".into(), "Action".into())],
-                            text: "EIAFire".into(),
-                            raw: Vec::new(),
-                            children: Vec::new(),
-                        },
-                        Element::new_i32_field("BoneId", &[12]),
-                        Element {
-                            tag: "field".into(),
-                            kind: dbx::KIND_TEXT,
-                            attributes: vec![
-                                ("name".into(), "SoundParam".into()),
-                                ("ref".into(), "00000000-0000-0000-0000-000000000001".into()),
-                            ],
-                            text: String::new(),
-                            raw: Vec::new(),
-                            children: Vec::new(),
-                        },
-                    ],
-                },
-            ],
-        };
+        let raw_dbx = partition(|f| {
+            // Deprecated BFBC1-only instances that must be dropped:
+            let a = inst(f, "00000000-0000-0000-0000-000000000001", "Audio.ValueRef", Vec::new());
+            let b = inst(
+                f,
+                "00000000-0000-0000-0000-000000000002",
+                "GameSharedResources.LevelReferencedAssetsData",
+                Vec::new(),
+            );
+            // Renamed SP class + wrapped Mesh1p + EIA enum + BoneId + console ref:
+            let kids = vec![
+                text(f, "Mesh1p", "weapons/xm8/xm8_1p.xenonTexture"),
+                text(f, "Action", "EIAFire"),
+                Element::numbers(f, "field", &[("name", "BoneId")], 4, &12i32.to_be_bytes()),
+                ref_field(f, "SoundParam", "00000000-0000-0000-0000-000000000001"),
+            ];
+            let c = inst(
+                f,
+                "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                "GameSharedResources.RegroupOrderEntityData",
+                kids,
+            );
+            vec![a, b, c]
+        });
 
         let mut rules = DbxSchemaRules::bfbc1_to_fb15();
         rules.bone_id_map.insert(12, 42);
 
-        let raw_dbx = DbxFile { roots: vec![root] }.to_bytes();
         let (upgraded_bytes, report) = upgrade_dbx_bytes(&raw_dbx, &rules).unwrap();
         assert_eq!(report.instances_dropped, 2);
         assert_eq!(report.fields_dropped, 0);
@@ -208,13 +187,48 @@ mod tests {
         let parsed = dbx::parse(&upgraded_bytes).unwrap();
         let insts: Vec<&Element> = parsed.instances().collect();
         assert_eq!(insts.len(), 1);
-        assert_eq!(insts[0].attr("type"), Some("GameSharedResources.FollowOrderEntityData"));
-        let meshes1p = insts[0].child("Meshes1p").unwrap();
-        assert_eq!(meshes1p.tag, "array");
-        assert_eq!(meshes1p.children[0].text, "weapons/xm8/xm8_1p.itexture");
-        assert_eq!(insts[0].child("Action").unwrap().text, "EiaFire");
-        assert_eq!(insts[0].child("BoneId").unwrap().as_i32s(), Some(vec![42]));
-        assert_eq!(insts[0].child("SoundParam").unwrap().attr("ref"), Some("null"));
+        assert_eq!(
+            parsed.attr(insts[0], "type"),
+            Some("GameSharedResources.FollowOrderEntityData")
+        );
+        let meshes1p = parsed.child(insts[0], "Meshes1p").unwrap();
+        assert_eq!(parsed.tag(meshes1p), "array");
+        assert_eq!(parsed.tag(&meshes1p.children()[0]), "item");
+        assert_eq!(parsed.text(&meshes1p.children()[0]), "weapons/xm8/xm8_1p.itexture");
+        assert_eq!(parsed.text(parsed.child(insts[0], "Action").unwrap()), "EiaFire");
+        assert_eq!(
+            crate::dbxvalues::i32s(parsed.child(insts[0], "BoneId").unwrap()),
+            Some(vec![42])
+        );
+        assert_eq!(
+            parsed.attr(parsed.child(insts[0], "SoundParam").unwrap(), "ref"),
+            Some("null")
+        );
+    }
+
+    #[test]
+    fn unchanged_partition_comes_back_byte_for_byte() {
+        let raw = partition(|f| {
+            let kids = vec![text(f, "Name", "Levels/X")];
+            vec![inst(f, "aaaaaaaa-0000-0000-0000-000000000009", "LevelData", kids)]
+        });
+        let (out, report) = upgrade_dbx_bytes(&raw, &DbxSchemaRules::bfbc1_to_fb15()).unwrap();
+        assert!(!report.changed());
+        assert_eq!(out, raw);
+    }
+
+    #[test]
+    fn sector_offsets_are_dices_integers() {
+        let raw = build_sector_offsets_dbx("sp_01", "Infantry", -9, -4);
+        let f = dbx::parse(&raw).unwrap();
+        let i = f.instances().next().unwrap();
+        assert_eq!(f.attr(i, "type"), Some("GameSharedResources.PathdataSectorOffsets"));
+        assert_eq!(
+            f.text(f.child(i, "Name").unwrap()),
+            "Levels/sp_01/precomputed/Infantry/SectorOffsets"
+        );
+        assert_eq!(crate::dbxvalues::i32s(f.child(i, "XOffset").unwrap()), Some(vec![-9]));
+        assert_eq!(crate::dbxvalues::i32s(f.child(i, "ZOffset").unwrap()), Some(vec![-4]));
     }
 
     #[test]
@@ -277,63 +291,21 @@ mod tests {
 
     #[test]
     fn lowers_audio_value_ref_defaults_into_referencing_field() {
-        let root = Element {
-            tag: "partition".into(),
-            kind: dbx::KIND_CONTAINER,
-            attributes: vec![("guid".into(), "11111111-2222-3333-4444-555555555555".into())],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "99999999-0000-0000-0000-000000000001".into()),
-                        ("type".into(), "Audio.ValueRef".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: vec![Element {
-                        tag: "field".into(),
-                        kind: dbx::KIND_TEXT,
-                        attributes: vec![("name".into(), "DefaultValue".into())],
-                        text: "0.75".into(),
-                        raw: Vec::new(),
-                        children: Vec::new(),
-                    }],
-                },
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "99999999-0000-0000-0000-000000000002".into()),
-                        ("type".into(), "SoundGraphData".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: vec![Element {
-                        tag: "field".into(),
-                        kind: dbx::KIND_TEXT,
-                        attributes: vec![
-                            ("name".into(), "Gain".into()),
-                            ("ref".into(), "99999999-0000-0000-0000-000000000001".into()),
-                        ],
-                        text: String::new(),
-                        raw: Vec::new(),
-                        children: Vec::new(),
-                    }],
-                },
-            ],
-        };
+        let raw = partition(|f| {
+            let v = vec![text(f, "DefaultValue", "0.75")];
+            let a = inst(f, "99999999-0000-0000-0000-000000000001", "Audio.ValueRef", v);
+            let g = vec![ref_field(f, "Gain", "99999999-0000-0000-0000-000000000001")];
+            let b = inst(f, "99999999-0000-0000-0000-000000000002", "SoundGraphData", g);
+            vec![a, b]
+        });
         let rules = DbxSchemaRules::bfbc1_to_fb15();
-        let raw = DbxFile { roots: vec![root] }.to_bytes();
         let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
         assert_eq!(rep.audio_value_refs_lowered, 1);
         let parsed = dbx::parse(&out).unwrap();
         let sg = parsed.instances().next().unwrap();
-        let gain = sg.child("Gain").unwrap();
-        assert_eq!(gain.attr("ref"), Some("null"));
-        assert_eq!(gain.text, "0.75");
+        let gain = parsed.child(sg, "Gain").unwrap();
+        assert_eq!(parsed.attr(gain, "ref"), Some("null"));
+        assert_eq!(parsed.text(gain), "0.75");
     }
 
     #[test]
@@ -348,92 +320,53 @@ mod tests {
 
     #[test]
     fn deduplicates_shared_common_entries() {
-        use crate::fbrb::FbrbEntry;
-        let mk = |path: &str| FbrbEntry {
-            path: path.into(),
-            ext: "ITexture".into(),
-            flags: 1,
-            data: vec![1, 2, 3, 4],
-        };
-        let arc = FbrbArchive {
-            version: 2,
-            entries: vec![mk("Characters/ske01.res"), mk("Levels/sp_01/unique.res")],
-        };
+        use crate::fbrb::BundleEntry;
+        let mk = |path: &str| BundleEntry::new(path, "ITexture", vec![1, 2, 3, 4]).with_flags(1);
+        let arc = Bundle::new(vec![mk("Characters/ske01.res"), mk("Levels/sp_01/unique.res")]);
         let common: BTreeSet<String> = ["characters/ske01.res".into()].into_iter().collect();
         let (deduped, removed) = deduplicate_common_entries(&arc, &common);
         assert_eq!(removed, 1);
         assert_eq!(deduped.entries.len(), 1);
-        assert_eq!(deduped.entries[0].path, "Levels/sp_01/unique.res");
+        assert_eq!(deduped.entries[0].name, "Levels/sp_01/unique.res");
     }
 
     #[test]
     fn prunes_null_items_inside_arrays() {
-        let root = Element {
-            tag: "partition".into(),
-            kind: dbx::KIND_CONTAINER,
-            attributes: vec![("guid".into(), "11111111-1111-1111-1111-111111111111".into())],
-            text: String::new(),
-            raw: Vec::new(),
-            children: vec![
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "aaaaaaaa-0000-0000-0000-000000000001".into()),
-                        ("type".into(), "GameSharedResources.LevelReferencedAssetsData".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: Vec::new(),
-                },
-                Element {
-                    tag: "instance".into(),
-                    kind: dbx::KIND_CONTAINER,
-                    attributes: vec![
-                        ("guid".into(), "aaaaaaaa-0000-0000-0000-000000000002".into()),
-                        ("type".into(), "SubWorldData".into()),
-                    ],
-                    text: String::new(),
-                    raw: Vec::new(),
-                    children: vec![Element {
-                        tag: "array".into(),
-                        kind: dbx::KIND_CONTAINER,
-                        attributes: vec![("name".into(), "Objects".into())],
-                        text: String::new(),
-                        raw: Vec::new(),
-                        children: vec![
-                            Element {
-                                tag: "item".into(),
-                                kind: dbx::KIND_CONTAINER,
-                                attributes: vec![("ref".into(), "aaaaaaaa-0000-0000-0000-000000000001".into())],
-                                text: String::new(),
-                                raw: Vec::new(),
-                                children: Vec::new(),
-                            },
-                            Element {
-                                tag: "item".into(),
-                                kind: dbx::KIND_CONTAINER,
-                                attributes: vec![("ref".into(), "aaaaaaaa-0000-0000-0000-000000000002".into())],
-                                text: String::new(),
-                                raw: Vec::new(),
-                                children: Vec::new(),
-                            },
-                        ],
-                    }],
-                },
-            ],
-        };
+        let raw = partition(|f| {
+            let a = inst(
+                f,
+                "aaaaaaaa-0000-0000-0000-000000000001",
+                "GameSharedResources.LevelReferencedAssetsData",
+                Vec::new(),
+            );
+            let items = vec![
+                Element::container(
+                    f,
+                    "item",
+                    &[("ref", "aaaaaaaa-0000-0000-0000-000000000001")],
+                    Vec::new(),
+                ),
+                Element::container(
+                    f,
+                    "item",
+                    &[("ref", "aaaaaaaa-0000-0000-0000-000000000002")],
+                    Vec::new(),
+                ),
+            ];
+            let objects = Element::container(f, "array", &[("name", "Objects")], items);
+            let b = inst(f, "aaaaaaaa-0000-0000-0000-000000000002", "SubWorldData", vec![objects]);
+            vec![a, b]
+        });
         let rules = DbxSchemaRules::bfbc1_to_fb15();
-        let raw = DbxFile { roots: vec![root] }.to_bytes();
         let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
         assert_eq!(rep.instances_dropped, 1);
         assert_eq!(rep.dangling_refs_cleared, 1);
         let parsed = dbx::parse(&out).unwrap();
         let sw = parsed.instances().next().unwrap();
-        let objs = sw.child("Objects").unwrap();
-        assert_eq!(objs.children.len(), 1);
+        let objs = parsed.child(sw, "Objects").unwrap();
+        assert_eq!(objs.children().len(), 1);
         assert_eq!(
-            objs.children[0].attr("ref"),
+            parsed.attr(&objs.children()[0], "ref"),
             Some("aaaaaaaa-0000-0000-0000-000000000002")
         );
     }
@@ -493,12 +426,22 @@ mod tests {
         let raw = build_sector_offsets_dbx("SP_01_GreenAcres", "Infantry", 0, 0);
         let parsed = dbx::parse(&raw).unwrap();
         let inst = parsed.instances().next().unwrap();
-        assert_eq!(inst.attr("type"), Some("GameSharedResources.PathdataSectorOffsets"));
         assert_eq!(
-            inst.child("Name").map(|e| e.text.as_str()),
+            parsed.attr(inst, "type"),
+            Some("GameSharedResources.PathdataSectorOffsets")
+        );
+        assert_eq!(
+            parsed.child(inst, "Name").map(|e| parsed.text(e)),
             Some("Levels/SP_01_GreenAcres/precomputed/Infantry/SectorOffsets")
         );
-        assert_eq!(inst.child("XOffset").map(|e| e.text.as_str()), Some("0"));
-        assert_eq!(inst.child("ZOffset").map(|e| e.text.as_str()), Some("0"));
+        // DICE's XOffset / ZOffset are 4-byte integers (round XM3: texts before)
+        assert_eq!(
+            parsed.child(inst, "XOffset").and_then(crate::dbxvalues::i32s),
+            Some(vec![0])
+        );
+        assert_eq!(
+            parsed.child(inst, "ZOffset").and_then(crate::dbxvalues::i32s),
+            Some(vec![0])
+        );
     }
 }
