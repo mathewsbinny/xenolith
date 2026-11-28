@@ -8,8 +8,7 @@ pub mod audio;
 pub mod audioframe;
 pub mod bfbc1;
 pub mod bundle_port;
-pub mod dbx;
-pub mod fbrb;
+pub mod dbxvalues;
 pub mod hkclasses;
 pub mod menu_export;
 pub mod menu_port;
@@ -24,6 +23,10 @@ pub mod texcheck;
 pub mod texture;
 pub mod wave;
 pub mod wavport;
+
+// The Frostbite formats: the suite's readers and writers in frostbite-core (round XM3 deleted this crate's own
+// FbRB and DBX rewrites, which corrupted data: XM0 high #4).
+pub use frostbite_core::{bigf, dbx, dbxedit, fbrb};
 
 // Re-export shared platform & middleware crates used by Frostbite pipelines.
 pub use x360_containers as containers;

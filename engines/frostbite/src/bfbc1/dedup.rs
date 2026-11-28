@@ -3,23 +3,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::fbrb::FbrbArchive;
+use crate::fbrb::Bundle;
 /// Removes entries from a self-contained BFBC1 `level-00.fbrb` archive whose case-insensitive
 /// paths already exist in a shared `bfbc1_common` archive, returning `(deduped_archive, removed_count)`.
 #[must_use]
-pub fn deduplicate_common_entries(level_arc: &FbrbArchive, common_paths: &BTreeSet<String>) -> (FbrbArchive, usize) {
+pub fn deduplicate_common_entries(level_arc: &Bundle, common_paths: &BTreeSet<String>) -> (Bundle, usize) {
     let mut kept = Vec::with_capacity(level_arc.entries.len());
     let mut removed = 0usize;
     for entry in &level_arc.entries {
-        if common_paths.contains(&entry.path.to_ascii_lowercase()) {
+        if common_paths.contains(&entry.name.to_ascii_lowercase()) {
             removed += 1;
         } else {
             kept.push(entry.clone());
         }
     }
     (
-        FbrbArchive {
+        Bundle {
             version: level_arc.version,
+            layout: level_arc.layout,
             entries: kept,
         },
         removed,
@@ -91,17 +92,14 @@ fn is_stem_protected(lower: &str, protected_stems: &BTreeSet<String>) -> bool {
 /// case `<partition>.dbx` and all paired `.res` files sharing that stem (`<partition>.res`,
 /// `<partition>_*`) are preserved from `level_arc`.
 #[must_use]
-pub fn deduplicate_common_entries_guid_aware(
-    level_arc: &FbrbArchive,
-    common_arc: &FbrbArchive,
-) -> (FbrbArchive, usize) {
+pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bundle) -> (Bundle, usize) {
     let mut common_paths = BTreeSet::new();
     let mut common_dbx: BTreeMap<String, &[u8]> = BTreeMap::new();
     for entry in &common_arc.entries {
         if entry.data.is_empty() || entry.flags == 0 {
             continue;
         }
-        let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+        let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
         if let Some(stem) = lower.strip_suffix(".dbx") {
             common_dbx.insert(stem.to_owned(), entry.data.as_slice());
         }
@@ -112,7 +110,7 @@ pub fn deduplicate_common_entries_guid_aware(
     let mut common_guid_cache: BTreeMap<String, BTreeSet<[u8; 36]>> = BTreeMap::new();
     let mut protected_stems: BTreeSet<String> = BTreeSet::new();
     for entry in &level_arc.entries {
-        if !entry.path.to_ascii_lowercase().ends_with(".dbx") || entry.data.len() < 40 {
+        if !entry.name.to_ascii_lowercase().ends_with(".dbx") || entry.data.len() < 40 {
             continue;
         }
         let d = entry.data.as_slice();
@@ -156,7 +154,7 @@ pub fn deduplicate_common_entries_guid_aware(
     let mut kept = Vec::with_capacity(level_arc.entries.len());
     let mut removed = 0usize;
     for entry in &level_arc.entries {
-        let lower = entry.path.replace('\\', "/").to_ascii_lowercase();
+        let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
         if !is_stem_protected(&lower, &protected_stems) && common_paths.contains(&lower) {
             removed += 1;
         } else {
@@ -164,8 +162,9 @@ pub fn deduplicate_common_entries_guid_aware(
         }
     }
     (
-        FbrbArchive {
+        Bundle {
             version: level_arc.version,
+            layout: level_arc.layout,
             entries: kept,
         },
         removed,

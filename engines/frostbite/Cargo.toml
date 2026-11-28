@@ -13,6 +13,7 @@ xma = ["dep:x360-xma"]
 
 [dependencies]
 thiserror.workspace = true
+frostbite-core.workspace = true
 flate2.workspace = true
 rayon.workspace = true
 memchr.workspace = true

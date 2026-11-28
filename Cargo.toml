@@ -21,6 +21,7 @@ members = [
     "platform/x360-xenos-texture",
     "middleware/havok",
     "middleware/granny",
+    "engines/frostbite-core",
     "engines/frostbite",
     "apps/xenolith",
 ]
@@ -39,6 +40,7 @@ x360-xenos-shader = { path = "platform/x360-xenos-shader" }
 x360-xenos-texture = { path = "platform/x360-xenos-texture" }
 x360-havok = { path = "middleware/havok" }
 x360-granny = { path = "middleware/granny" }
+frostbite-core = { path = "engines/frostbite-core" }
 x360-frostbite = { path = "engines/frostbite" }
 
 thiserror = "=2.0.21"
