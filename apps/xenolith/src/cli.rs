@@ -43,6 +43,7 @@ Usage:
   xenolith shader-coverage [--stock list] [--meshes-of shared.fbrb] <bundle...>
                                                Ported mesh sets by group and status per renderer (CA0's method)
   xenolith mesh-names <bundle...>              Mesh-set names (the stock list for shader-coverage)
+  xenolith shader-constants <bundle> <0|9|10|11> <part>  An entry's programs' constant tables (and Xenos reads)
   xenolith shader-inventory <bundle...>        Every routed PC entry not fully translated (API, status, entry, mesh)
   xenolith xbox-entries <bundle...>            Entry names of a bundle's Xbox 360 shader databases
   xenolith bfbc1-level-shaders <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>
@@ -414,6 +415,19 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                         outln(&format!("   {g:22} {row:?}"));
                     }
                 }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "shader-constants" => {
+            let (Some(f), Some(dx), Some(part)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err("usage: xenolith shader-constants <bundle> <0|9|10|11> <entry name part>".into());
+            };
+            let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
+            let dx: u32 = dx.parse().map_err(|_| "dx: 0 (Xbox 360), 9, 10 or 11")?;
+            for l in x360_frostbite_shaders::coverage::entry_constants(&arc, dx, part)? {
+                outln(&l);
             }
             Ok(())
         }

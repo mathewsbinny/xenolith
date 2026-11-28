@@ -78,6 +78,10 @@ pub struct Inputs<'x> {
     /// DICE's own meshes the level draws (stock-named twins, lower, no `.res`: CA0's stock list): DICE's shaders
     /// are their ground truth, so no BF1943 material of the same name is put on them (SC1b-2).
     pub twins: HashSet<Vec<u8>>,
+    /// Soldier entries OPFOR's WW2 pipeline translated on Dx10 / 11 by offering BF1943's programs as the other
+    /// skinning kind (`ww2_char_shaders.offer_kinds`, after reading the meshes: every part drawing the material is
+    /// single-bone): the same offer is made for them on Dx9 (SC1b-2).
+    pub single_bone: HashSet<Vec<u8>>,
 }
 
 /// What [`build`] did.
@@ -647,7 +651,16 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         };
     }
     if inp.soldier {
-        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, inp.weapons, &inp.twins)?;
+        sum.matched = translate_matched(
+            &store,
+            w,
+            &mut db,
+            &job,
+            inp.textures,
+            dx == 9,
+            inp.weapons,
+            (&inp.twins, &inp.single_bone),
+        )?;
     }
     let bytes = shaderdb::write(&db);
     let fin = shaderdb::parse(&bytes, parse_kind(dx), false).map_err(|e| format!("result: {e}"))?;
@@ -834,7 +847,7 @@ fn part_layouts_of(db: &ShaderDb<'_>, entry: &[u8]) -> HashSet<Vec<u8>> {
 }
 
 /// The entries with a program whose vertex or pixel shader DICE's compiler made (a donor's, in part or whole).
-fn dice_entries(db: &ShaderDb<'_>) -> HashSet<Vec<u8>> {
+pub(crate) fn dice_entries(db: &ShaderDb<'_>) -> HashSet<Vec<u8>> {
     let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
     let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
     let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
@@ -913,7 +926,7 @@ fn translate_matched<'a>(
     tex: &dyn Textures,
     soldiers: bool,
     weapons_on: bool,
-    twins: &HashSet<Vec<u8>>,
+    (twins, single_bone): (&HashSet<Vec<u8>>, &HashSet<Vec<u8>>),
 ) -> Res<Report> {
     let mut weapons = if weapons_on {
         weapon_table(w, db, true)
@@ -1025,6 +1038,40 @@ fn translate_matched<'a>(
             set.retain(|(_, lg, _, _)| used.contains(lg));
         }
     }
+    // the skinning kinds our parts draw with that BF1943 did not compile: BF1943's programs of the material offered
+    // as that kind (OPFOR's ww2_char_shaders.offer_kinds, the user's SC1b-2 ruling for the third-person weapons):
+    // for a kind-1 (one-bone) need every part is single-bone by its kind; a kind-4 need only where OPFOR proved the
+    // parts single-bone (`single_bone`)
+    {
+        let need: HashMap<Vec<u8>, Vec<(u8, u8)>> = before
+            .iter()
+            .map(|(n, set)| (n.clone(), set.iter().map(|(p, _, k, _)| (*p, *k)).collect()))
+            .collect();
+        let single: HashMap<Vec<u8>, bool> = only
+            .iter()
+            .map(|n| {
+                let ones = need.get(n).is_none_or(|v| v.iter().all(|(_, k)| *k != 4));
+                (n.clone(), ones || single_bone.contains(&n.to_ascii_lowercase()))
+            })
+            .collect();
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = only.iter().map(|n| (n.clone(), n.clone())).collect();
+        let off = crate::plan::offer_kinds(&wa, &entries, &need, &single)?;
+        for (i, key) in &off.added {
+            let prog = *wa.programs.get(*i).ok_or("an offered program past the section")?;
+            wa.programs.push(prog);
+            wa.keys.push((&store).keep(key));
+        }
+        let gl: Vec<&[u8]> = wa.groups.iter().map(|(g, _)| *g).collect();
+        wa.groups = gl
+            .into_iter()
+            .zip(&off.groups)
+            .map(|(g, (_, v))| (g, v.iter().filter_map(|&i| u16::try_from(i).ok()).collect()))
+            .collect();
+        for (n, why) in &off.bad {
+            rep.failed.insert(latin(n), why.clone());
+            only.remove(n);
+        }
+    }
     let st: &dyn Store<'_> = &store;
     for _ in 0..3 {
         let snapshot = shaderdb::write(db);
@@ -1076,8 +1123,20 @@ fn translate_matched<'a>(
             rep.failed.insert(
                 latin(&n),
                 format!(
-                    "would lose a permutation its parts draw with ({})",
-                    gone.into_iter().collect::<Vec<_>>().join("; ")
+                    "would lose a permutation its parts draw with ({}; the translation has {})",
+                    gone.into_iter().collect::<Vec<_>>().join("; "),
+                    after
+                        .get(&n)
+                        .into_iter()
+                        .flatten()
+                        .map(|(pass, lg, kind, inst)| format!(
+                            "pass {pass} layout {} kind {kind} instanced {inst}",
+                            shaderdb::merge::hex(lg)
+                        ))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 ),
             );
             only.remove(&n);
