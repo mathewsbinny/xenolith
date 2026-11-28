@@ -163,6 +163,15 @@ impl<'a> AptSwapper<'a> {
         }
     }
 
+    /// Swaps the two big-endian u16s of the aligned word at `off` in place (not as one u32).
+    fn swap_u16_pair(&mut self, off: usize) {
+        if self.swapped_words.insert(off) {
+            for o in [off, off + 2] {
+                self.swap_u16_unaligned(o);
+            }
+        }
+    }
+
     fn swap_u16_unaligned(&mut self, off: usize) {
         if let Some(s) = self.src.get(off..off + 2)
             && let (Some(&b0), Some(&b1)) = (s.first(), s.get(1))
@@ -441,7 +450,12 @@ impl<'a> AptSwapper<'a> {
                 // DefineFunction2 (0x8E): aligned 7 u32 words (28 bytes) + params_ptr[nParams * 2]
                 0x8E => {
                     p = (p + 3) & !3;
-                    self.swap_u32_range(p, 7);
+                    // Words 0, 1 and 3..6 are u32s; word 2 holds two u16s (register count at +8,
+                    // flags at +10), each swapped in place (a u32 swap exchanges them).
+                    self.swap_u32(p);
+                    self.swap_u32(p + 4);
+                    self.swap_u16_pair(p + 8);
+                    self.swap_u32_range(p + 12, 4);
                     let n_params = self.u32_be(p + 4).unwrap_or(0) as usize;
                     let params_ptr = self.u32_be(p + 12).unwrap_or(0) as usize;
                     let body_size = self.u32_be(p + 16).unwrap_or(0) as usize;
@@ -813,6 +827,53 @@ fn is_console_prompt_symbol(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A BE action block: 4 bytes of prefix, then `DefineFunction2` (regs 2, flags 0x29, one parameter).
+    fn be_function2() -> Vec<u8> {
+        let mut v = vec![0u8; 4];
+        v.extend_from_slice(&[0x8E, 0, 0, 0]); // op + pad to the 4-byte boundary (header at 8)
+        let words: [u32; 7] = [0x10, 1, 0x0002_0029, 0x30, 4, 0x1111_1111, 0x2222_2222];
+        for w in words {
+            v.extend_from_slice(&w.to_be_bytes());
+        }
+        v.extend_from_slice(&[0x07, 0, 0, 0]); // body at 36: Stop
+        v.resize(0x30, 0);
+        v.extend_from_slice(&1u32.to_be_bytes()); // params[0].register
+        v.extend_from_slice(&0x20u32.to_be_bytes()); // params[0].name
+        v
+    }
+
+    #[test]
+    fn define_function2_swaps_word_two_as_two_u16s() {
+        let src = be_function2();
+        let mut sw = AptSwapper::new(&src);
+        sw.convert_action_block(4, src.len());
+        let o = &sw.out;
+        // DICE's PC layout: register count u16 LE at +8, flags u16 LE at +10 of the header at 8.
+        assert_eq!(o.get(16..20), Some(&[0x02, 0x00, 0x29, 0x00][..]));
+        assert_eq!(o.get(8..12), Some(&0x10u32.to_le_bytes()[..]));
+        assert_eq!(o.get(12..16), Some(&1u32.to_le_bytes()[..]));
+        assert_eq!(o.get(20..24), Some(&0x30u32.to_le_bytes()[..]));
+        assert_eq!(o.get(24..28), Some(&4u32.to_le_bytes()[..]));
+        assert_eq!(o.get(0x30..0x34), Some(&1u32.to_le_bytes()[..]));
+        assert_eq!(o.get(0x34..0x38), Some(&0x20u32.to_le_bytes()[..]));
+    }
+
+    // Gated on XENOLITH_APT_BE (an Xbox movie BIGF) and XENOLITH_APT_REPAIRED (bfo's repaired LE of it).
+    #[test]
+    fn real_movie_matches_bfo_repaired_output() {
+        let (Some(be), Some(fixed)) = (
+            std::env::var_os("XENOLITH_APT_BE"),
+            std::env::var_os("XENOLITH_APT_REPAIRED"),
+        ) else {
+            return;
+        };
+        let got = std::fs::read(be).ok().and_then(|b| convert_bigf_be_to_le(&b).ok());
+        assert!(
+            got.is_some() && got == std::fs::read(fixed).ok(),
+            "differs from bfo's repaired output"
+        );
+    }
 
     #[test]
     fn bigf_roundtrip_and_bad_magic() {
