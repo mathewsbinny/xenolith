@@ -75,6 +75,9 @@ pub struct Inputs<'x> {
     /// the default). Off (`donor`, the default): they keep their DICE donors exactly as installed - those can aim
     /// down sights in first person, the BF1943 weapons cannot.
     pub weapons: bool,
+    /// BFBC1 emitters: keep DICE's `EmitterShaderFragmentVTex` programs (BFBC2's particle vertex shadows) instead of
+    /// translating BFBC1's own emitter program onto them (the default, the user's 2026-11-28 ruling).
+    pub emitter_vtex_dice: bool,
 }
 
 /// What [`build`] did.
@@ -511,6 +514,7 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         only: if inp.scene.is_some() { scope(&all_w) } else { None },
         bf_layouts: src.bf.clone(),
         soldier: inp.soldier,
+        emitter_vtex_dice: inp.emitter_vtex_dice,
         ..Job::default()
     };
     sum.objects = translate::translate_db(w, &mut db, st, &job, inp.textures)?;
@@ -614,6 +618,7 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         keep_donor: inp.keep_donor.clone(),
         bf_layouts: src.bf.clone(),
         soldier: inp.soldier,
+        emitter_vtex_dice: inp.emitter_vtex_dice,
         ..Job::default()
     };
     sum.objects = translate::translate_db(w, &mut db, st, &job, inp.textures)?;

@@ -146,6 +146,8 @@ pub struct Job {
     pub bf_layouts: Vec<(Vec<u8>, Vec<u8>)>,
     /// DICE's soldier layouts wired by meaning.
     pub soldier: bool,
+    /// Emitters: DICE's `EmitterShaderFragmentVTex` programs kept (`plan::Options::emitter_vtex_dice`).
+    pub emitter_vtex_dice: bool,
 }
 
 /// What a translation did.
@@ -700,6 +702,7 @@ pub fn translate_db<'a>(
         patches: PATCHES.as_bytes().to_vec(),
         terrain_fragments: (pf.as_bytes().to_vec(), sf.as_bytes().to_vec()),
         soldier: job.soldier,
+        emitter_vtex_dice: job.emitter_vtex_dice,
     };
     let mut none = || Ok(HashMap::new());
     let todo = plan::plan(w, db, &opts, &mut none).map_err(|e| format!("plan: {e}"))?;
@@ -793,7 +796,19 @@ pub fn translate_db<'a>(
         match commit(&mut out, w, &list, &built, &mut vs_objs, &mut ps_objs, &mut rep) {
             Ok(recs) => {
                 if let Some(g) = pg.get(&e.guid) {
-                    drop.extend(g.iter().map(|&i| usize::from(i)));
+                    // a meshless entry keeps its template's programs on the layouts it translated none for (the
+                    // emitters' VTex programs with --emitter-vtex dice); every other entry is replaced whole
+                    let meshless = e.programs.first().is_some_and(|p| p.meshless);
+                    let made: HashSet<&[u8]> = e.programs.iter().map(|p| p.layout.as_slice()).collect();
+                    drop.extend(g.iter().map(|&i| usize::from(i)).filter(|&i| {
+                        !meshless
+                            || out
+                                .db
+                                .keys
+                                .get(i)
+                                .and_then(|k| k.get(0x20..0x30))
+                                .is_none_or(|l| made.contains(l))
+                    }));
                 }
                 new.extend(recs);
                 rep.translated += 1;
@@ -956,6 +971,15 @@ fn plan_program<'p>(
     );
     ps_if.interpolators.sort_unstable();
     ps_if.vs_inputs = types;
+    // the source's vertex elements the plan found no PC element for (a stream the engine does not feed: the plan
+    // admits only those) read zero
+    ps_if.absent_inputs = vsh
+        .header
+        .vertex_elements
+        .iter()
+        .map(|e| i64::from(e.usage_index))
+        .filter(|u| !p.inputs.iter().any(|i| i64::from(i.3) == *u))
+        .collect();
     ps_if.instanced = p.instanced && !own_streams;
     ps_if.bones_as_world = p.kind == 9;
     for b in [bb1, bb2] {
@@ -1004,8 +1028,17 @@ fn plan_program<'p>(
         vs_if.fetch_registers = vs_fetch;
     }
     if p.instanced && !own_streams {
+        // the instance rows as the layout holds them: float4 (DXGI 2) at 0 / 16 / 32, or a StreamInstancingHalf
+        // layout's half4 (DXGI 10) at 0 / 8 / 16
+        let rec = db
+            .layouts
+            .iter()
+            .find(|r| r.get(..16) == Some(p.layout.as_slice()))
+            .map(|r| &r[16..]);
+        let half = plan::instancing_kind(rec).map_err(|e| format!("{e:?}"))? == 2;
+        let (step, fmt) = if half { (8, 10) } else { (16, 2) };
         for (j, sem) in hlsl::INSTANCE_SEMANTICS.iter().enumerate() {
-            inputs.push((1, 16 * j as u32, 2, *sem, true));
+            inputs.push((1, step * j as u32, fmt, *sem, true));
         }
     }
     let work = Work {

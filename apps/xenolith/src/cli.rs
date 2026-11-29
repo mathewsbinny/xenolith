@@ -467,17 +467,34 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "bfbc1-level-shaders" | "gunrack-shaders" => {
-            let a: Vec<&Path> = args.iter().skip(1).map(Path::new).collect();
-            let [xbox, pc, bfbc2, cache, out] = a.as_slice() else {
+            // --emitter-vtex dice: the emitters' EmitterShaderFragmentVTex programs stay DICE's (BFBC2's particle
+            // vertex shadows); the default (bfbc1) translates BFBC1's own emitter program onto them too
+            let mut vtex_dice = false;
+            let mut pos: Vec<&Path> = Vec::new();
+            let mut i = 1;
+            while let Some(arg) = args.get(i) {
+                if arg == "--emitter-vtex" {
+                    vtex_dice = match args.get(i + 1).map(String::as_str) {
+                        Some("dice") => true,
+                        Some("bfbc1") => false,
+                        _ => return Err("--emitter-vtex takes bfbc1 or dice".into()),
+                    };
+                    i += 2;
+                } else {
+                    pos.push(Path::new(arg));
+                    i += 1;
+                }
+            }
+            let [xbox, pc, bfbc2, cache, out] = pos.as_slice() else {
                 return Err(format!(
-                    "usage: xenolith {cmd} <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>"
+                    "usage: xenolith {cmd} [--emitter-vtex bfbc1|dice] <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>"
                 ));
             };
             let mut log = |m: &str| outln(m);
             if cmd == "gunrack-shaders" {
                 x360_frostbite_shaders::bundles::gunrack(xbox, pc, bfbc2, cache, out, &mut log)?;
             } else {
-                x360_frostbite_shaders::bundles::bfbc1_level(xbox, pc, bfbc2, cache, out, &mut log)?;
+                x360_frostbite_shaders::bundles::bfbc1_level(xbox, pc, bfbc2, cache, out, vtex_dice, &mut log)?;
             }
             outln(&format!("wrote {}", out.display()));
             Ok(())

@@ -154,10 +154,9 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
                     if let Some(m) = low
                         .match_indices('/')
                         .map(|(i, _)| &low[..i])
-                        .filter(|p| own.contains_key(*p))
-                        .last()
+                        .rfind(|p| own.contains_key(*p))
                     {
-                        mesh = m.to_owned();
+                        m.clone_into(&mut mesh);
                     }
                 }
                 if !own.contains_key(&mesh) {

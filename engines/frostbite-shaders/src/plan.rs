@@ -230,6 +230,9 @@ pub struct Options {
     pub terrain_fragments: (Vec<u8>, Vec<u8>),
     /// DICE's soldier layouts wired by meaning (`ww2_char_shaders.soldier_wiring`).
     pub soldier: bool,
+    /// A meshless entry's PC-only layout beside a matched one (the emitter's `EmitterShaderFragmentVTex` layout) is
+    /// left to its template's (DICE's) programs instead of BFBC1's program read through the matched layout.
+    pub emitter_vtex_dice: bool,
 }
 
 /// The parts the install will register (`planned_parts`), asked for once, when an entry has no other layout.
@@ -587,6 +590,18 @@ fn slice(b: &[u8], r: std::ops::Range<usize>) -> &[u8] {
     b.get(r.start.min(b.len())..r.end.min(b.len())).unwrap_or_default()
 }
 
+/// The instancing byte (program key byte 0x34) of an instanced layout: 2 when its instance rows (stream 1) are
+/// halves (format 0x08: DICE's `StreamInstancingHalf` undergrowth layouts, e.g. `46e8947f`), else 1 (float rows, the
+/// `StreamInstancingFloat` layouts; and a layout without a stream 1, as before).
+///
+/// # Errors
+/// [`Fatal::Short`]: a short layout record.
+pub fn instancing_kind(layout: Option<&[u8]>) -> Res<u8> {
+    let Some(r) = layout else { return Ok(1) };
+    let first = els(r)?.into_iter().filter(|e| e.3 == 1).min_by_key(|e| e.2);
+    Ok(if first.is_some_and(|e| e.0 == 0x08) { 2 } else { 1 })
+}
+
 /// The plan's key of a vertex fetch from stream `s` at `offset`: `STREAM_KEY * s + offset` (stream 0's keys are
 /// its offsets, as before).
 pub const STREAM_KEY: u32 = 0x1_0000;
@@ -710,7 +725,7 @@ impl Planner<'_, '_, '_, '_> {
         // emitter's EmitterShaderFragmentVTex layout beside its ShaderFragment one): the matched layout's Xbox body
         let matched: Vec<(Vec<u8>, Vec<u8>)> = out.iter().map(|(l, _, x)| (l.clone(), x.clone())).collect();
         for (lg, inst) in &pcl {
-            if matched.iter().any(|(l, _)| l == lg) {
+            if self.o.emitter_vtex_dice || matched.iter().any(|(l, _)| l == lg) {
                 continue;
             }
             let Some(&pc) = self.t.layouts.get(lg.as_slice()) else {
@@ -871,8 +886,10 @@ impl Planner<'_, '_, '_, '_> {
                     return Err(Fatal::Short("a part name without a technique"));
                 }
                 let tech = rsplit_last(&p.name);
-                if tech == b"Standard" || tech == b"StreamInstancingFloat" {
-                    set_l(&mut part_l, p.guid, tech == b"StreamInstancingFloat");
+                // StreamInstancingHalf too: DICE's undergrowth draws both instanced techniques, each on its own
+                // layout (half rows: key byte 4 = 2; float rows: 1 - CT1's undergrowth finding)
+                if tech == b"Standard" || tech == b"StreamInstancingFloat" || tech == b"StreamInstancingHalf" {
+                    set_l(&mut part_l, p.guid, tech != b"Standard");
                     let mut want = rsplit_first(&nl).to_vec();
                     want.extend_from_slice(b"/standard");
                     if let Some(rec) = bf_layouts.get(want.as_slice()) {
@@ -1027,9 +1044,16 @@ impl Planner<'_, '_, '_, '_> {
                     Ok(m) => (Some(pcel), m),
                 }
             };
+            // the program key's instancing byte the layout is drawn with: 0 not instanced, 1 float instance rows,
+            // 2 half rows (DICE's StreamInstancingHalf undergrowth layouts; CT1)
+            let want4 = if inst {
+                instancing_kind(self.t.layouts.get(lg.as_slice()).copied())?
+            } else {
+                0
+            };
             for ((tl, perm), &ti) in &templ {
                 let p4 = byte(perm, 4, "a program key")?;
-                if p4 != u8::from(inst) || ((patch || meshless) && *tl != lg) {
+                if p4 != want4 || ((patch || meshless) && *tl != lg) {
                     continue;
                 }
                 let cands: Vec<usize> = if byte(perm, 0, "a program key")? == 5 {
@@ -1056,6 +1080,10 @@ impl Planner<'_, '_, '_, '_> {
                     let mut src: Vec<(u32, u32)> = src.into_iter().collect();
                     let mut rank = 1u8;
                     let (full, inputs): (bool, Vec<Input>);
+                    // inputs of a stream the PC layout does not have at all (the Xbox-only undergrowth stream 2, which
+                    // AUD-FIX1's DICE layouts drop and DICE's programs never read): not required; a program that does read
+                    // one fails its compile (an undeclared input), it is never fed something else
+                    let mut absent = 0usize;
                     if patch {
                         let tvs = crate::shaderdb::merge::program_refs(self.db, ti)
                             .map_err(|_| Fatal::Short("a template program"))?[0];
@@ -1102,9 +1130,30 @@ impl Planner<'_, '_, '_, '_> {
                                 .collect(),
                             None => HashMap::new(),
                         };
+                        // the Xbox element read at (stream, offset) -> its usage, for a PC stream laid out in another
+                        // format (DICE's float instance rows at 0 / 16 / 32 for the Xbox's halves at 0 / 8 / 16)
+                        let x_usage: HashMap<u32, u8> = match part_bf.get(&lg) {
+                            Some(r) => els(r)?
+                                .into_iter()
+                                .filter(|e| e.3 != 0)
+                                .map(|e| (STREAM_KEY * u32::from(e.3) + u32::from(e.2), e.1))
+                                .collect(),
+                            None => HashMap::new(),
+                        };
                         let pc_el = |bo: u32| -> Option<Element> {
                             if bo >= STREAM_KEY {
-                                other.get(&bo).copied()
+                                // by usage within the stream (the same offset first), else by offset
+                                match x_usage.get(&bo) {
+                                    Some(&u) => {
+                                        let st = (bo / STREAM_KEY) as u8;
+                                        other
+                                            .get(&bo)
+                                            .filter(|e| e.1 == u)
+                                            .or_else(|| other.values().find(|e| e.3 == st && e.1 == u))
+                                            .copied()
+                                    }
+                                    None => other.get(&bo).copied(),
+                                }
                             } else {
                                 u8::try_from(bo).ok().and_then(|b| at.get(&b)).copied()
                             }
@@ -1113,6 +1162,13 @@ impl Planner<'_, '_, '_, '_> {
                         let mut v = Vec::new();
                         for &(ui, bo) in &src {
                             let Some(e) = pc_el(bo) else {
+                                let st = bo / STREAM_KEY;
+                                if bo >= STREAM_KEY
+                                    && ins.contains(&ui)
+                                    && !other.values().any(|e| u32::from(e.3) == st)
+                                {
+                                    absent += 1;
+                                }
                                 continue;
                             };
                             if !ins.contains(&ui) {
@@ -1139,7 +1195,7 @@ impl Planner<'_, '_, '_, '_> {
                         }
                         inputs = v;
                     }
-                    if inputs.len() < ins.len() {
+                    if inputs.len() + absent < ins.len() {
                         continue;
                     }
                     let wk = self.w.keys.get(bi).ok_or(Fatal::Short("BF1943's program keys"))?;

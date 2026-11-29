@@ -180,6 +180,7 @@ fn build_one(
     tex: &TexIndex,
     scene: Option<BTreeSet<Vec<u8>>>,
     keep_donor: &[&str],
+    emitter_vtex_dice: bool,
 ) -> Res<(Vec<u8>, Summary)> {
     let mut each = |f: &mut dyn FnMut(&Donor)| {
         for lv in donors {
@@ -201,6 +202,7 @@ fn build_one(
         keep_donor: keep_donor.iter().map(|s| (*s).to_owned()).collect(),
         soldier: false,
         weapons: false,
+        emitter_vtex_dice,
     };
     build::build(&mut inp)
 }
@@ -277,6 +279,7 @@ pub fn bfbc1_level(
     bfbc2: &Path,
     cache: &Path,
     out: &Path,
+    emitter_vtex_dice: bool,
     log: &mut dyn FnMut(&str),
 ) -> Res<()> {
     cache_donors(bfbc2, cache)?;
@@ -332,7 +335,17 @@ pub fn bfbc1_level(
         });
         for dx in [9u32, 10, 11] {
             let base = fs::read(cached(cache, "mp_012gr", dx)).map_err(|e| format!("mp_012gr Dx{dx}: {e}"))?;
-            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, scene.clone(), &[])?;
+            let (b, s) = build_one(
+                dx,
+                &base,
+                &DONOR_LEVELS,
+                cache,
+                xenon,
+                &tex,
+                scene.clone(),
+                &[],
+                emitter_vtex_dice,
+            )?;
             log(&format!("{prefix} {}", describe(dx, &s)));
             for f in failures(&s) {
                 log(&format!("  {f}"));
@@ -396,7 +409,7 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
         for (stem, xenon) in &scenes {
             let w = shaderdb::parse(xenon, 9, true).map_err(|e| format!("{stem}: {e}"))?;
             let names: BTreeSet<Vec<u8>> = w.entries.iter().map(|e| e.name.to_vec()).collect();
-            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, Some(names), &[])?;
+            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, Some(names), &[], false)?;
             log(&format!("{stem} {}", describe(dx, &s)));
             for f in failures(&s) {
                 log(&format!("  {f}"));
@@ -479,6 +492,7 @@ pub fn bf1943_level(
             keep_donor: BF1943_KEEP_DONOR.iter().map(|s| (*s).to_owned()).collect(),
             soldier: true,
             weapons,
+            emitter_vtex_dice: false,
         };
         let (b, s) = build::build_onto(&mut inp)?;
         log(&describe(dx, &s));

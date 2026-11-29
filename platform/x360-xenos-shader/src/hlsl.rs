@@ -200,6 +200,9 @@ pub struct Interface {
     /// A fetch from the named texture (`texture_<name>`) replaced by this expression (a float4): the Dx9 terrain
     /// patch's height, which DICE's Dx9 renderer streams as a vertex input instead of a vertex texture.
     pub fetch_override: HashMap<String, String>,
+    /// Vertex inputs (usage indices) the PC side has no element for (a stream the engine does not feed: BFBC1's
+    /// undergrowth stream 2, which DICE's layouts and programs do not have): a fetch of one reads zero.
+    pub absent_inputs: Vec<i64>,
 }
 
 impl Interface {
@@ -225,6 +228,7 @@ impl Interface {
             sm3: false,
             texture_dims: HashMap::new(),
             fetch_override: HashMap::new(),
+            absent_inputs: Vec::new(),
         }
     }
 }
@@ -855,6 +859,10 @@ impl<'a> Emitter<'a> {
                     .get(&address)
                     .copied()
                     .ok_or_else(|| terr(format!("vfetch at {address} has no vertex element")))?;
+                if self.iface.absent_inputs.contains(&i64::from(el)) {
+                    self.fetch_write(ins, "float4(0.0, 0.0, 0.0, 0.0)");
+                    return Ok(());
+                }
                 self.fetch_write(ins, &format!("float4(vin.t{el})"));
                 return Ok(());
             }
