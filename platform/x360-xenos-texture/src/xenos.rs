@@ -36,7 +36,8 @@ pub enum XenosFormat {
     Dxt5,
     /// Single-channel DXT5 alpha block (8 bytes per 4x4 block), decoded to 8-bit L8 (4-byte row-aligned).
     Dxt5a,
-    /// BC5 / 3Dc / ATI2 normal map (16 bytes per 4x4 block).
+    /// BC5 / 3Dc / ATI2 (the Xenos DXN surface; 16 bytes per 4x4 block). No Frostbite format code maps to it: BFBC2's
+    /// normal maps (19 / 20) are [`Self::Dxt5`] data.
     Bc5,
     /// 16-bit RGB565 (2 bytes per texel), decoded to little-endian B8G8R8A8 (alpha 255).
     Rgb565,

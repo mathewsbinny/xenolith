@@ -2,7 +2,8 @@
 //! of `bfbc2-console-convert/texture.py`'s `levels` and `decode` (round F0; their NumPy is the reference, kept).
 //!
 //! [`decode`] gives the reference's array as rows of `(r, g, b)` `i32`s: DXT1 (formats 0, 18), DXT3 / DXT5 (1, 2:
-//! the colour block, the alpha dropped), BC5 (19, 20: red and green from the two alpha-style blocks, blue 0) and the
+//! the colour block, the alpha dropped), the normal maps (19, 20: BC3 as the game creates them, 0x9D6A30 Dx9 /
+//! 0x9D7850 Dx10 / 11: x from the alpha block as red, y from the colour block's green, blue 0) and the
 //! 8-bit format 10 (the value in all three; rows as stored, a padded pitch allowed). The integer arithmetic is the
 //! reference's (NumPy's `//` on non-negative values), so every pixel is the same. Where the reference raises (a format
 //! it does not decode, data shorter than the level) this gives `None` and the Python decodes it.
@@ -126,8 +127,9 @@ pub fn decode(level: &[u8], w: i64, h: i64, fmt: u32) -> Option<(usize, usize, V
             0 | 18 => color(blk, false),
             1 | 2 => color(blk.get(8..)?, true),
             _ => {
-                let (r, g) = (alpha(blk.get(..8)?), alpha(blk.get(8..)?));
-                std::array::from_fn(|k| [r.get(k).copied().unwrap_or(0), g.get(k).copied().unwrap_or(0), 0])
+                // BC3 as the game reads a normal map: x in alpha, y in the colour block's green
+                let (x, c) = (alpha(blk.get(..8)?), color(blk.get(8..)?, true));
+                std::array::from_fn(|k| [x.get(k).copied().unwrap_or(0), c.get(k).map_or(0, |p| p[1]), 0])
             }
         };
         let (by, bx) = (i / bw, i % bw);
@@ -300,18 +302,54 @@ mod tests {
     }
 
     #[test]
-    fn bc5_and_l8() {
+    fn normal_maps_are_bc3_and_l8() {
+        // alpha block: 8-value mode (200 > 100), texel 0 index 0 = 200, texel 1 index 1 = 100
+        // colour block: c0 = c1 = green 63 (0x07E0), every index 0: y = 255
         let mut blk = [0u8; 16];
         blk[0] = 200;
         blk[1] = 100;
-        blk[8] = 10;
-        blk[9] = 20; // six-value mode: index 7 is 255
-        blk[10] = 7; // texel 0 of the green block: index 7
-        let (_, _, px) = decode(&blk, 2, 2, 19).unwrap();
-        assert_eq!(px[0], [200, 255, 0]);
+        blk[2] = 0b0000_1000; // texel 1: index 1
+        blk[8..12].copy_from_slice(&[0xE0, 0x07, 0xE0, 0x07]);
+        for f in [19, 20] {
+            let (_, _, px) = decode(&blk, 2, 2, f).unwrap();
+            assert_eq!(px[0], [200, 255, 0], "format {f}");
+            assert_eq!(px[1], [100, 255, 0], "format {f}");
+        }
+        // y comes from the colour block, not from a second alpha block
+        blk[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        let (_, _, px) = decode(&blk, 2, 2, 20).unwrap();
+        assert_eq!(px[0], [200, 0, 0]);
         let (h, w, px) = decode(&[1, 2, 9, 3, 4, 9], 2, 2, 10).unwrap();
         assert_eq!((h, w), (2, 2));
         assert_eq!(px, vec![[1; 3], [2; 3], [3; 3], [4; 3]]);
+    }
+
+    /// A real PC normal map (format 19 / 20) named by `XENOLITH_NORMAL_MAP_PC`, read as BC3: nearly every texel's
+    /// (x, y) lies inside the unit disc; read as BC5 about 3 % do not (round NRM-BC3). Skipped when unset.
+    #[test]
+    fn real_normal_map_is_bc3() {
+        let Some(path) = std::env::var_os("XENOLITH_NORMAL_MAP_PC") else {
+            return;
+        };
+        let pc = std::fs::read(path).unwrap();
+        let fmt = u32::from_le_bytes(pc[8..12].try_into().unwrap());
+        assert!(matches!(fmt, 19 | 20), "format {fmt}");
+        let (_, _, _, _, d) = levels(&pc).unwrap().first().unwrap().clone();
+        let w = u32::from_le_bytes(pc[16..20].try_into().unwrap());
+        let h = u32::from_le_bytes(pc[20..24].try_into().unwrap());
+        let (_, _, px) = decode(&pc[d], i64::from(w), i64::from(h), fmt).unwrap();
+        let outside = px
+            .iter()
+            .filter(|p| {
+                let (nx, ny) = (f64::from(p[0]) / 127.5 - 1.0, f64::from(p[1]) / 127.5 - 1.0);
+                nx * nx + ny * ny > 1.02
+            })
+            .count();
+        assert!(
+            outside * 100 < px.len(),
+            "{outside} of {} outside the unit disc",
+            px.len()
+        );
     }
 
     #[test]
