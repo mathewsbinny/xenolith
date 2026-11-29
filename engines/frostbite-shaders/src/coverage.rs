@@ -146,7 +146,20 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
             let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
             let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
             for en in &db.entries {
-                let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                let mut mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                if !own.contains_key(&mesh) {
+                    // a mesh under levels/ whose shader path starts with another root (the minimap meshes'
+                    // Terrains/<T>/Shaders/...): the longest own mesh the entry name starts with
+                    let low = String::from_utf8_lossy(&en.name).to_ascii_lowercase();
+                    if let Some(m) = low
+                        .match_indices('/')
+                        .map(|(i, _)| &low[..i])
+                        .filter(|p| own.contains_key(*p))
+                        .last()
+                    {
+                        mesh = m.to_owned();
+                    }
+                }
                 if !own.contains_key(&mesh) {
                     if std::env::var_os("SC1_LIST").is_some() && mesh.contains("/ui/") {
                         eprintln!(
