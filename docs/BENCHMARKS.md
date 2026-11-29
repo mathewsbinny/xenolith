@@ -45,3 +45,37 @@ The full list, with each file, entry and field: the round's `corruption.json` (o
 encoder's, so a zipped bundle comes back with the same header fields and payload but other compressed bytes
 (FBRB-HDR-4, FBRB-MAN-1). A partition written fresh from a tree (`dbx::write`) has a new string table (DBX-WR-1); the
 editors that keep a file's bytes are `EditDbx` and DbxEdit's import.
+
+## UG-LAYOUT (2026-11-28): BFBC1 vertex layouts in DICE's PC form (round AUD-FIX1, branch `aud-fix1`)
+
+**DICE's rule, from its data.** Over the 326 Dx9 / Dx10 / Dx11 level databases of the retail PC game, all 190 distinct
+mesh-part layouts give stream 0 a stride of the element span rounded up to a multiple of 16 (16 at least) while that
+is at most 64, else the span itself (8 -> 16, 20 -> 32, 44 -> 48, 52 -> 64, 68 -> 68); engine layouts (terrain, water,
+Enlighten) are unpadded. No retail layout holds vertex format 0x20 (0 of 1,659 elements); every
+`StreamInstancingFloat` layout's instance stream is three float4s at 0 / 16 / 32, stride 48 (98 of 98), every
+`StreamInstancingHalf` one three half4s at 0 / 8 / 16, stride 24 (7 of 7). BFBC1's Xbox data: 92 layouts over 71
+databases; the 8 instanced ones carry a stream-2 format-0x20 element; 46 of its mesh layouts' spans are not DICE strides.
+
+**The fix.** `bfbc1::build_pc_layout_body` (the mesh converter's PC layout) takes `pc_stride`, leaves out
+`XBOX_ONLY_FORMAT` (0x20) with its stream and rebuilds the stream table; `pc_stream0_body` / `pc_float_instancing_body`
+give the `Standard` / `StreamInstancingFloat` twins; the shader build's `pc_layout` (frostbite-shaders build.rs) now
+calls them instead of keeping its own copy, and an instanced part's float twin gets the float layout (it had the half
+one).
+
+**Proof, meshes.** The 14 MESH-3 meshes of AUD-CV1 (same part table as DICE's PC twin, other stride) re-ported from
+their Xbox bundles: 12 of 14 have DICE's strides exactly (ryss_grass_01, ForestGrass_01 / 02 20 -> 32, ArtilleryShell
+[44, 44, 12] -> [48, 48, 16], ZU-23, VADS, cruise missile, cockpit frame, Harbour_05, the screens, the board); in all
+14 every vertex's bytes equal the old converter's up to the old stride, the padding is zero and the index buffers are
+identical. The other 2 (Harbour_Fence_4 / _5 lod1, 32 vs DICE's 48) are DICE meshes with more vertex elements: a
+content question for BC1-DICE, not a stride.
+
+**Proof, shaders (sp_01_greenacres, `bfbc1-level-shaders`).** The undergrowth parts now draw with DICE's own
+undergrowth layouts, found by signature in the donor databases: `StreamInstancingHalf` 46e8947f and
+`StreamInstancingFloat` 0740e6ff, the GUIDs of DICE's ForestGrass_01 parts in mp_001 (before: an invented 1e326d5d, 20
+bytes, a stream-2 element, the half layout on the float technique too). Layouts the build had to invent: 40 -> 18
+(Dx9), 39 -> 17 (Dx10 / 11). Coverage is unchanged (objects 978 / 987 of 1,004; 36 undergrowth entries "no program
+could be made", 15 billboards "no mesh parts"): those are SC1b-1's causes D (plan.rs's element map keyed by vertex
+offset, the instance stream never mapped) and C (meshless billboards), not the layout.
+
+**Consequence.** BFBC1 meshes and their shader databases must be re-ported together (port-bfbc1, then
+bfbc1-level-shaders): new databases over meshes of the old strides would read the vertices wrong.

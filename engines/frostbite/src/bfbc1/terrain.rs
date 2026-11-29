@@ -296,47 +296,153 @@ pub fn compute_pc_vertex_layout(console_elements: &[(u8, usize)]) -> Result<PcVe
 
     Ok(PcVertexLayout {
         pairs,
-        pc_stride: pc_offset,
+        pc_stride: pc_stride(pc_offset),
         expanded_elements,
     })
 }
 
-/// Synthesizes a 70-byte Frostbite PC vertex layout record body from a console vertex layout
-/// record body (extracted by [`meshconv::console_layouts`]), expanding `DEC3N` (`0x2B`) and
-/// `UBYTE4N` (`0x0D`) elements to `float16x4` (`0x08`) and recomputing stream-0 offsets/stride.
+/// DICE's PC stream-0 vertex stride for a mesh layout whose stream-0 elements end at byte `span`: rounded up to a
+/// multiple of 16 bytes (16 at least) while that is at most 64, else `span` itself (round UG-LAYOUT: 190 of 190
+/// distinct mesh-part layouts over the 326 Dx9 / Dx10 / Dx11 level databases of DICE's retail PC game obey it, e.g.
+/// 8 -> 16, 20 -> 32, 44 -> 48, 52 -> 64, 68 -> 68; BFBC2's undergrowth is 20 -> 32).
+#[must_use]
+pub const fn pc_stride(span: usize) -> usize {
+    if span > 64 {
+        span
+    } else if span <= 16 {
+        16
+    } else {
+        span.div_ceil(16) * 16
+    }
+}
+
+/// A console vertex element format no PC layout holds: `0x20`, the one 4-byte element of stream 2 in the eight BFBC1
+/// Xbox instanced (`StreamInstancingHalf`) layouts. DICE's retail PC databases hold no element of that format (0 of
+/// 1,659 distinct-layout elements), and their instanced layouts are stream 0 plus the stream-1 instance transform
+/// alone (round UG-LAYOUT).
+pub const XBOX_ONLY_FORMAT: u8 = 0x20;
+
+/// Byte offsets in a layout record body: the element count, the four stream slots, the four strides.
+const COUNT_AT: usize = 64;
+const STREAMS_AT: usize = 65;
+const STRIDES_AT: usize = 69;
+/// A layout record body's length (16 elements of 4 bytes, the count, four stream ids, four strides).
+const BODY_LEN: usize = 73;
+
+/// Writes `els` (format, usage, offset, stream) into a layout record body (`base`'s other bytes kept): the elements,
+/// their count, the streams they use in ascending order (`0xFF` for the free slots) and each stream's stride
+/// (`stride_of(stream)`, 0 for the free slots).
+fn write_body(base: &[u8], els: &[meshconv::Element], stride_of: impl Fn(u8) -> Option<usize>) -> Option<Vec<u8>> {
+    let mut out = base.to_vec();
+    if out.len() < BODY_LEN {
+        out.resize(BODY_LEN, 0);
+    }
+    out.get_mut(..COUNT_AT)?.fill(0);
+    for (i, &(f, u, o, s)) in els.iter().enumerate() {
+        out.get_mut(4 * i..4 * i + 4)?.copy_from_slice(&[f, u, o, s]);
+    }
+    *out.get_mut(COUNT_AT)? = u8::try_from(els.len()).ok()?;
+    let mut streams: Vec<u8> = els.iter().map(|e| e.3).collect();
+    streams.sort_unstable();
+    streams.dedup();
+    if streams.len() > 4 {
+        return None;
+    }
+    for k in 0..4 {
+        let (id, stride) = match streams.get(k) {
+            Some(&s) => (s, u8::try_from(stride_of(s)?).ok()?),
+            None => (0xFF, 0),
+        };
+        *out.get_mut(STREAMS_AT + k)? = id;
+        *out.get_mut(STRIDES_AT + k)? = stride;
+    }
+    Some(out)
+}
+
+/// A stream's stride as a record gives it (the slot naming the stream), else the end of its elements.
+fn record_stride(layout: &[u8], els: &[meshconv::Element], stream: u8) -> Option<usize> {
+    let slots = layout.get(STREAMS_AT..STREAMS_AT + 4)?;
+    if let Some(k) = slots.iter().position(|&s| s == stream) {
+        return layout.get(STRIDES_AT + k).map(|&b| usize::from(b));
+    }
+    els.iter()
+        .filter(|e| e.3 == stream)
+        .map(|e| usize::from(e.2) + mesh::size(e.0).unwrap_or(0))
+        .max()
+}
+
+/// The PC vertex layout record body the converter writes a console mesh part's vertices in, from its console record
+/// body (extracted by [`meshconv::console_layouts`]): `DEC3N` (`0x2B`) and `UBYTE4N` (`0x0D`) elements become
+/// `float16x4` (`0x08`); stream 0 is repacked in order and its stride is DICE's ([`pc_stride`]: a 20-byte undergrowth
+/// vertex is 32 bytes, as BFBC2's own undergrowth is); elements of [`XBOX_ONLY_FORMAT`] are left out with their
+/// stream; the other streams keep their elements, offsets and strides. The stream table (bytes 65-72) is rebuilt from
+/// the elements kept. `None` where a stream-0 format has no PC size or the record is short.
 #[must_use]
 pub fn build_pc_layout_body(console_layout: &[u8]) -> Option<Vec<u8>> {
     let (els, _) = meshconv::elements(console_layout)?;
-    let mut out = console_layout.to_vec();
-    if out.len() < 70 {
-        out.resize(70, 0);
-    }
+    let mut out = Vec::with_capacity(els.len());
     let mut offset_s0 = 0usize;
-    for (i, &(fc, usage, orig_off, stream)) in els.iter().enumerate() {
-        let (fp, new_off) = if stream == 0 {
-            let fp = match fc {
-                0x0D | 0x2B => 0x08,
-                other => other,
-            };
-            let elem_size = mesh::size(fp)?;
-            let o = u8::try_from(offset_s0).ok()?;
-            offset_s0 = offset_s0.saturating_add(elem_size);
-            (fp, o)
-        } else {
-            let fp = match fc {
-                0x0D | 0x2B => 0x08,
-                other => other,
-            };
-            (fp, orig_off)
+    for &(fc, usage, orig_off, stream) in &els {
+        if fc == XBOX_ONLY_FORMAT {
+            continue;
+        }
+        let fp = match fc {
+            0x0D | 0x2B => 0x08,
+            other => other,
         };
-        if let Some(slot) = out.get_mut(4 * i..4 * i + 4) {
-            slot.copy_from_slice(&[fp, usage, new_off, stream]);
+        if stream == 0 {
+            let o = u8::try_from(offset_s0).ok()?;
+            offset_s0 = offset_s0.saturating_add(mesh::size(fp)?);
+            out.push((fp, usage, o, stream));
+        } else {
+            out.push((fp, usage, orig_off, stream));
         }
     }
-    if let Some(stride_slot) = out.get_mut(69) {
-        *stride_slot = u8::try_from(offset_s0).ok()?;
+    let s0 = pc_stride(offset_s0);
+    write_body(console_layout, &out, |s| {
+        if s == 0 {
+            Some(s0)
+        } else {
+            record_stride(console_layout, &els, s)
+        }
+    })
+}
+
+/// A PC layout body (from [`build_pc_layout_body`]) with stream 0 alone: the `Standard` twin of an instanced part.
+#[must_use]
+pub fn pc_stream0_body(pc_layout: &[u8]) -> Option<Vec<u8>> {
+    let (els, stride) = meshconv::elements(pc_layout)?;
+    let s0: Vec<meshconv::Element> = els.into_iter().filter(|e| e.3 == 0).collect();
+    write_body(pc_layout, &s0, |_| Some(stride))
+}
+
+/// A PC instanced layout body (from [`build_pc_layout_body`]) as its `StreamInstancingFloat` twin: the stream-1
+/// instance elements as `float32x4` (`0x04`) at 16-byte steps, stream 1's stride 16 per element. DICE's
+/// `StreamInstancingFloat` layouts are all three `float32x4` (usages 8, 9, 10 at 0, 16, 32; stride 48: 98 of 98
+/// distinct layouts) where its `StreamInstancingHalf` ones are three `float16x4` at 0, 8, 16 (stride 24: 7 of 7);
+/// the console has the half form only. `None` where stream 1 is not all `float16x4`.
+#[must_use]
+pub fn pc_float_instancing_body(pc_layout: &[u8]) -> Option<Vec<u8>> {
+    let (els, stride0) = meshconv::elements(pc_layout)?;
+    let s1 = els.iter().filter(|e| e.3 == 1).count();
+    if s1 == 0 || els.iter().any(|e| e.3 == 1 && e.0 != 0x08) {
+        return None;
     }
-    Some(out)
+    let mut k = 0u8;
+    let mut out = Vec::with_capacity(els.len());
+    for &(f, u, o, s) in &els {
+        if s == 1 {
+            out.push((0x04, u, k.checked_mul(16)?, s));
+            k = k.checked_add(1)?;
+        } else {
+            out.push((f, u, o, s));
+        }
+    }
+    write_body(pc_layout, &out, |s| match s {
+        0 => Some(stride0),
+        1 => Some(16 * s1),
+        _ => record_stride(pc_layout, &els, s),
+    })
 }
 
 /// Upgrades a Frostbite 1.0 Xbox 360 `MeshData` header into Frostbite 1.5 PC little-endian bytes,
