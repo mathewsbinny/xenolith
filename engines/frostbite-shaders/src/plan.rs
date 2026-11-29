@@ -83,6 +83,8 @@ pub const fn dxgi(f: u8) -> Option<u32> {
         15 => 38,
         19 => 37,
         21 => 13,
+        // a UByte4N stream (undergrowth / edge models' per-instance stream 2: DICE's programs read it as DXGI 28)
+        32 => 28,
         _ => return None,
     })
 }
@@ -91,7 +93,7 @@ pub const fn dxgi(f: u8) -> Option<u32> {
 #[must_use]
 pub const fn dxgi_bytes(f: u32) -> u32 {
     match f {
-        41 | 34 | 30 | 38 | 37 => 4,
+        41 | 34 | 30 | 38 | 37 | 28 => 4,
         16 | 10 | 13 => 8,
         6 => 12,
         2 => 16,
@@ -144,6 +146,10 @@ pub type Input = (u32, u32, u32, u32);
 
 /// One program of the plan, in the order `translate_db` makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "four independent facts of a program (instanced, strip, patch, meshless)"
+)]
 pub struct Program {
     /// The PC layout GUID.
     pub layout: Vec<u8>,
@@ -171,6 +177,9 @@ pub struct Program {
     pub strip: bool,
     /// A terrain patch program.
     pub patch: bool,
+    /// A meshless engine entry's program (decal, emitter, sky, water, billboard, UgMask): its blocks' named constants
+    /// are the engine's draw-time values (an emitter's g_* parameters), written by name, not material values.
+    pub meshless: bool,
     /// The renderer fragment, or why there is none.
     pub fragment: Result<Vec<u8>, Fail>,
     /// The translated program's key (its fragment's place zero where there is none).
@@ -481,6 +490,11 @@ pub fn by_role(bfel: &[(u32, u32)], fetch: &HashMap<u32, u8>, bf_fmt: &BTreeMap<
     }
     let mut out: BTreeMap<u32, u32> = BTreeMap::new();
     for &(bo, ui) in bfel {
+        if bo >= STREAM_KEY {
+            // another stream's fetch is wired by its stream and offset (entry), not by role among stream 0's
+            out.insert(ui, bo);
+            continue;
+        }
         let x = *fetch.get(&bo)?;
         let pool = pools.iter_mut().find(|(k, _)| *k == x)?;
         out.insert(ui, pool.1.pop_front()?);
@@ -520,6 +534,45 @@ pub fn patch_inputs(tail: &[u8]) -> Res<BTreeMap<u32, (u32, u32, u32)>> {
     Ok(out)
 }
 
+/// `{stream: per-instance}` of a Dx10 / Dx11 vertex shader's input description (its tail, as [`patch_inputs`]
+/// reads it): how DICE's program reads each vertex stream (an undergrowth program's stream 1, the instance rows).
+///
+/// # Errors
+/// [`Fatal::Short`]: the tail is short.
+pub fn stream_rates(tail: &[u8]) -> Res<BTreeMap<u32, bool>> {
+    Ok(input_elements(tail)?
+        .into_iter()
+        .map(|(_, _, stream, _, inst)| (stream, inst))
+        .collect())
+}
+
+/// Every input element of a Dx10 / Dx11 vertex shader's input description: (semantic index, DXGI format, stream,
+/// offset, per-instance).
+///
+/// # Errors
+/// [`Fatal::Short`]: the tail is short.
+pub fn input_elements(tail: &[u8]) -> Res<Vec<(u32, u32, u32, u32, bool)>> {
+    let word = |at: usize| -> Res<u32> {
+        tail.get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or(Fatal::Short("a vertex shader's input description"))
+    };
+    let start = 4 + word(0)? as usize;
+    let count = word(start)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for j in 0..count {
+        let rec = start + 4 + 0x1c * j;
+        out.push((
+            word(rec + 4)?,
+            word(rec + 8)?,
+            word(rec + 12)?,
+            word(rec + 16)?,
+            word(rec + 20)? != 0,
+        ));
+    }
+    Ok(out)
+}
+
 fn u32_be(b: &[u8], o: usize) -> Res<u32> {
     b.get(o..o + 4)
         .map(|x| u32::from_be_bytes([x[0], x[1], x[2], x[3]]))
@@ -533,6 +586,10 @@ fn byte(b: &[u8], o: usize, what: &'static str) -> Res<u8> {
 fn slice(b: &[u8], r: std::ops::Range<usize>) -> &[u8] {
     b.get(r.start.min(b.len())..r.end.min(b.len())).unwrap_or_default()
 }
+
+/// The plan's key of a vertex fetch from stream `s` at `offset`: `STREAM_KEY * s + offset` (stream 0's keys are
+/// its offsets, as before).
+pub const STREAM_KEY: u32 = 0x1_0000;
 
 /// A BF1943 vertex shader as the plan reads it: its input usage indices (sorted), its fetches `(offset, semantic)`
 /// sorted, and each fetch's Xenos format by offset.
@@ -610,6 +667,97 @@ impl Planner<'_, '_, '_, '_> {
         Ok(Ok(element_map(bf, pc)?))
     }
 
+    /// A meshless entry's layouts `(PC layout, instanced, the Xbox layout body read as it)`: each layout of the
+    /// template entry `g`'s programs whose GUID, byte-swapped, is a layout of the Xbox programs (`xl`) with the same
+    /// element bytes (decals, soot, emitters, billboards, `UgMask`, the terrain fragments: Frostbite 1.0 and 1.5 share
+    /// these engine layouts); else, a template drawn with one layout whose Xbox twin draws with one other, the same
+    /// elements by usage and stream in other formats (water, sky) - read by role as a mesh's.
+    fn template_layouts(&self, g: &[u8], xl: &HashSet<&[u8]>) -> Res<Vec<(Vec<u8>, bool, Vec<u8>)>> {
+        let Some(&progs) = self.t.pg.get(g) else {
+            return Ok(Vec::new());
+        };
+        let mut pcl: Vec<(Vec<u8>, bool)> = Vec::new();
+        for &i in progs {
+            let k = self
+                .db
+                .keys
+                .get(usize::from(i))
+                .ok_or(Fatal::Short("the program keys"))?;
+            let lg = slice(k, 0x20..0x30).to_vec();
+            let inst = byte(k, 0x34, "a program key")? != 0;
+            if !pcl.iter().any(|(l, _)| *l == lg) {
+                pcl.push((lg, inst));
+            }
+        }
+        let mut out = Vec::new();
+        for (lg, inst) in &pcl {
+            let sx = swap_guid(lg);
+            if !xl.contains(sx.as_slice()) {
+                continue;
+            }
+            if let (Some(&pc), Some(&x)) = (self.t.layouts.get(lg.as_slice()), self.t.w_layouts.get(sx.as_slice()))
+                && pc == x
+            {
+                out.push((lg.clone(), *inst, x.to_vec()));
+            }
+        }
+        let roles = |r: &[u8]| -> Res<Vec<(u8, u8)>> {
+            let mut v: Vec<(u8, u8)> = els(r)?.iter().map(|e| (e.1, e.3)).collect();
+            v.sort_unstable();
+            Ok(v)
+        };
+        // a PC-only layout of the template beside a matched one, the same elements by usage and stream (the
+        // emitter's EmitterShaderFragmentVTex layout beside its ShaderFragment one): the matched layout's Xbox body
+        let matched: Vec<(Vec<u8>, Vec<u8>)> = out.iter().map(|(l, _, x)| (l.clone(), x.clone())).collect();
+        for (lg, inst) in &pcl {
+            if matched.iter().any(|(l, _)| l == lg) {
+                continue;
+            }
+            let Some(&pc) = self.t.layouts.get(lg.as_slice()) else {
+                continue;
+            };
+            for (ml, x) in &matched {
+                let Some(&mpc) = self.t.layouts.get(ml.as_slice()) else {
+                    continue;
+                };
+                if roles(pc)? == roles(mpc)? {
+                    out.push((lg.clone(), *inst, x.clone()));
+                    break;
+                }
+            }
+        }
+        if out.is_empty() && pcl.len() == 1 && xl.len() == 1 {
+            let (lg, inst) = &pcl[0];
+            let xg = xl.iter().next().copied().unwrap_or_default();
+            if let (Some(&pc), Some(&x)) = (self.t.layouts.get(lg.as_slice()), self.t.w_layouts.get(xg))
+                && roles(pc)? == roles(x)?
+            {
+                out.push((lg.clone(), *inst, x.to_vec()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether every program of the template entry `g` is drawn on `layout` with the fragment named `fragment`
+    /// (true for an entry with no programs, as before: the strip path decides then).
+    fn template_draws_only(&self, g: &[u8], layout: &[u8], fragment: &[u8]) -> Res<bool> {
+        let Some(&progs) = self.t.pg.get(g) else {
+            return Ok(true);
+        };
+        let want = self.t.db_fragments.get(fragment).copied();
+        for &i in progs {
+            let k = self
+                .db
+                .keys
+                .get(usize::from(i))
+                .ok_or(Fatal::Short("the program keys"))?;
+            if slice(k, 0x20..0x30) != layout || want.is_some_and(|f| slice(k, 0x10..0x20) != f) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn vertex_shader(&mut self, bvs: u32) -> Res<Result<(), Fail>> {
         if self.parsed.contains_key(&bvs) {
             return Ok(Ok(()));
@@ -635,8 +783,11 @@ impl Planner<'_, '_, '_, '_> {
             let ty = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
             let ui = u32::from(rec[10]);
             if st != 0xff {
-                fetch.insert(off, (ty & 0x3f) as u8);
-                bfel.push((off, ui));
+                // a fetch from another vertex stream (Xenos instancing: an undergrowth program reads its instance
+                // rows from stream 1 itself) is keyed apart from stream 0's offsets: STREAM_KEY * stream + offset
+                let key = off + STREAM_KEY * u32::from(st);
+                fetch.insert(key, (ty & 0x3f) as u8);
+                bfel.push((key, ui));
             }
         }
         bfel.sort_unstable();
@@ -745,7 +896,12 @@ impl Planner<'_, '_, '_, '_> {
         };
         if part_l.is_empty() {
             let sx = swap_guid(&self.o.strip_layout);
-            if xl()?.contains(sx.as_slice()) && self.t.layouts.contains_key(self.o.strip_layout.as_slice()) {
+            // a strip: drawn on the strip layout with the strip fragment alone (an engine entry on the same layout
+            // with another fragment, the dynamic decal mask's Generate2d, is planned as a meshless entry)
+            if xl()?.contains(sx.as_slice())
+                && self.t.layouts.contains_key(self.o.strip_layout.as_slice())
+                && self.template_draws_only(g, &self.o.strip_layout, &self.o.terrain_fragments.1)?
+            {
                 set_l(&mut part_l, &self.o.strip_layout.clone(), false);
                 let Some(rec) = self.t.w_layouts.get(sx.as_slice()) else {
                     fail!(out, Fail::KeyBytes(sx))
@@ -794,6 +950,16 @@ impl Planner<'_, '_, '_, '_> {
                 }
             }
         }
+        let mut meshless = false;
+        if part_l.is_empty() && !patch && !strip {
+            // a meshless engine entry (decal, emitter, soot, water, sky, billboard, UgMask): the layouts of its
+            // template's own programs, each with the Xbox program layout it is (template_layouts)
+            for (lg, inst, rec) in self.template_layouts(g, &xl()?)? {
+                set_l(&mut part_l, &lg, inst);
+                part_bf.insert(lg, rec);
+                meshless = true;
+            }
+        }
         if part_l.is_empty() {
             fail!(out, Fail::Translate("no mesh parts in the database".into()));
         }
@@ -828,7 +994,7 @@ impl Planner<'_, '_, '_, '_> {
         for &i in tprogs {
             let i = usize::from(i);
             let k = self.db.keys.get(i).ok_or(Fatal::Short("the program keys"))?;
-            let tl = if patch {
+            let tl = if patch || meshless {
                 slice(k, 0x20..0x30).to_vec()
             } else {
                 Vec::new()
@@ -863,7 +1029,7 @@ impl Planner<'_, '_, '_, '_> {
             };
             for ((tl, perm), &ti) in &templ {
                 let p4 = byte(perm, 4, "a program key")?;
-                if p4 != u8::from(inst) || (patch && *tl != lg) {
+                if p4 != u8::from(inst) || ((patch || meshless) && *tl != lg) {
                     continue;
                 }
                 let cands: Vec<usize> = if byte(perm, 0, "a program key")? == 5 {
@@ -926,12 +1092,27 @@ impl Planner<'_, '_, '_, '_> {
                             }
                             rank = 0;
                         }
-                        full = src
-                            .iter()
-                            .all(|(_, bo)| u8::try_from(*bo).is_ok_and(|b| at.contains_key(&b)));
+                        // the PC layout's elements of the other streams, by (stream, offset): a fetch from stream s
+                        // at offset o reads the PC element there (the instance rows: same offsets on both sides)
+                        let other: HashMap<u32, Element> = match self.t.layouts.get(lg.as_slice()) {
+                            Some(r) => els(r)?
+                                .into_iter()
+                                .filter(|e| e.3 != 0)
+                                .map(|e| (STREAM_KEY * u32::from(e.3) + u32::from(e.2), e))
+                                .collect(),
+                            None => HashMap::new(),
+                        };
+                        let pc_el = |bo: u32| -> Option<Element> {
+                            if bo >= STREAM_KEY {
+                                other.get(&bo).copied()
+                            } else {
+                                u8::try_from(bo).ok().and_then(|b| at.get(&b)).copied()
+                            }
+                        };
+                        full = src.iter().all(|(_, bo)| pc_el(*bo).is_some());
                         let mut v = Vec::new();
                         for &(ui, bo) in &src {
-                            let Some(e) = u8::try_from(bo).ok().and_then(|b| at.get(&b)) else {
+                            let Some(e) = pc_el(bo) else {
                                 continue;
                             };
                             if !ins.contains(&ui) {
@@ -983,8 +1164,14 @@ impl Planner<'_, '_, '_, '_> {
                     u32_be(prog, 0x2c)?,
                 ];
                 let kind = byte(self.w.keys[bi], 0x33, "a BF1943 program key")?;
-                let fragment = self.fragment(patch, strip, bi)?;
                 let template = self.db.keys.get(ti).ok_or(Fatal::Short("the program keys"))?;
+                // a meshless engine entry keeps its template's renderer fragment: DICE's own entry, the draw BFBC2's
+                // renderer asks for (the emitter's ShaderFragment / EmitterShaderFragmentVTex; Xbox ShaderFragmentXenon)
+                let fragment = if meshless {
+                    Ok(slice(template, 0x10..0x20).to_vec())
+                } else {
+                    self.fragment(patch, strip, bi)?
+                };
                 let key = program_key(template, &lg, kind, fragment.as_ref().ok().map(Vec::as_slice))
                     .ok_or(Fatal::Short("a program key"))?;
                 let mut id = latin_utf8(name);
@@ -1009,6 +1196,7 @@ impl Planner<'_, '_, '_, '_> {
                     kind,
                     strip,
                     patch,
+                    meshless,
                     fragment,
                     key,
                     pid: md5(&id),
@@ -1730,6 +1918,49 @@ mod tests {
             name: Cow::Owned(n.as_bytes().to_vec()),
             guid: Box::leak(Box::new([g; 16])),
         }
+    }
+
+    /// A Dx10 vertex shader tail: an empty signature, then `(semantic, DXGI, stream, offset, per-instance)` records.
+    fn tail(recs: &[(u32, u32, u32, u32, bool)]) -> Vec<u8> {
+        let mut t = 0u32.to_le_bytes().to_vec();
+        t.extend_from_slice(&u32::try_from(recs.len()).unwrap().to_le_bytes());
+        for &(ui, f, s, o, inst) in recs {
+            for w in [0, ui, f, s, o, u32::from(inst), 0] {
+                t.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn input_elements_and_stream_rates_read_every_record() {
+        // DICE's undergrowth program: stream 0 per vertex, the instance rows (1) and stream 2 per instance
+        let t = tail(&[(4, 10, 0, 0, false), (3, 28, 2, 0, true), (0, 10, 1, 0, true)]);
+        assert_eq!(input_elements(&t).unwrap().len(), 3);
+        let r = stream_rates(&t).unwrap();
+        assert_eq!(r.get(&0), Some(&false));
+        assert_eq!(r.get(&1), Some(&true));
+        assert_eq!(r.get(&2), Some(&true));
+        // patch_inputs keeps the per-vertex ones only
+        assert_eq!(patch_inputs(&t).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_ubyte4n_stream_is_dxgi_28() {
+        assert_eq!(dxgi(0x20), Some(28));
+        assert_eq!(dxgi_bytes(28), 4);
+    }
+
+    #[test]
+    fn other_streams_key_apart_from_stream_0() {
+        let k = STREAM_KEY + 8;
+        assert_eq!((k / STREAM_KEY, k % STREAM_KEY), (1, 8));
+        // by_role leaves another stream's fetch to the stream wiring
+        let bfel = vec![(0u32, 0u32), (k, 5)];
+        let fetch: HashMap<u32, u8> = [(0, 57), (k, 31)].into_iter().collect();
+        let fmt: BTreeMap<u8, u8> = [(0u8, 3u8)].into_iter().collect();
+        let got = by_role(&bfel, &fetch, &fmt).unwrap();
+        assert!(got.contains(&(5, k)));
     }
 
     #[test]

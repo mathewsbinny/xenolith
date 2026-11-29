@@ -30,6 +30,10 @@ use crate::xenos::{Alu, Cf, CfKind, CfType, Dest, Fetch, FetchKind, File, Instr,
 /// `FLT_MAX`.
 pub const FLT_MAX: &str = "3.402823466e+38";
 const SHADOW: &str = "outdoorLightShadowmapTexture";
+/// The Xbox's EDRAM tiling constant (screen position -> normalized UV of a resolved target).
+const XENON_TILING: &str = "xenonTilingScaleAndOffsetNormalized";
+/// The resolved depth buffer an emitter / the water reads (screen-sized: its size is `1 / invScreenSize`).
+const DEPTH_TEXTURE: &str = "texture_DepthBuffer";
 /// `PROBE_X0`, `PROBE_Y0`, `PROBE_W`, `PROBE_H`: the debug bit-bar block.
 pub const PROBE: (i32, i32, i32, i32) = (60, 100, 26, 20);
 /// `INSTANCE_SEMANTICS`.
@@ -374,6 +378,23 @@ impl<'a> Emitter<'a> {
             }
             let reg = i64::from(c.reg);
             let count = i64::from(c.count);
+            if self.iface.sm3
+                && matches!(
+                    c.name.as_str(),
+                    "outdoorLightShadowTransform1" | "outdoorLightShadowTransform2"
+                )
+            {
+                // BFBC2's Dx9 renderer has one shadow transform: DICE's 21,342 mp_012gr Dx9 vertex programs read
+                // outdoorLightShadowTransform0 (15,016) and never 1 or 2 (Dx10: 7,508 each); the console's cascades
+                // 1 and 2 read the PC's single one
+                if declared.insert("outdoorLightShadowTransform0".to_owned()) {
+                    self.globals.push("float4 outdoorLightShadowTransform0[4];".to_owned());
+                }
+                for k in 0..count {
+                    self.cmap.insert(reg + k, format!("outdoorLightShadowTransform0[{k}]"));
+                }
+                continue;
+            }
             if let Some(size) = engine_size(&c.name) {
                 let n = size.max(u32::from(c.count));
                 let inst = if self.iface.instanced {
@@ -396,6 +417,20 @@ impl<'a> Emitter<'a> {
                         None => format!("{}[{k}]", c.name),
                     };
                     self.cmap.insert(reg + k, e);
+                }
+                continue;
+            }
+            if c.name == XENON_TILING {
+                // the Xbox's pixel position -> normalized screen UV of its tiled EDRAM resolves (a soft particle's or
+                // the water's depth read: uv = vpos * scale + offset); a PC render target is untiled, so the scale
+                // is the engine's invScreenSize and the offset zero (DICE's PC emitters / water read invScreenSize)
+                let decl = "float4 invScreenSize;".to_owned();
+                if !self.named.contains(&decl) && !self.globals.iter().any(|g| g.starts_with("float4 invScreenSize")) {
+                    self.named.push(decl);
+                }
+                for k in 0..count {
+                    self.cmap
+                        .insert(reg + k, "float4(invScreenSize.xy, 0.0, 0.0)".to_owned());
                 }
                 continue;
             }
@@ -489,13 +524,15 @@ impl<'a> Emitter<'a> {
                     "sampler2D"
                 };
                 // SM3 samples through s0 - s15: the register `sampler_registers` gives (compacted), else its own
-                let r = self
-                    .iface
-                    .sampler_registers
-                    .get(&i64::from(c.reg))
-                    .copied()
-                    .unwrap_or(i64::from(c.reg));
-                self.textures.push(format!("{st} {tex} : register(s{r});"));
+                // (one the compaction left out - not fetched, or a Dx9 patch's dropped normal map - past s15 is
+                // declared without a register: fxc binds it only if read)
+                match self.iface.sampler_registers.get(&i64::from(c.reg)).copied() {
+                    Some(r) => self.textures.push(format!("{st} {tex} : register(s{r});")),
+                    None if c.reg >= 16 && !self.iface.sampler_registers.is_empty() => {
+                        self.textures.push(format!("{st} {tex};"));
+                    }
+                    None => self.textures.push(format!("{st} {tex} : register(s{});", c.reg)),
+                }
             } else {
                 self.textures.push(format!("{typ} {tex} : register(t{});", c.reg));
             }
@@ -863,6 +900,15 @@ impl<'a> Emitter<'a> {
                 }
             }
         });
+        // SM3: the depth buffer is screen-sized, its size 1 / invScreenSize (DICE's Dx9 emitters read invScreenSize)
+        let screen_size: Option<String> = (sm3 && tex == DEPTH_TEXTURE && shadow_size.is_none()).then(|| {
+            let decl = "float4 invScreenSize;".to_owned();
+            if !self.named.contains(&decl) && !self.globals.iter().any(|g| g.starts_with("float4 invScreenSize")) {
+                self.named.push(decl);
+            }
+            "(1.0 / invScreenSize.xy)".to_owned()
+        });
+        let shadow_size = shadow_size.or_else(|| screen_size.map(|s| format!("float2{s}")));
         let tdim = |what: &str| -> Result<String> {
             if !sm3 {
                 return Ok(format!("tdim({tex})"));

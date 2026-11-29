@@ -410,6 +410,33 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         #[cfg(feature = "frostbite")]
+        "shaderdb-entry" => {
+            let usage = "usage: xenolith shaderdb-entry <bundle> <database name part> <entry name part>";
+            let (Some(inp), Some(dbp), Some(sub)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(usage.into());
+            };
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+            let dbl = dbp.to_ascii_lowercase();
+            for e in &arc.entries {
+                let dx = match e.type_name.as_str() {
+                    "Dx9ShaderDatabase" if !x360_frostbite_shaders::shaderdb::is_big_endian(&e.data) => 9,
+                    "Dx10ShaderDatabase" => 10,
+                    "Dx11ShaderDatabase" => 11,
+                    "ShaderDatabase" | "Dx9ShaderDatabase" => 0,
+                    _ => continue,
+                };
+                if !e.name.to_ascii_lowercase().contains(&dbl) {
+                    continue;
+                }
+                outln(&format!("#### {} (Dx{dx})", e.name));
+                for l in x360_frostbite_shaders::bundles::entry_report(&e.data, dx.max(9), sub)? {
+                    outln(&l);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
         "shaderdb-stats" => {
             let inp = args.get(1).ok_or("usage: xenolith shaderdb-stats <bundle|db> [dx]")?;
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;

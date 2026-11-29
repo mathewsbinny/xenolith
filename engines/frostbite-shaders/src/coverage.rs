@@ -148,6 +148,12 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
             for en in &db.entries {
                 let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
                 if !own.contains_key(&mesh) {
+                    if std::env::var_os("SC1_LIST").is_some() && mesh.contains("/ui/") {
+                        eprintln!(
+                            "Dx{dx} entry of no own mesh {mesh} ({})",
+                            String::from_utf8_lossy(&en.name)
+                        );
+                    }
                     continue;
                 }
                 covered.insert(mesh.clone());
@@ -179,6 +185,9 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
         }
         for (m, g) in &own {
             if !covered.contains(m) {
+                if std::env::var_os("SC1_LIST").is_some() {
+                    eprintln!("Dx{dx} missing {g} {m}");
+                }
                 *table.entry(g).or_default().entry("missing").or_default() += 1;
             }
         }

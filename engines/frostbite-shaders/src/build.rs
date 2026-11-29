@@ -90,6 +90,9 @@ pub struct Summary {
     pub strips: Report,
     /// Terrain patches.
     pub patches: Report,
+    /// The meshless engine entries ([`ENGINE_ENTRIES`]: decals, emitters, weather, soot, water, debug, the terrain
+    /// `UgMask` / surface / terrain-shader entries), planned on their template entry's own layouts.
+    pub systems: Report,
     /// Entries cloned for source materials the base lacked.
     pub cloned: usize,
     /// Mesh parts registered or re-pointed to the source's layouts.
@@ -489,6 +492,30 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         };
         sum.strips = translate::translate_db(w, &mut db, st, &j, inp.textures)?;
     }
+    let mut engine = engine_entries(&all_w, &w_strips, &w_patches);
+    // Dx9: an engine entry DICE draws on the Dx9 patch layouts alone (the terrain debug colour) is a patch draw:
+    // the Dx9 patch translation (the height streamed, DICE's MainBuffer contract), not a meshless one
+    let mut w_patches = w_patches;
+    if dx == 9 {
+        let pl: Vec<[u8; 16]> = patch_layouts(9).to_vec();
+        let moved: Vec<Vec<u8>> = engine
+            .iter()
+            .filter(|n| template_layouts_within(&db, n, &pl))
+            .cloned()
+            .collect();
+        for n in moved {
+            engine.remove(&n);
+            w_patches.insert(n);
+        }
+    }
+    if !engine.is_empty() {
+        let j = Job {
+            filters: vec![String::new()],
+            only: scope(&engine),
+            ..job.clone()
+        };
+        sum.systems = translate::translate_db(w, &mut db, st, &j, inp.textures)?;
+    }
     if !w_patches.is_empty() {
         sum.patches = if dx == 9 {
             let only: BTreeSet<Vec<u8>> = scope(&w_patches).unwrap_or_default().into_iter().collect();
@@ -698,6 +725,31 @@ fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> 
         }
     }
     out
+}
+
+/// The meshless engine entries' name heads (lower case): `Shaders/` (decals, soot, water, debug), `Systems/`
+/// (emitters, weather, overgrowth, terrain surface) and the `Terrains/` entries that are neither a strip nor a patch
+/// (`UgMask`, the terrains' own water and cache shaders). Frostbite 1.0's console system shaders, drawn by BFBC2's
+/// renderer with the same fragments and, but for water and weather, the same vertex layouts (SC1b-1's research).
+pub const ENGINE_ENTRIES: [&str; 3] = ["shaders/", "systems/", "terrains/"];
+
+/// The Xbox entries [`ENGINE_ENTRIES`] names, the strips and patches left out (their own passes).
+fn engine_entries(
+    all_w: &BTreeSet<Vec<u8>>,
+    strips: &BTreeSet<Vec<u8>>,
+    patches: &BTreeSet<Vec<u8>>,
+) -> BTreeSet<Vec<u8>> {
+    all_w
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            ENGINE_ENTRIES.iter().any(|p| l.starts_with(p.as_bytes()))
+                && !strips.contains(*n)
+                && !patches.contains(*n)
+                && !l.windows(18).any(|x| x == b"/patchmaskshaders/")
+        })
+        .cloned()
+        .collect()
 }
 
 /// The WW2 hand-held weapons and their rifle-grenade projectiles (entry name parts, lower case), which a BF1943
@@ -938,6 +990,67 @@ fn keep_entries(db: &mut ShaderDb<'_>, keep: &BTreeSet<Vec<u8>>) {
     }
 }
 
+/// Whether the PC entry `name` has programs and draws each on one of `layouts`.
+fn template_layouts_within(db: &ShaderDb<'_>, name: &[u8], layouts: &[[u8; 16]]) -> bool {
+    let Some(e) = db.entries.iter().find(|e| &*e.name == name) else {
+        return false;
+    };
+    let progs = db
+        .groups
+        .iter()
+        .find(|(g, _)| *g == e.guid)
+        .map_or(&[][..], |(_, v)| v.as_slice());
+    !progs.is_empty()
+        && progs.iter().all(|&i| {
+            db.keys
+                .get(usize::from(i))
+                .and_then(|k| k.get(0x20..0x30))
+                .is_some_and(|l| layouts.iter().any(|p| p.as_slice() == l))
+        })
+}
+
+/// An Xbox entry's draws: (renderer fragment name, layout GUID in PC byte order) of its programs.
+fn xbox_draws(w: &ShaderDb<'_>, guid: &[u8]) -> HashSet<(Vec<u8>, Vec<u8>)> {
+    let frag: HashMap<&[u8], &[u8]> = w.fragments.iter().map(|f| (f.guid, &*f.name)).collect();
+    let progs = w
+        .groups
+        .iter()
+        .find(|(g, _)| *g == guid)
+        .map_or(&[][..], |(_, v)| v.as_slice());
+    progs
+        .iter()
+        .filter_map(|&i| w.keys.get(usize::from(i)))
+        .map(|k| {
+            let f = k.get(0x10..0x20).unwrap_or_default();
+            (
+                frag.get(f).map_or_else(Vec::new, |n| n.to_vec()),
+                swap_guid(k.get(0x20..0x30).unwrap_or_default()),
+            )
+        })
+        .collect()
+}
+
+/// A PC entry's draws, as [`xbox_draws`].
+fn pc_draws(db: &ShaderDb<'_>, guid: &[u8]) -> HashSet<(Vec<u8>, Vec<u8>)> {
+    let frag: HashMap<&[u8], &[u8]> = db.fragments.iter().map(|f| (f.guid, &*f.name)).collect();
+    let progs = db
+        .groups
+        .iter()
+        .find(|(g, _)| *g == guid)
+        .map_or(&[][..], |(_, v)| v.as_slice());
+    progs
+        .iter()
+        .filter_map(|&i| db.keys.get(usize::from(i)))
+        .map(|k| {
+            let f = k.get(0x10..0x20).unwrap_or_default();
+            (
+                frag.get(f).map_or_else(Vec::new, |n| n.to_vec()),
+                k.get(0x20..0x30).unwrap_or_default().to_vec(),
+            )
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_lines)]
 fn clone_missing<'a>(
     store: &'a ArenaStore,
@@ -1069,6 +1182,20 @@ fn clone_missing<'a>(
         let mut donor: Option<Vec<u8>> = None;
         if nml.starts_with(b"objects/undergrowth/") {
             donor.clone_from(&ug_donor);
+        }
+        if donor.is_none() && wlgs.is_empty() {
+            // a meshless entry (a vegetation billboard): a base entry drawn with the same renderer fragments on the
+            // same engine layouts (DICE's Systems/Overgrowth/DefaultBillboardShader for a billboard), not a texture
+            // look-alike on another draw
+            let want = xbox_draws(&src.w, e.guid);
+            if !want.is_empty() {
+                donor = db
+                    .entries
+                    .iter()
+                    .filter(|d| pcnt.get(&*d.name).copied().unwrap_or(999) <= 24)
+                    .find(|d| want.is_subset(&pc_draws(db, d.guid)))
+                    .map(|d| d.name.to_vec());
+            }
         }
         if donor.is_none() && !mo.is_empty() && nm.len() > mo.len() + 1 {
             let shp = nml[mo.len() + 1..].to_vec();
