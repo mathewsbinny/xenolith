@@ -17,6 +17,12 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const OPTIMIZATION_LEVEL3: u32 = 1 << 15;
 /// `D3DCOMPILE_PREFER_FLOW_CONTROL`.
 pub const PREFER_FLOW_CONTROL: u32 = 1 << 10;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL1` (zero: the default level).
+pub const OPTIMIZATION_LEVEL1: u32 = 0;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL0`.
+pub const OPTIMIZATION_LEVEL0: u32 = 1 << 14;
+/// `D3DCOMPILE_OPTIMIZATION_LEVEL2`.
+pub const OPTIMIZATION_LEVEL2: u32 = (1 << 14) | (1 << 15);
 
 /// A failed compile: the compiler's message (`pcbuild.CompileError`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

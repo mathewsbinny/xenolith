@@ -180,6 +180,7 @@ fn build_one(
     tex: &TexIndex,
     scene: Option<BTreeSet<Vec<u8>>>,
     keep_donor: &[&str],
+    emitter_vtex_dice: bool,
 ) -> Res<(Vec<u8>, Summary)> {
     let mut each = |f: &mut dyn FnMut(&Donor)| {
         for lv in donors {
@@ -201,6 +202,7 @@ fn build_one(
         keep_donor: keep_donor.iter().map(|s| (*s).to_owned()).collect(),
         soldier: false,
         weapons: false,
+        emitter_vtex_dice,
     };
     build::build(&mut inp)
 }
@@ -209,7 +211,7 @@ fn build_one(
 #[must_use]
 pub fn describe(dx: u32, s: &Summary) -> String {
     format!(
-        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | matched {}/{} | weapons {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
+        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | systems {}/{} | matched {}/{} | weapons {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
         s.entries,
         s.programs,
         s.objects.translated,
@@ -218,6 +220,8 @@ pub fn describe(dx: u32, s: &Summary) -> String {
         s.strips.planned,
         s.patches.translated,
         s.patches.planned,
+        s.systems.translated,
+        s.systems.planned,
         s.matched.translated,
         s.matched.planned,
         s.weapons.translated,
@@ -225,7 +229,7 @@ pub fn describe(dx: u32, s: &Summary) -> String {
         s.cloned,
         s.parts,
         s.layouts_made,
-        s.objects.donor_samplers + s.strips.donor_samplers + s.patches.donor_samplers,
+        s.objects.donor_samplers + s.strips.donor_samplers + s.patches.donor_samplers + s.systems.donor_samplers,
     )
 }
 
@@ -253,6 +257,7 @@ pub fn failures(s: &Summary) -> Vec<String> {
         ("object", &s.objects),
         ("strip", &s.strips),
         ("patch", &s.patches),
+        ("system", &s.systems),
         ("matched", &s.matched),
         ("weapon", &s.weapons),
     ] {
@@ -274,6 +279,7 @@ pub fn bfbc1_level(
     bfbc2: &Path,
     cache: &Path,
     out: &Path,
+    emitter_vtex_dice: bool,
     log: &mut dyn FnMut(&str),
 ) -> Res<()> {
     cache_donors(bfbc2, cache)?;
@@ -329,7 +335,17 @@ pub fn bfbc1_level(
         });
         for dx in [9u32, 10, 11] {
             let base = fs::read(cached(cache, "mp_012gr", dx)).map_err(|e| format!("mp_012gr Dx{dx}: {e}"))?;
-            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, scene.clone(), &[])?;
+            let (b, s) = build_one(
+                dx,
+                &base,
+                &DONOR_LEVELS,
+                cache,
+                xenon,
+                &tex,
+                scene.clone(),
+                &[],
+                emitter_vtex_dice,
+            )?;
             log(&format!("{prefix} {}", describe(dx, &s)));
             for f in failures(&s) {
                 log(&format!("  {f}"));
@@ -393,7 +409,7 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
         for (stem, xenon) in &scenes {
             let w = shaderdb::parse(xenon, 9, true).map_err(|e| format!("{stem}: {e}"))?;
             let names: BTreeSet<Vec<u8>> = w.entries.iter().map(|e| e.name.to_vec()).collect();
-            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, Some(names), &[])?;
+            let (b, s) = build_one(dx, &base, &DONOR_LEVELS, cache, xenon, &tex, Some(names), &[], false)?;
             log(&format!("{stem} {}", describe(dx, &s)));
             for f in failures(&s) {
                 log(&format!("  {f}"));
@@ -476,6 +492,7 @@ pub fn bf1943_level(
             keep_donor: BF1943_KEEP_DONOR.iter().map(|s| (*s).to_owned()).collect(),
             soldier: true,
             weapons,
+            emitter_vtex_dice: false,
         };
         let (b, s) = build::build_onto(&mut inp)?;
         log(&describe(dx, &s));
@@ -513,4 +530,133 @@ pub fn stats(data: &[u8], dx: u32) -> Res<String> {
             problems.join("; ")
         }
     ))
+}
+
+/// `shaderdb-entry`: each program of the entries whose name contains `sub` (any case): its key (fragment by name,
+/// layout GUID and elements, permutation), the vertex shader's input elements and both shaders' constants and
+/// textures - an Xbox 360 database read through its Xenos constant tables, a PC one through its CTAB / RDEF.
+///
+/// # Errors
+/// A database that does not parse.
+pub fn entry_report(data: &[u8], dx: u32, sub: &str) -> Res<Vec<String>> {
+    let be = is_big_endian(data);
+    let db = shaderdb::parse(data, if dx == 9 { 9 } else { 10 }, be).map_err(|e| e.to_string())?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let frag: HashMap<&[u8], String> = db
+        .fragments
+        .iter()
+        .map(|f| (f.guid, String::from_utf8_lossy(&f.name).into_owned()))
+        .collect();
+    let lays: HashMap<&[u8], &[u8]> = db
+        .layouts
+        .iter()
+        .map(|r| (&r[..16.min(r.len())], &r[16.min(r.len())..]))
+        .collect();
+    let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    let want = sub.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for e in &db.entries {
+        if !e
+            .name
+            .to_ascii_lowercase()
+            .windows(want.len())
+            .any(|x| x == want.as_bytes())
+        {
+            continue;
+        }
+        out.push(format!("== {}", String::from_utf8_lossy(&e.name)));
+        for &i in groups.get(e.guid).copied().unwrap_or_default() {
+            let i = usize::from(i);
+            let (Some(k), Some(p)) = (db.keys.get(i), db.programs.get(i)) else {
+                continue;
+            };
+            let Some([v, f, b1, b2]) = shaderdb::query::program_refs(p, be) else {
+                continue;
+            };
+            let lg = k.get(0x20..0x30).unwrap_or_default();
+            out.push(format!(
+                "  prog {i} frag {} layout {} perm {} elements {}",
+                frag.get(k.get(0x10..0x20).unwrap_or_default())
+                    .cloned()
+                    .unwrap_or_else(|| "0".into()),
+                hex(lg),
+                hex(k.get(0x30..k.len().min(0x38)).unwrap_or_default()),
+                lays.get(lg).map_or_else(String::new, |r| hex(&r[..r.len().min(48)]))
+            ));
+            let (vs, ps) = (db.vs.get(v as usize), db.ps.get(f as usize));
+            for (what, s, px) in [("VS", vs, false), ("PS", ps, true)] {
+                let Some(s) = s else { continue };
+                let names: Vec<String> = if be {
+                    match x360_xenos_shader::xenos::parse(s.code, Some(px)) {
+                        Ok(t) => t
+                            .constants()
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}@{}{}x{}",
+                                    c.name,
+                                    if c.regset.is("sampler") { "s" } else { "c" },
+                                    c.reg,
+                                    c.count
+                                )
+                            })
+                            .collect(),
+                        Err(x) => vec![format!("xenos error {x}")],
+                    }
+                } else if dx == 9 {
+                    // a Dx9 database's shader code leads with its flag byte
+                    crate::pcbuild::ctab9(s.code.get(1..).unwrap_or_default())
+                        .into_iter()
+                        .map(|(n, rs, r, c)| format!("{n}@{rs:?}{r}x{c}"))
+                        .collect()
+                } else {
+                    let (cb, res) = crate::pcbuild::rdef(s.code);
+                    cb.into_iter()
+                        .map(|(n, o, sz, used)| format!("{n}@{o}+{sz}{}", if used { "" } else { "(unused)" }))
+                        .chain(res.into_iter().map(|(n, t, b, c)| format!("res {n} t{t} @{b}x{c}")))
+                        .collect()
+                };
+                out.push(format!("    {what} {}", names.join(" ")));
+                if !px && be {
+                    out.push(format!("    VS tail {}", hex(&s.tail[..s.tail.len().min(160)])));
+                } else if !px && dx != 9 {
+                    match crate::plan::input_elements(s.tail) {
+                        Ok(m) => out.push(format!(
+                            "    VS inputs (semantic, DXGI, stream, offset, per-instance) {m:?}"
+                        )),
+                        Err(_) => out.push("    VS inputs unreadable".into()),
+                    }
+                }
+            }
+            let own = [vs.map(|s| s.param), ps.map(|s| s.param)];
+            for (what, b) in [("b1", Some(b1)), ("b2", Some(b2)), ("vs", own[0]), ("ps", own[1])] {
+                let Some(b) = b else { continue };
+                if let Some(blk) = db.params.get(b as usize) {
+                    let t: Vec<String> = shaderdb::query::block_textures(blk, be)
+                        .iter()
+                        .map(|t| String::from_utf8_lossy(t.name).into_owned())
+                        .collect();
+                    if !t.is_empty() {
+                        out.push(format!("    block {what} {b} textures {}", t.join(" ")));
+                    }
+                    let c: Vec<String> = shaderdb::query::block_constants(blk, be)
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{}@c{}x{}={:?}",
+                                String::from_utf8_lossy(c.name),
+                                c.register,
+                                c.components,
+                                c.values
+                            )
+                        })
+                        .collect();
+                    if !c.is_empty() {
+                        out.push(format!("    block {what} {b} constants {}", c.join(" ")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }

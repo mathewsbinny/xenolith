@@ -410,6 +410,33 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         #[cfg(feature = "frostbite")]
+        "shaderdb-entry" => {
+            let usage = "usage: xenolith shaderdb-entry <bundle> <database name part> <entry name part>";
+            let (Some(inp), Some(dbp), Some(sub)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(usage.into());
+            };
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+            let dbl = dbp.to_ascii_lowercase();
+            for e in &arc.entries {
+                let dx = match e.type_name.as_str() {
+                    "Dx9ShaderDatabase" if !x360_frostbite_shaders::shaderdb::is_big_endian(&e.data) => 9,
+                    "Dx10ShaderDatabase" => 10,
+                    "Dx11ShaderDatabase" => 11,
+                    "ShaderDatabase" | "Dx9ShaderDatabase" => 0,
+                    _ => continue,
+                };
+                if !e.name.to_ascii_lowercase().contains(&dbl) {
+                    continue;
+                }
+                outln(&format!("#### {} (Dx{dx})", e.name));
+                for l in x360_frostbite_shaders::bundles::entry_report(&e.data, dx.max(9), sub)? {
+                    outln(&l);
+                }
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
         "shaderdb-stats" => {
             let inp = args.get(1).ok_or("usage: xenolith shaderdb-stats <bundle|db> [dx]")?;
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
@@ -440,17 +467,34 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "bfbc1-level-shaders" | "gunrack-shaders" => {
-            let a: Vec<&Path> = args.iter().skip(1).map(Path::new).collect();
-            let [xbox, pc, bfbc2, cache, out] = a.as_slice() else {
+            // --emitter-vtex dice: the emitters' EmitterShaderFragmentVTex programs stay DICE's (BFBC2's particle
+            // vertex shadows); the default (bfbc1) translates BFBC1's own emitter program onto them too
+            let mut vtex_dice = false;
+            let mut pos: Vec<&Path> = Vec::new();
+            let mut i = 1;
+            while let Some(arg) = args.get(i) {
+                if arg == "--emitter-vtex" {
+                    vtex_dice = match args.get(i + 1).map(String::as_str) {
+                        Some("dice") => true,
+                        Some("bfbc1") => false,
+                        _ => return Err("--emitter-vtex takes bfbc1 or dice".into()),
+                    };
+                    i += 2;
+                } else {
+                    pos.push(Path::new(arg));
+                    i += 1;
+                }
+            }
+            let [xbox, pc, bfbc2, cache, out] = pos.as_slice() else {
                 return Err(format!(
-                    "usage: xenolith {cmd} <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>"
+                    "usage: xenolith {cmd} [--emitter-vtex bfbc1|dice] <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>"
                 ));
             };
             let mut log = |m: &str| outln(m);
             if cmd == "gunrack-shaders" {
                 x360_frostbite_shaders::bundles::gunrack(xbox, pc, bfbc2, cache, out, &mut log)?;
             } else {
-                x360_frostbite_shaders::bundles::bfbc1_level(xbox, pc, bfbc2, cache, out, &mut log)?;
+                x360_frostbite_shaders::bundles::bfbc1_level(xbox, pc, bfbc2, cache, out, vtex_dice, &mut log)?;
             }
             outln(&format!("wrote {}", out.display()));
             Ok(())

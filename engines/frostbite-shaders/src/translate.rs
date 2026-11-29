@@ -146,6 +146,8 @@ pub struct Job {
     pub bf_layouts: Vec<(Vec<u8>, Vec<u8>)>,
     /// DICE's soldier layouts wired by meaning.
     pub soldier: bool,
+    /// Emitters: DICE's `EmitterShaderFragmentVTex` programs kept (`plan::Options::emitter_vtex_dice`).
+    pub emitter_vtex_dice: bool,
 }
 
 /// What a translation did.
@@ -201,13 +203,15 @@ type NamedMaps = (
     BTreeMap<String, (u8, [f32; 4])>,
 );
 
-fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2]) -> NamedMaps {
+/// The engine-named block constants of a program's blocks (`ENGINE_NAMED`; with `all`, a meshless engine entry's:
+/// every block constant, the engine's draw-time parameters such as an emitter's `g_*` ones).
+fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2], all: bool) -> NamedMaps {
     let (mut nv, mut np, mut info) = (HashMap::new(), HashMap::new(), BTreeMap::new());
     for (blocks, named) in [(vs_blocks, &mut nv), (ps_blocks, &mut np)] {
         for b in blocks {
             for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
                 let n = latin(c.name);
-                if pc::ENGINE_NAMED.contains(&n.as_str()) {
+                if all || pc::ENGINE_NAMED.contains(&n.as_str()) {
                     named.entry(i64::from(c.register)).or_insert_with(|| n.clone());
                     info.entry(n).or_insert((c.components, c.values));
                 }
@@ -224,16 +228,25 @@ fn engine_textures(w: &ShaderDb<'_>, b: usize) -> Vec<(String, u16)> {
         .collect()
 }
 
-/// SM3's sampler registers for a pixel shader: its textures' and engine textures' Xenos registers (its constant
-/// table) kept where below 16, the others moved to free registers below 16 (`None` when more than 16 are used).
-fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Option<BTreeMap<i64, i64>> {
+/// SM3's sampler registers for a pixel shader: the textures' and engine textures' Xenos registers its code fetches
+/// (`dropped` left out: a Dx9 patch's normal maps past its first) kept where below 16, the others moved to free
+/// registers below 16 (`None` when more than 16 are fetched). Only fetched samplers count: fxc binds no other, and
+/// a 17th constant-table sampler no fetch reads pushed the fetched ones past s15 (CT1's X4509).
+fn sm3_registers(
+    ps: &xenos::Shader,
+    texl: &[(u8, u8, Vec<u8>)],
+    dropped: &BTreeSet<i64>,
+) -> Option<BTreeMap<i64, i64>> {
+    let fetched = fetched_samplers(ps);
+    let live = |r: i64| fetched.contains(&r) && !dropped.contains(&r);
     let mut regs: BTreeSet<i64> = ps
         .constants()
         .iter()
         .filter(|c| c.regset.is("sampler"))
         .map(|c| i64::from(c.reg))
+        .filter(|&r| live(r))
         .collect();
-    regs.extend(texl.iter().map(|t| i64::from(t.0)));
+    regs.extend(texl.iter().map(|t| i64::from(t.0)).filter(|&r| live(r)));
     if regs.len() > 16 {
         return None;
     }
@@ -245,6 +258,56 @@ fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Option<BTree
         m.insert(r, to);
     }
     Some(m)
+}
+
+/// The texture fetch constants a shader's code samples (`tfetch` / `getWeights`; not `setTexLOD`).
+fn fetched_samplers(ps: &xenos::Shader) -> BTreeSet<i64> {
+    ps.instructions
+        .iter()
+        .filter_map(|i| match &i.kind {
+            xenos::InstrKind::Fetch(f) => match &f.kind {
+                xenos::FetchKind::Texture(t) if f.op != "setTexLOD" => Some(i64::from(t.const_index)),
+                _ => None,
+            },
+            xenos::InstrKind::Alu(_) => None,
+        })
+        .collect()
+}
+
+/// DICE's Dx9 patch rule (`dice_dx9_cut.json`: 83 of 83 textures DICE's Dx9 patches leave out of their Dx10 twins are
+/// normal maps; never a colour, detail or mask layer; at most one normal map): a patch pixel shader's normal-map
+/// samplers past its first, `(register, the texture's HLSL name)`.
+fn dx9_patch_dropped(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Vec<(i64, String)> {
+    let fetched = fetched_samplers(ps);
+    let mut normals: Vec<i64> = texl
+        .iter()
+        .filter(|(r, _, n)| fetched.contains(&i64::from(*r)) && is_normal_map(n))
+        .map(|(r, _, _)| i64::from(*r))
+        .collect();
+    normals.sort_unstable();
+    normals.dedup();
+    normals
+        .into_iter()
+        .skip(1)
+        .filter_map(|r| {
+            ps.constants()
+                .iter()
+                .find(|c| c.regset.is("sampler") && i64::from(c.reg) == r)
+                .map(|c| {
+                    (
+                        r,
+                        format!("texture_{}", c.name.strip_prefix("sampler_").unwrap_or(&c.name)),
+                    )
+                })
+        })
+        .collect()
+}
+
+/// A normal map by its texture name (`..._N`, `..._n`, `..._nrm`, `..._normal`: BFBC1's and DICE's naming).
+fn is_normal_map(name: &[u8]) -> bool {
+    let l = name.to_ascii_lowercase();
+    let leaf = l.rsplit(|&c| c == b'/').next().unwrap_or_default();
+    leaf.ends_with(b"_n") || leaf.ends_with(b"_nrm") || leaf.ends_with(b"_normal")
 }
 
 /// A Dx9 program's textures and sampler records moved to its SM3 registers.
@@ -361,18 +424,46 @@ fn sources(
         );
     }
     if it.vs.sm3 {
-        (v, p) = dx9::pack_interpolators(&v, &p)?;
+        match dx9::pack_interpolators(&v, &p) {
+            Ok(vp) => (v, p) = vp,
+            Err(e) => {
+                if let Some(dir) = std::env::var_os("XENOLITH_HLSL_DUMP") {
+                    let id: String = md5(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+                    let d = std::path::Path::new(&dir);
+                    let _ = std::fs::write(d.join(format!("pack_vs_{id}.hlsl")), &v);
+                    let _ = std::fs::write(d.join(format!("pack_ps_{id}.hlsl")), &p);
+                }
+                return Err(e);
+            }
+        }
     }
     Ok((v, p))
 }
 
 fn compile(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
+    let got = compile_once(src, profile, dx9);
+    // XENOLITH_HLSL_DUMP=<folder>: a source that fails is written there (md5-named) for diagnosis
+    if got.is_err()
+        && let Some(dir) = std::env::var_os("XENOLITH_HLSL_DUMP")
+    {
+        let id: String = md5(src.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{profile}_{id}.hlsl")), src);
+    }
+    got
+}
+
+fn compile_once(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
     match d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3) {
         Ok(c) => Ok(c),
         Err(e) if dx9 && e.0.contains("X4505") => {
             // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
+            // SC1b-1: then the lower optimisation levels, which schedule fetches less eagerly (each the same code,
+            // only its register allocation differs)
             d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3 | d3dc::PREFER_FLOW_CONTROL)
                 .or_else(|_| d3dc::compile(src, profile, d3dc::PREFER_FLOW_CONTROL))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL2))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL1))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL0))
                 .map_err(|e| format!("CompileError: {e}"))
         }
         Err(e) => Err(format!("CompileError: {e}")),
@@ -549,7 +640,36 @@ struct Make<'p> {
     vtail: Option<&'p [u8]>,
 }
 
+/// `w` with an alias for every PC entry of `db` the Xbox database names only in another case: the Xbox entry's GUID
+/// under the PC spelling (BFBC1's weapons and Cobra: the PC entry lower-cases the material path or the mesh folder;
+/// Frostbite resolves resource names without case). A lower name two Xbox entries share is left unaliased.
+#[must_use]
+pub fn case_aliases<'w>(w: &ShaderDb<'w>, db: &ShaderDb<'_>) -> ShaderDb<'w> {
+    let exact: HashSet<&[u8]> = w.entries.iter().map(|e| &*e.name).collect();
+    let mut by_low: HashMap<Vec<u8>, Option<&'w [u8]>> = HashMap::new();
+    for e in &w.entries {
+        by_low
+            .entry(e.name.to_ascii_lowercase())
+            .and_modify(|g| *g = None)
+            .or_insert(Some(e.guid));
+    }
+    let mut out = w.clone();
+    for e in &db.entries {
+        if exact.contains(&*e.name) {
+            continue;
+        }
+        if let Some(Some(g)) = by_low.get(&e.name.to_ascii_lowercase()) {
+            out.entries.push(crate::shaderdb::Named {
+                name: std::borrow::Cow::Owned(e.name.to_vec()),
+                guid: g,
+            });
+        }
+    }
+    out
+}
+
 /// Translates `job`'s entries of `db` (PC) from `w` (the Xbox 360 database of the same level); see the module.
+/// Entries the Xbox database names only in another case are translated from it ([`case_aliases`]).
 ///
 /// # Errors
 /// A record the plan cannot read, or the rebuilt database failing its checks.
@@ -560,6 +680,8 @@ pub fn translate_db<'a>(
     job: &Job,
     tex: &dyn Textures,
 ) -> Res<Report> {
+    let aliased = case_aliases(w, db);
+    let w = &aliased;
     let dx = job.dx;
     let low = |v: &[String]| {
         v.iter()
@@ -580,6 +702,7 @@ pub fn translate_db<'a>(
         patches: PATCHES.as_bytes().to_vec(),
         terrain_fragments: (pf.as_bytes().to_vec(), sf.as_bytes().to_vec()),
         soldier: job.soldier,
+        emitter_vtex_dice: job.emitter_vtex_dice,
     };
     let mut none = || Ok(HashMap::new());
     let todo = plan::plan(w, db, &opts, &mut none).map_err(|e| format!("plan: {e}"))?;
@@ -673,7 +796,19 @@ pub fn translate_db<'a>(
         match commit(&mut out, w, &list, &built, &mut vs_objs, &mut ps_objs, &mut rep) {
             Ok(recs) => {
                 if let Some(g) = pg.get(&e.guid) {
-                    drop.extend(g.iter().map(|&i| usize::from(i)));
+                    // a meshless entry keeps its template's programs on the layouts it translated none for (the
+                    // emitters' VTex programs with --emitter-vtex dice); every other entry is replaced whole
+                    let meshless = e.programs.first().is_some_and(|p| p.meshless);
+                    let made: HashSet<&[u8]> = e.programs.iter().map(|p| p.layout.as_slice()).collect();
+                    drop.extend(g.iter().map(|&i| usize::from(i)).filter(|&i| {
+                        !meshless
+                            || out
+                                .db
+                                .keys
+                                .get(i)
+                                .and_then(|k| k.get(0x20..0x30))
+                                .is_none_or(|l| made.contains(l))
+                    }));
                 }
                 new.extend(recs);
                 rep.translated += 1;
@@ -759,8 +894,23 @@ fn plan_program<'p>(
         Some(Err(e)) => return Err(e.clone()),
         None => return Err("vertex shader not parsed".into()),
     };
-    let mut inputs: Vec<(u32, u32, u32, u32, bool)> =
-        p.inputs.iter().map(|&(s, o, f, u)| (s, o, f, u, false)).collect();
+    // a source program reading another vertex stream itself (Xenos instancing: undergrowth's instance rows) takes
+    // that stream at the rate DICE's template program reads it, and no instance matrix is made for it
+    let own_streams = p.inputs.iter().any(|i| i.0 > 0);
+    let rates: BTreeMap<u32, bool> = if own_streams {
+        let tvs = refs(db, p.template)?[0];
+        db.vs
+            .get(tvs)
+            .and_then(|s| plan::stream_rates(s.tail).ok())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let mut inputs: Vec<(u32, u32, u32, u32, bool)> = p
+        .inputs
+        .iter()
+        .map(|&(s, o, f, u)| (s, o, f, u, s > 0 && rates.get(&s).copied().unwrap_or(true)))
+        .collect();
     let types: Vec<(i64, String)> = inputs
         .iter()
         .map(|&(_, _, f, u, _)| (i64::from(u), pc::int_format(f).unwrap_or("float4").to_owned()))
@@ -787,7 +937,8 @@ fn plan_program<'p>(
     }
     let wvs = w.vs.get(bvs).ok_or("IndexError: Xbox VS past its section")?;
     let wps = w.ps.get(bps).ok_or("IndexError: Xbox PS past its section")?;
-    let (named_vs, named_ps, named_info) = named_maps(w, [wvs.param as usize, bb1], [wps.param as usize, bb2]);
+    let (named_vs, named_ps, named_info) =
+        named_maps(w, [wvs.param as usize, bb1], [wps.param as usize, bb2], p.meshless);
     let engine: BTreeSet<String> = engine_textures(w, bb2)
         .into_iter()
         .map(|(n, _)| n)
@@ -820,7 +971,16 @@ fn plan_program<'p>(
     );
     ps_if.interpolators.sort_unstable();
     ps_if.vs_inputs = types;
-    ps_if.instanced = p.instanced;
+    // the source's vertex elements the plan found no PC element for (a stream the engine does not feed: the plan
+    // admits only those) read zero
+    ps_if.absent_inputs = vsh
+        .header
+        .vertex_elements
+        .iter()
+        .map(|e| i64::from(e.usage_index))
+        .filter(|u| !p.inputs.iter().any(|i| i64::from(i.3) == *u))
+        .collect();
+    ps_if.instanced = p.instanced && !own_streams;
     ps_if.bones_as_world = p.kind == 9;
     for b in [bb1, bb2] {
         for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
@@ -854,7 +1014,7 @@ fn plan_program<'p>(
     let mut texl = texl;
     if sm3
         && let Some(Ok(pst)) = trees.get(&(true, bps))
-        && let Some(m) = sm3_registers(pst, &texl)
+        && let Some(m) = sm3_registers(pst, &texl, &BTreeSet::new())
     {
         ps_if.sampler_registers = m.clone().into_iter().collect();
         sm3_remap(&mut texl, &mut samp_recs, &m);
@@ -867,9 +1027,18 @@ fn plan_program<'p>(
         vs_if.sampler_registers = vs_fetch.values().map(|&r| (r, 0)).collect();
         vs_if.fetch_registers = vs_fetch;
     }
-    if p.instanced {
+    if p.instanced && !own_streams {
+        // the instance rows as the layout holds them: float4 (DXGI 2) at 0 / 16 / 32, or a StreamInstancingHalf
+        // layout's half4 (DXGI 10) at 0 / 8 / 16
+        let rec = db
+            .layouts
+            .iter()
+            .find(|r| r.get(..16) == Some(p.layout.as_slice()))
+            .map(|r| &r[16..]);
+        let half = plan::instancing_kind(rec).map_err(|e| format!("{e:?}"))? == 2;
+        let (step, fmt) = if half { (8, 10) } else { (16, 2) };
         for (j, sem) in hlsl::INSTANCE_SEMANTICS.iter().enumerate() {
-            inputs.push((1, 16 * j as u32, 2, *sem, true));
+            inputs.push((1, step * j as u32, fmt, *sem, true));
         }
     }
     let work = Work {
@@ -1170,7 +1339,7 @@ pub fn translate_dx9_patches<'a>(
             let _ = samp_map;
             let wvs = w.vs.get(bvs).map_or(0, |s| s.param as usize);
             let wps = w.ps.get(bps).map_or(0, |s| s.param as usize);
-            let (named_vs, named_ps, named_info) = named_maps(w, [wvs, bb1], [wps, bb2]);
+            let (named_vs, named_ps, named_info) = named_maps(w, [wvs, bb1], [wps, bb2], false);
             let engine: BTreeSet<String> = engine_textures(w, bb2)
                 .into_iter()
                 .map(|(n, _)| n)
@@ -1224,8 +1393,20 @@ pub fn translate_dx9_patches<'a>(
             iface.named_ps = named_ps;
             iface.sm3 = true;
             let mut texl = texl;
+            // DICE's Dx9 patches keep one normal map: the others read flat (tangent-space up, either encoding)
+            let dropped: Vec<(i64, String)> = match trees.get(&(true, bps)) {
+                Some(Ok(pst)) => dx9_patch_dropped(pst, &texl),
+                _ => Vec::new(),
+            };
+            for (_, tn) in &dropped {
+                iface
+                    .fetch_override
+                    .insert(tn.clone(), "float4(0.5, 0.5, 1.0, 0.5)".into());
+            }
+            let dropped_regs: BTreeSet<i64> = dropped.iter().map(|d| d.0).collect();
+            texl.retain(|t| !dropped_regs.contains(&i64::from(t.0)));
             if let Some(Ok(pst)) = trees.get(&(true, bps))
-                && let Some(m) = sm3_registers(pst, &texl)
+                && let Some(m) = sm3_registers(pst, &texl, &dropped_regs)
             {
                 iface.sampler_registers = m.clone().into_iter().collect();
                 sm3_remap(&mut texl, &mut samp_recs, &m);
@@ -1348,4 +1529,55 @@ pub fn translate_dx9_patches<'a>(
     }
     finish(out.db, &drop, new)?;
     Ok(rep)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
+mod sc1b_tests {
+    use std::borrow::Cow;
+
+    use super::*;
+    use crate::shaderdb::Named;
+
+    fn named(n: &str, g: u8) -> Named<'static> {
+        Named {
+            name: Cow::Owned(n.as_bytes().to_vec()),
+            guid: Box::leak(Box::new([g; 16])),
+        }
+    }
+
+    #[test]
+    fn a_pc_name_in_another_case_reads_the_xbox_entry() {
+        let w = ShaderDb {
+            entries: vec![
+                named("M/Objects/W/Shaders/BrushedMetal", 1),
+                named("A/x", 2),
+                named("A/X", 3),
+            ],
+            ..ShaderDb::default()
+        };
+        let db = ShaderDb {
+            entries: vec![
+                named("M/objects/w/shaders/brushedmetal", 9),
+                named("a/x", 8),
+                named("A/x", 7),
+            ],
+            ..ShaderDb::default()
+        };
+        let a = case_aliases(&w, &db);
+        let find = |n: &str| a.entries.iter().find(|e| &*e.name == n.as_bytes()).map(|e| e.guid[0]);
+        // aliased to the one Xbox spelling
+        assert_eq!(find("M/objects/w/shaders/brushedmetal"), Some(1));
+        // a lower name two Xbox entries share stays unaliased; an exact name is not doubled
+        assert_eq!(find("a/x"), None);
+        assert_eq!(a.entries.iter().filter(|e| &*e.name == b"A/x").count(), 1);
+    }
+
+    #[test]
+    fn normal_maps_by_name() {
+        assert!(is_normal_map(b"Textures/Terrain/Mud/Mud_01_N"));
+        assert!(is_normal_map(b"textures/terrain/rock/rock_02_n"));
+        assert!(!is_normal_map(b"Textures/Terrain/Rock/Rock_06_C"));
+        assert!(!is_normal_map(b"Terrains/MP_Harbour/Textures/Harbour_Intencity_RG"));
+    }
 }
