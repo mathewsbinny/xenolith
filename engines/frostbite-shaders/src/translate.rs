@@ -942,6 +942,11 @@ fn plan_program<'p>(
     if state.0 & 0x10 != 0 && state.0 & 1 == 0 {
         let r = f64::from(state.1 & 0xff) / 255.0;
         cutout = Some(if r > 0.0 { r } else { 0.5 });
+    } else if state.0 & 0x20 != 0 && state.0 & 1 == 0 {
+        // alpha to coverage (state bit 0x20): the PC renderers test it at the half (RQ-DX9's d3d9 reference 127;
+        // DICE's Dx10 / 11 shaders discard at 0.5) - DICE's Dx9 shaders carry no discard, so the template's code
+        // alone left a Dx9 translation opaque (SC1b-2b: Fill_Tree's leaf cards)
+        cutout = Some(0.5);
     } else {
         let tps = refs(db, p.template)?[1];
         let d = *cutout_cache
