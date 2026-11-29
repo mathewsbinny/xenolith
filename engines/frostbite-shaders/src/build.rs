@@ -149,10 +149,38 @@ const fn el_size(f: u8) -> usize {
     }
 }
 
-/// A console layout body as the PC layout the mesh converter writes its vertices in (`xenon_layout_to_pc`; the
-/// same as xenolith's `bfbc1::build_pc_layout_body`): DEC3N / half4 (0x2B, 0x0D) become four halves (0x08), stream
-/// 0 repacked in order; `stream0_only` keeps stream 0 alone (an instanced part's `Standard` twin).
-fn pc_layout(body: &[u8], stream0_only: bool) -> Vec<u8> {
+/// Which PC layout of a console part [`pc_layout`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    /// The part's own layout.
+    Own,
+    /// Stream 0 alone: an instanced part's `Standard` twin.
+    Stream0,
+    /// An instanced part's `StreamInstancingFloat` twin (the instance stream as float4s, DICE's).
+    Float,
+}
+
+/// A console layout body as the PC layout the mesh converter writes its vertices in: the mesh converter's own
+/// (`x360_frostbite::bfbc1::build_pc_layout_body`, round UG-LAYOUT: DEC3N / UBYTE4N become four halves, stream 0
+/// repacked with DICE's stride, the Xbox-only stream-2 element left out), as `variant` asks. A layout the mesh
+/// converter makes none for (a stream-0 format with no PC size: its meshes are not converted either) keeps the old
+/// unpadded form ([`pc_layout_unconverted`]).
+fn pc_layout(body: &[u8], variant: Variant) -> Vec<u8> {
+    use x360_frostbite::bfbc1;
+    let Some(own) = bfbc1::build_pc_layout_body(body) else {
+        return pc_layout_unconverted(body, variant == Variant::Stream0);
+    };
+    match variant {
+        Variant::Own => own,
+        Variant::Stream0 => bfbc1::pc_stream0_body(&own).unwrap_or(own),
+        Variant::Float => bfbc1::pc_float_instancing_body(&own).unwrap_or(own),
+    }
+}
+
+/// The PC layout of a console layout the mesh converter does not convert (`xenon_layout_to_pc`): DEC3N / half4 (0x2B,
+/// 0x0D) become four halves (0x08), stream 0 repacked in order (unknown formats 4 bytes); `stream0_only` keeps stream
+/// 0 alone.
+fn pc_layout_unconverted(body: &[u8], stream0_only: bool) -> Vec<u8> {
     let n = usize::from(body.get(64).copied().unwrap_or(0));
     let mut out = vec![0u8; 73];
     let mut s0 = 0usize;
@@ -372,8 +400,8 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         .map(|r| (r.get(..16).unwrap_or_default(), r.get(16..).unwrap_or_default()))
         .collect();
     let mut new_layouts: Vec<Vec<u8>> = Vec::new();
-    let mut synth = |xbody: &[u8], s0: bool| -> Vec<u8> {
-        let body = pc_layout(xbody, s0);
+    let mut synth = |xbody: &[u8], variant: Variant| -> Vec<u8> {
+        let body = pc_layout(xbody, variant);
         let sig = layout_sig(&body);
         if let Some(g) = by_sig.get(&sig) {
             return g.clone();
@@ -398,18 +426,20 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         .collect();
     for p in &w.parts {
         let Some(xb) = wl.get(p.guid) else { continue };
-        let lg = synth(xb, false);
-        part_lg.insert(p.name.to_ascii_lowercase(), (p.name.to_vec(), lg.clone()));
+        let lg = synth(xb, Variant::Own);
+        part_lg.insert(p.name.to_ascii_lowercase(), (p.name.to_vec(), lg));
         if let Some(stem) = p.name.strip_suffix(b"/StreamInstancingHalf".as_slice()) {
             let mut sp = stem.to_vec();
             sp.extend_from_slice(b"/Standard");
             if std_present.insert(sp.to_ascii_lowercase()) {
-                let slg = synth(xb, true);
+                let slg = synth(xb, Variant::Stream0);
                 part_lg.insert(sp.to_ascii_lowercase(), (sp, slg));
             }
             let mut fp = stem.to_vec();
             fp.extend_from_slice(b"/StreamInstancingFloat");
-            part_lg.entry(fp.to_ascii_lowercase()).or_insert((fp, lg));
+            if let std::collections::btree_map::Entry::Vacant(v) = part_lg.entry(fp.to_ascii_lowercase()) {
+                v.insert((fp, synth(xb, Variant::Float)));
+            }
         }
     }
     sum.layouts_made = new_layouts.len();
@@ -1431,12 +1461,42 @@ mod tests {
         b[8..12].copy_from_slice(&[0x04, 13, 0, 1]);
         b[64] = 3;
         b[69] = 16;
-        let pc = pc_layout(&b, false);
+        let pc = pc_layout(&b, Variant::Own);
         assert_eq!(&pc[..12], &[0x02, 0, 0, 0, 0x08, 3, 8, 0, 0x04, 13, 0, 1]);
         assert_eq!(pc[69], 16);
-        let s0 = pc_layout(&b, true);
+        let s0 = pc_layout(&b, Variant::Stream0);
         assert_eq!(s0[64], 2);
         assert_eq!(&s0[65..70], &[0, 255, 255, 255, 16]);
+    }
+
+    /// The shader build draws a part with the layout the mesh converter writes its vertices in (round UG-LAYOUT): an
+    /// undergrowth vertex of 20 bytes is 32, the Xbox-only stream-2 element is gone, the float twin's instance stream
+    /// is three float4s.
+    #[test]
+    fn undergrowth_parts_take_the_mesh_converters_layout() {
+        let mut b = vec![0u8; 73];
+        let els: [[u8; 4]; 7] = [
+            [0x08, 1, 0, 0],
+            [0x2B, 4, 8, 0],
+            [0x06, 0, 12, 0],
+            [0x20, 0, 0, 2],
+            [0x08, 8, 0, 1],
+            [0x08, 9, 8, 1],
+            [0x08, 10, 16, 1],
+        ];
+        for (i, e) in els.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(e);
+        }
+        b[64] = 7;
+        b[65..73].copy_from_slice(&[0, 1, 2, 0xFF, 16, 24, 4, 0]);
+        let own = pc_layout(&b, Variant::Own);
+        assert_eq!(own, x360_frostbite::bfbc1::build_pc_layout_body(&b).unwrap());
+        assert_eq!((own[64], &own[65..73]), (6, &[0, 1, 0xFF, 0xFF, 32, 24, 0, 0][..]));
+        let float = pc_layout(&b, Variant::Float);
+        assert_eq!(&float[12..24], &[0x04, 8, 0, 1, 0x04, 9, 16, 1, 0x04, 10, 32, 1]);
+        assert_eq!(float[70], 48);
+        let s0 = pc_layout(&b, Variant::Stream0);
+        assert_eq!((s0[64], s0[69]), (3, 32));
     }
 
     #[test]

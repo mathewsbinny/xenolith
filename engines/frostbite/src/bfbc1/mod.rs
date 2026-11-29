@@ -40,8 +40,9 @@ pub use self::havok::{
 };
 pub use self::hpd::{HpdUpgradeReport, upgrade_kynogon_hpd};
 pub use self::terrain::{
-    PcVertexLayout, TerrainUpgradeReport, build_pc_layout_body, compute_pc_vertex_layout,
-    downsample_sub_heightfield_256_to_128, upgrade_heightfield, upgrade_mesh_header,
+    PcVertexLayout, TerrainUpgradeReport, XBOX_ONLY_FORMAT, build_pc_layout_body, compute_pc_vertex_layout,
+    downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_stream0_body, pc_stride, upgrade_heightfield,
+    upgrade_mesh_header,
 };
 
 /// Frostbite 1.0 compact heightfield header length (41 bytes).
@@ -257,7 +258,7 @@ mod tests {
     fn computes_pc_vertex_layout_and_builds_layout_body() {
         let layout = compute_pc_vertex_layout(&[(0x03, 0), (0x2B, 12), (0x0D, 16)]).unwrap();
         assert_eq!(layout.expanded_elements, 2);
-        assert_eq!(layout.pc_stride, 28);
+        assert_eq!(layout.pc_stride, 32); // 28 bytes of elements, DICE's stride 32
 
         let mut console_body = vec![0u8; 70];
         console_body[0..4].copy_from_slice(&[0x03, 1, 0, 0]);
@@ -267,7 +268,97 @@ mod tests {
         let pc_body = build_pc_layout_body(&console_body).unwrap();
         assert_eq!(pc_body[4], 0x08);
         assert_eq!(pc_body[6], 12);
-        assert_eq!(pc_body[69], 20);
+        assert_eq!(pc_body[69], 32); // 20 bytes of elements -> 32
+        assert_eq!(&pc_body[65..69], &[0, 0xFF, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn strides_follow_dices_rule() {
+        for (span, want) in [
+            (8, 16),
+            (12, 16),
+            (16, 16),
+            (20, 32),
+            (32, 32),
+            (36, 48),
+            (44, 48),
+            (52, 64),
+            (64, 64),
+        ] {
+            assert_eq!(pc_stride(span), want, "span {span}");
+        }
+        for span in [68, 72, 76, 80] {
+            assert_eq!(pc_stride(span), span);
+        }
+    }
+
+    /// A layout body from (format, usage, offset, stream) elements and the four stream / stride slots.
+    fn body(els: &[[u8; 4]], streams: [u8; 4], strides: [u8; 4]) -> Vec<u8> {
+        let mut b = vec![0u8; 73];
+        for (i, e) in els.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(e);
+        }
+        b[64] = u8::try_from(els.len()).unwrap();
+        b[65..69].copy_from_slice(&streams);
+        b[69..73].copy_from_slice(&strides);
+        b
+    }
+
+    /// BFBC1's Xbox undergrowth layout (half4 position, DEC3N normal, half2 texcoord; the half4 x 3 instance stream;
+    /// stream 2's format-0x20 element) becomes BFBC2's own PC undergrowth layouts element for element: the
+    /// `StreamInstancingHalf` one (stride 32, instance stride 24) and its `StreamInstancingFloat` twin (float4 x 3,
+    /// stride 48), as DICE's `ForestGrass_01` parts in `mp_001`'s databases have them.
+    #[test]
+    fn undergrowth_becomes_dices_layout() {
+        let xbox = body(
+            &[
+                [0x08, 1, 0, 0],
+                [0x2B, 4, 8, 0],
+                [0x06, 0, 12, 0],
+                [0x20, 0, 0, 2],
+                [0x08, 8, 0, 1],
+                [0x08, 9, 8, 1],
+                [0x08, 10, 16, 1],
+            ],
+            [0, 1, 2, 0xFF],
+            [16, 24, 4, 0],
+        );
+        let half = build_pc_layout_body(&xbox).unwrap();
+        let dice_half = body(
+            &[
+                [0x08, 1, 0, 0],
+                [0x08, 4, 8, 0],
+                [0x06, 0, 16, 0],
+                [0x08, 8, 0, 1],
+                [0x08, 9, 8, 1],
+                [0x08, 10, 16, 1],
+            ],
+            [0, 1, 0xFF, 0xFF],
+            [32, 24, 0, 0],
+        );
+        assert_eq!(half, dice_half);
+        let float = pc_float_instancing_body(&half).unwrap();
+        let dice_float = body(
+            &[
+                [0x08, 1, 0, 0],
+                [0x08, 4, 8, 0],
+                [0x06, 0, 16, 0],
+                [0x04, 8, 0, 1],
+                [0x04, 9, 16, 1],
+                [0x04, 10, 32, 1],
+            ],
+            [0, 1, 0xFF, 0xFF],
+            [32, 48, 0, 0],
+        );
+        assert_eq!(float, dice_float);
+        let standard = pc_stream0_body(&half).unwrap();
+        let stream0 = body(
+            &[[0x08, 1, 0, 0], [0x08, 4, 8, 0], [0x06, 0, 16, 0]],
+            [0, 0xFF, 0xFF, 0xFF],
+            [32, 0, 0, 0],
+        );
+        assert_eq!(standard, stream0);
+        assert!(pc_float_instancing_body(&standard).is_none());
     }
 
     #[test]
