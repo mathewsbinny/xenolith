@@ -47,13 +47,13 @@ pub const fn xenos_format(fmt: u32) -> Option<XenosFormat> {
     Some(match fmt {
         0 | 18 => XenosFormat::Dxt1,
         1 => XenosFormat::Dxt3,
-        2 => XenosFormat::Dxt5,
+        // 19 / 20 (normal maps) are created by the game as DXT5 / BC3 (0x9D6A30 Dx9, 0x9D7850 Dx10 / 11)
+        2 | 19 | 20 => XenosFormat::Dxt5,
         3 => XenosFormat::Dxt5a,
         5 => XenosFormat::Rgb565,
         9 => XenosFormat::Argb8,
         10 => XenosFormat::L8,
         13 => XenosFormat::Rgba16f,
-        19 | 20 => XenosFormat::Bc5,
         _ => return None,
     })
 }
