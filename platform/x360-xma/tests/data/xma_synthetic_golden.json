@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "s16_vectors_sha1": "59a00718f7cc6e565bdd87b35236319921fb6f0b",
+  "refusals": {
+    "empty": "not an XMA2 RIFF: no RIFF WAVE header",
+    "not_riff": "not an XMA2 RIFF: no RIFF WAVE header",
+    "riff_not_wave": "not an XMA2 RIFF: no RIFF WAVE header",
+    "wave_no_fmt": "not an XMA2 RIFF: no fmt chunk"
+  }
+}

@@ -18,6 +18,9 @@ x360-frostbite = { workspace = true, default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1_smol.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "targets": {
+    "bf1943/wake_island_s/donor": {
+      "game": "bf1943",
+      "level": "wake_island_s",
+      "weapons": false,
+      "max_ms": 180000,
+      "dx": {
+        "9": {
+          "entries": 2339,
+          "programs": 29783,
+          "objects": { "translated": 205, "planned": 205 },
+          "strips": { "translated": 8, "planned": 8 },
+          "patches": { "translated": 34, "planned": 34 },
+          "systems": { "translated": 51, "planned": 72 },
+          "matched": { "translated": 45, "planned": 48 },
+          "weapons": { "translated": 0, "planned": 0 },
+          "donor_sampler_states": 44,
+          "failed_entries": []
+        },
+        "10": {
+          "entries": 2339,
+          "programs": 29875,
+          "objects": { "translated": 205, "planned": 205 },
+          "strips": { "translated": 8, "planned": 8 },
+          "patches": { "translated": 34, "planned": 34 },
+          "systems": { "translated": 51, "planned": 72 },
+          "matched": { "translated": 0, "planned": 2 },
+          "weapons": { "translated": 0, "planned": 0 },
+          "donor_sampler_states": 0,
+          "failed_entries": []
+        },
+        "11": {
+          "entries": 2339,
+          "programs": 18979,
+          "objects": { "translated": 205, "planned": 205 },
+          "strips": { "translated": 8, "planned": 8 },
+          "patches": { "translated": 34, "planned": 34 },
+          "systems": { "translated": 51, "planned": 72 },
+          "matched": { "translated": 0, "planned": 2 },
+          "weapons": { "translated": 0, "planned": 0 },
+          "donor_sampler_states": 0,
+          "failed_entries": []
+        }
+      }
+    }
+  }
+}

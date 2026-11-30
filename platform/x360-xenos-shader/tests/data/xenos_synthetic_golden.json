@@ -1,0 +1,81 @@
+{
+  "schema": 1,
+  "cases": {
+    "ps_forward_if_else_dx10": {
+      "status": "ok",
+      "disasm_sha1": "061d2b088f72ad8f3d8d582ef8d398a56c441045",
+      "hlsl_sha1": "53ace1e7da8b968c5535e1db5d63e22f772bc7ce",
+      "error": null,
+      "exec_color0_bits": [
+        1031798784,
+        1048576000,
+        1058013184,
+        1065353216
+      ]
+    },
+    "ps_forward_if_else_sm3": {
+      "status": "ok",
+      "disasm_sha1": "061d2b088f72ad8f3d8d582ef8d398a56c441045",
+      "hlsl_sha1": "adedb62a93851e9c490430640a24bcf7c1781655",
+      "error": null,
+      "exec_color0_bits": null
+    },
+    "ps_linear_absent_inputs": {
+      "status": "ok",
+      "disasm_sha1": "7f3e2581f0093adc8942e3ee1f63ce3a4d822baf",
+      "hlsl_sha1": "96176d5f6d80c3834155c29b0539ec0c9e8d5268",
+      "error": null,
+      "exec_color0_bits": null
+    },
+    "ps_linear_dx10": {
+      "status": "ok",
+      "disasm_sha1": "7f3e2581f0093adc8942e3ee1f63ce3a4d822baf",
+      "hlsl_sha1": "96176d5f6d80c3834155c29b0539ec0c9e8d5268",
+      "error": null,
+      "exec_color0_bits": [
+        1056964608,
+        1065353216,
+        1069547520,
+        1073741824
+      ]
+    },
+    "ps_linear_sm3": {
+      "status": "ok",
+      "disasm_sha1": "7f3e2581f0093adc8942e3ee1f63ce3a4d822baf",
+      "hlsl_sha1": "c7143a442f9643ba39a947ad12f5c538de2d4f4d",
+      "error": null,
+      "exec_color0_bits": [
+        1056964608,
+        1065353216,
+        1069547520,
+        1073741824
+      ]
+    },
+    "ps_linear_sm3_grad": {
+      "status": "ok",
+      "disasm_sha1": "7f3e2581f0093adc8942e3ee1f63ce3a4d822baf",
+      "hlsl_sha1": "c7143a442f9643ba39a947ad12f5c538de2d4f4d",
+      "error": null,
+      "exec_color0_bits": null
+    },
+    "ps_nested_jmp_dx10": {
+      "status": "ok",
+      "disasm_sha1": "c567091b71ac8509ee338dce7ab142ce5d026398",
+      "hlsl_sha1": "848d4f7e4eff7385e118934007dac30a0ce045ca",
+      "error": null,
+      "exec_color0_bits": [
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    "ps_nested_jmp_sm3": {
+      "status": "ok",
+      "disasm_sha1": "c567091b71ac8509ee338dce7ab142ce5d026398",
+      "hlsl_sha1": "78e7a89bcdb771fa545d42666aad5d190773451a",
+      "error": null,
+      "exec_color0_bits": null
+    }
+  }
+}
