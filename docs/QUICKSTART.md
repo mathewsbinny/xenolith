@@ -28,6 +28,29 @@ cargo build -p xenolith --no-default-features --features frostbite
 cargo tree -p xenolith --no-default-features --features frostbite   # must not list x360-xma
 ```
 
+### Golden Ratchet & Regression Testing
+
+Xenolith uses a two-tier **one-way golden ratchet** to prevent regressions while locking in accuracy, coverage, and performance gains:
+
+* **Tier 1 (always-on in `cargo test` and CI, zero game assets):**
+  * `platform/x360-xenos-shader/tests/golden_ratchet.rs` (`tests/data/xenos_synthetic_golden.json`) — locks disassembly, HLSL (Dx10/11, SM3/Dx9, `grad_from_base`, `absent_inputs`, forward jumps), and CPU interpreter outputs.
+  * `platform/x360-xma/tests/golden_ratchet.rs` (`tests/data/xma_synthetic_golden.json`) — locks `to_s16` rounding/saturation and `decode_riff` refusal contracts.
+  * `engines/frostbite-shaders/tests/shader_ratchet.rs` (`tests/data/shader_ratchet.json`) — validates ratchet invariants and the committed baseline manifest.
+* **Tier 2 (`#[ignore]`, local dev PC with game data):**
+  * Runs real-level shader builds (e.g. `bf1943/wake_island_s/donor`) against committed count/entry/timing baselines in `engines/frostbite-shaders/tests/data/shader_ratchet.json`. Any dropped translated count, increased `donor_sampler_states`, or newly failing entry fails immediately — even if `XENOLITH_UPDATE_GOLDENS=1` is set.
+
+```powershell
+# Tier 2 real-data shader ratchet (fails on regressions or unrecorded improvements)
+cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
+
+# Also enforce/ratchet wall-clock max_ms ceiling
+$env:XENOLITH_CHECK_PERF='1'; cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
+
+# Lock in an intentional improvement (ratchet goldens upward; regressions remain blocked
+# unless $env:XENOLITH_ALLOW_REGRESSION='1' is also explicitly set)
+$env:XENOLITH_UPDATE_GOLDENS='1'; cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
+```
+
 ### Launching Xenolith (Desktop GUI & Headless CLI)
 
 ```powershell
