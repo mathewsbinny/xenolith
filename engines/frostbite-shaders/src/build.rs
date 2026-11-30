@@ -1,6 +1,6 @@
 //! Building a PC shader database for ported Xbox 360 content: a port of the steps that built battlefield-opfor's
 //! deployed BFBC1 / BF1943 databases (Antigravity's `bfbc1_100pct_shaders.main` / `bf1943_100pct_shaders`, round
-//! SC1 audit), over this crate's merger, plan and [`translate`](crate::translate):
+//! SC1 audit), over this crate's merger, plan and [`translate`]:
 //!
 //! 1. the base (BFBC2's `mp_012gr` database of the renderer) and every entry a stock BFBC2 level has for the
 //!    source's meshes (the merge, donors one at a time);

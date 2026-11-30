@@ -80,7 +80,7 @@ fn header(block: &[u8], be: bool) -> Option<[u64; 6]> {
 /// A texture record of a parameter block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TextureRef<'a> {
-    /// The shader's sampler register (s<N>).
+    /// The shader's sampler register (`s<N>`).
     pub sampler: u8,
     /// 1 for a cube map, else 0.
     pub cube: u8,
@@ -116,7 +116,7 @@ pub fn block_textures(block: &[u8], be: bool) -> Vec<TextureRef<'_>> {
 pub struct Constant<'a> {
     /// Its name.
     pub name: &'a [u8],
-    /// Its register (c<N>).
+    /// Its register (`c<N>`).
     pub register: u8,
     /// How many of the four values are used.
     pub components: u8,

@@ -5,7 +5,7 @@
 //! | `parse(data)`, `read(path)` | [`parse`], [`read`] |
 //! | `to_xml(data)` | [`to_xml`] (identical text: `core/tests/test_dbx_native.py` checks every corpus file) |
 //! | `xmlinst.field_ref(text, name)`, on the text or on `to_xml(data)` | [`field_ref_text`], [`field_ref`] (no text built) |
-//! | `write(f)`, `put_varint` | [`write`] ([`Writer`] for any tree, e.g. the Python one), [`put_varint`] |
+//! | `write(f)`, `put_varint` | [`write()`] ([`Writer`] for any tree, e.g. the Python one), [`put_varint`] |
 //! | `value(e)`, `numbers(e)`, `floats(e)`, `_number_text` | [`value`], [`numbers`], [`floats`], [`number_text`] |
 //! | `Element`, `DbxFile` | [`Element`] (strings are [`StrId`]s into [`DbxFile::strings`]), [`DbxFile`] |
 //! | (read-only, no Python equivalent) | [`parse_tree`]: a [`DbxTree`] of [`Node`]s borrowing the file |
@@ -14,7 +14,7 @@
 //!
 //! [`parse_all`], [`parse_tree_all`] and [`to_xml_all`] read many files on all cores.
 //!
-//! Two trees: [`DbxFile`] is owned and editable (what [`write`] takes, and E1's scene and `levelwrite` build on);
+//! Two trees: [`DbxFile`] is owned and editable (what [`write()`] takes, and E1's scene and `levelwrite` build on);
 //! [`DbxTree`] is read-only, a few allocations per file however large, its strings and values borrowed from the
 //! file's bytes (what a reader of many files keeps: rust/BENCHMARKS.md). [`parse`] is [`parse_tree`] then
 //! [`DbxTree::to_file`]: one reader for both.

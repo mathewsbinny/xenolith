@@ -12,7 +12,7 @@
 //! |---|---|
 //! | `ShaderDb.is_big_endian(data)` | [`is_big_endian`] |
 //! | `ShaderDb._parse(data, dx, where, big_endian)` | [`parse`] (the message without `where: `) |
-//! | `ShaderDb.to_bytes()` | [`write`] |
+//! | `ShaderDb.to_bytes()` | [`write()`] |
 //!
 //! ```
 //! use x360_frostbite_shaders::shaderdb::{self, Named, ShaderDb};
@@ -418,7 +418,7 @@ pub fn parse(data: &[u8], dx: u32, big_endian: bool) -> Result<ShaderDb<'_>, Sha
     Ok(db)
 }
 
-/// The size [`write`] gives the database.
+/// The size [`write()`] gives the database.
 #[must_use]
 pub fn written_size(db: &ShaderDb<'_>) -> usize {
     let sum = |l: &[&[u8]]| l.iter().map(|r| r.len()).sum::<usize>();
@@ -528,7 +528,7 @@ pub fn write(db: &ShaderDb<'_>) -> Vec<u8> {
     out
 }
 
-/// [`write`] into a buffer of [`written_size`] bytes (the Python binding's `bytes` object, written in place).
+/// [`write()`] into a buffer of [`written_size`] bytes (the Python binding's `bytes` object, written in place).
 /// Returns the size the file needs; a shorter buffer holds the file's start, a longer one keeps its tail.
 pub fn write_into(db: &ShaderDb<'_>, buf: &mut [u8]) -> usize {
     let mut sink = SliceSink { buf, at: 0 };

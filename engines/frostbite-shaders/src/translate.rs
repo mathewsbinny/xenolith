@@ -7,7 +7,7 @@
 //!   rewrites of the Dx10 text: texture sizes come from the bound textures (the script assumed 2048 x 2048, and 256
 //!   for texel loads), the shadow map's from `outdoorLightShadowmapSizeAndInvSize` (DICE's own Dx9 convention).
 //! - **Dx9 sampler states are Dx9 records** (8 bytes, D3D9 enums) keyed by the shader's own registers, translated
-//!   from the Xbox block ([`pcbuild::source_samplers`]); the script kept the donor's, keyed by the donor's registers.
+//!   from the Xbox block ([`crate::pcbuild::source_samplers`]); the script kept the donor's, keyed by the donor's registers.
 //! - **No fabricated shaders**: the script replaced Dx9 terrain patches it could not compile with a made-up
 //!   four-layer average ("`texture_Layer`" PS, 156 programs on `sp_01`) and dropped normal maps on the claim that DICE's
 //!   Dx9 patches have none (DICE's have one: SC1 audit); here a program that does not compile keeps its entry on

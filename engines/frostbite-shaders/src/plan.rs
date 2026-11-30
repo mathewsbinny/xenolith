@@ -11,7 +11,7 @@
 //! - BF1943's programs: main ones by point-light flag (key byte 0x38), depth-only ones (pass 5);
 //! - the layouts it is drawn with: its mesh's parts (`Standard` / `StreamInstancingFloat`), else the terrain strip
 //!   layout (BF1943's in its byte order among the entry's keys), else a terrain patch's two layouts, else the parts
-//!   the install will register ([`Options::planned`]);
+//!   the install will register ([`Planned`]);
 //! - per layout and the template's permutations of the same instancing: the BF1943 program whose vertex shader
 //!   reads what the layout has - by layout ([`element_map`]: the two layouts paired by kind; each fetch in the
 //!   layout's own Xenos format), by role ([`by_role`]: a program of another vertex format of the material) or by
