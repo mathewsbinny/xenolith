@@ -604,7 +604,7 @@ impl EditDbx {
 
     /// An element read from the file (DbxEdit's reader; see [`EditDbx::from_file`]): `parts` without a payload, the
     /// value's stored bytes `value` (start, length) a range of the file, `text` a text value's index.
-    pub(crate) fn push_read(&mut self, parts: Parts, value: (u32, u32), text: u32) -> NodeId {
+    pub fn push_read(&mut self, parts: Parts, value: (u32, u32), text: u32) -> NodeId {
         let id = self.nodes.len() as NodeId;
         self.nodes.push(ENode {
             tag: parts.tag,
@@ -661,7 +661,8 @@ impl EditDbx {
     /// The document of a binary file whose header and strings DbxEdit's reader has read: `area` the string area's
     /// range of `data` (offsets and strings), written back while no string is added or replaced; the tree is pushed
     /// next ([`EditDbx::push_read`], [`EditDbx::roots_mut`], [`EditDbx::set_trailing`]).
-    pub(crate) fn from_file(data: &[u8], header: u32, strings: Vec<Vec<u8>>, area: (usize, usize)) -> Self {
+    #[must_use]
+    pub fn from_file(data: &[u8], header: u32, strings: Vec<Vec<u8>>, area: (usize, usize)) -> Self {
         let mut index = HashMap::with_capacity(strings.len());
         for (i, s) in strings.iter().enumerate() {
             index.entry(s.clone()).or_insert(i as u32);
@@ -679,7 +680,7 @@ impl EditDbx {
     }
 
     /// The bytes after the tree, set.
-    pub(crate) fn set_trailing(&mut self, trailing: Vec<u8>) {
+    pub fn set_trailing(&mut self, trailing: Vec<u8>) {
         self.trailing = trailing;
     }
 
