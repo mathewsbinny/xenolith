@@ -996,6 +996,47 @@ pub fn mesh_material_pairs(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>,
     out
 }
 
+/// Extended [`mesh_material_pairs`] with an explicit DICE-material-leaf -> source-material-leaf
+/// map (`SCR5a`: `ported-mesh-dice-material-names`) so multi-material ported meshes named after
+/// DICE materials still pair unambiguously when 1-to-1 mesh matching has >1 materials.
+#[must_use]
+pub fn mesh_material_pairs_with_map(
+    w: &ShaderDb<'_>,
+    db: &ShaderDb<'_>,
+    material_map: &HashMap<Vec<u8>, Vec<u8>>,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut out = mesh_material_pairs(w, db);
+    if material_map.is_empty() {
+        return out;
+    }
+    let already: HashSet<Vec<u8>> = out.iter().map(|(o, _)| o.clone()).collect();
+    let wn_by_lower: HashMap<Vec<u8>, Vec<u8>> = w
+        .entries
+        .iter()
+        .map(|e| (e.name.to_ascii_lowercase(), e.name.to_vec()))
+        .collect();
+    for e in &db.entries {
+        if already.contains(e.name.as_ref()) || wn_by_lower.contains_key(&e.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let low = e.name.to_ascii_lowercase();
+        let Some(slash) = low.iter().rposition(|&c| c == b'/') else {
+            continue;
+        };
+        let (prefix, leaf) = (&low[..slash], &low[slash + 1..]);
+        if let Some(mapped_leaf) = material_map.get(leaf) {
+            let mut candidate = Vec::with_capacity(prefix.len() + 1 + mapped_leaf.len());
+            candidate.extend_from_slice(prefix);
+            candidate.push(b'/');
+            candidate.extend_from_slice(&mapped_leaf.to_ascii_lowercase());
+            if let Some(theirs) = wn_by_lower.get(&candidate) {
+                out.push((e.name.to_vec(), theirs.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// The soldiers (`Characters/WW2/` <- BF1943's `Characters/Beach/`) and the BF1943-model weapons, which BF1943
 /// names under its own meshes (`match_entries`), translated over an alias of BF1943's database that holds BF1943's
 /// entries under our names, their soldier textures renamed to the WW2 copies (OPFOR `ww2_char_shaders.translate`,
@@ -1782,5 +1823,49 @@ mod tests {
             "objects/a/a_mesh"
         );
         assert_eq!(part_base_mesh("Objects/A/A_Mesh/part1/Standard"), "objects/a/a_mesh");
+    }
+
+    #[test]
+    fn scr5a_material_map_matches_multi_material_ported_meshes() {
+        let w = ShaderDb {
+            entries: vec![
+                Named {
+                    name: std::borrow::Cow::Borrowed(b"Objects/Undergrowth/Bush_Mesh/Beach_grass_01"),
+                    guid: b"1111111111111111",
+                },
+                Named {
+                    name: std::borrow::Cow::Borrowed(b"Objects/Undergrowth/Bush_Mesh/Smallplant_01"),
+                    guid: b"2222222222222222",
+                },
+            ],
+            ..ShaderDb::default()
+        };
+        let db = ShaderDb {
+            entries: vec![
+                Named {
+                    name: std::borrow::Cow::Borrowed(b"Objects/Undergrowth/Bush_Mesh/mp04_grass"),
+                    guid: b"3333333333333333",
+                },
+                Named {
+                    name: std::borrow::Cow::Borrowed(b"Objects/Undergrowth/Bush_Mesh/smalleaf"),
+                    guid: b"4444444444444444",
+                },
+            ],
+            parts: vec![Named {
+                name: std::borrow::Cow::Borrowed(b"Objects/Undergrowth/Bush_Mesh_lod0/p0/Standard"),
+                guid: b"5555555555555555",
+            }],
+            ..ShaderDb::default()
+        };
+        // 1-to-1 matcher skips the 2-material mesh
+        assert_eq!(mesh_material_pairs(&w, &db).len(), 0);
+
+        let mut map = HashMap::new();
+        map.insert(b"mp04_grass".to_vec(), b"Beach_grass_01".to_vec());
+        map.insert(b"smalleaf".to_vec(), b"Smallplant_01".to_vec());
+        let paired = mesh_material_pairs_with_map(&w, &db, &map);
+        assert_eq!(paired.len(), 2);
+        assert_eq!(paired[0].1, b"Objects/Undergrowth/Bush_Mesh/Beach_grass_01");
+        assert_eq!(paired[1].1, b"Objects/Undergrowth/Bush_Mesh/Smallplant_01");
     }
 }

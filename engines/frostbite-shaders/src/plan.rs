@@ -620,6 +620,54 @@ pub fn instancing_kind(layout: Option<&[u8]>) -> Res<u8> {
     Ok(if first.is_some_and(|e| e.0 == 0x08) { 2 } else { 1 })
 }
 
+/// Validate that every planned program's instancing key byte (`key[0x34]`) matches its layout's
+/// [`instancing_kind`] (`0` non-instanced, `1` float rows, `2` half rows; `SCR4a`).
+/// Returns a list of human-readable mismatches (empty when valid).
+///
+/// # Errors
+/// [`Fatal::Short`]: a short layout record or program key.
+pub fn validate_instancing_keys(entries: &[Entry], layouts: &HashMap<&[u8], &[u8]>) -> Res<Vec<String>> {
+    let mut bad = Vec::new();
+    for entry in entries {
+        for prog in &entry.programs {
+            let want = if prog.instanced {
+                instancing_kind(layouts.get(prog.layout.as_slice()).copied())?
+            } else {
+                0
+            };
+            let got = byte(&prog.key, 0x34, "a planned program key")?;
+            if got != want {
+                bad.push(format!(
+                    "{}: key[0x34]={got} != expected {want} (instanced={})",
+                    String::from_utf8_lossy(&entry.name),
+                    prog.instanced
+                ));
+            }
+        }
+    }
+    Ok(bad)
+}
+
+/// Whether `name` is kept on its BFBC2 donor under `keep_donor` (`SCR6a`).
+///
+/// When `dice_twins` is non-empty, `"glass"` is restricted to hash-identical DICE twin meshes so
+/// BF1943-only glass parts translate instead of staying on a BFBC2 donor.
+#[must_use]
+pub fn is_donor_kept(name: &[u8], keep_donor: &[Vec<u8>], dice_twins: &HashSet<Vec<u8>>) -> bool {
+    let low = lower(name);
+    let leaf = rsplit_last(&low);
+    keep_donor.iter().any(|k| {
+        if !contains(leaf, k) {
+            return false;
+        }
+        if k.as_slice() == b"glass" && !dice_twins.is_empty() {
+            dice_twins.contains(&mesh_of(name))
+        } else {
+            true
+        }
+    })
+}
+
 /// The plan's key of a vertex fetch from stream `s` at `offset`: `STREAM_KEY * s + offset` (stream 0's keys are
 /// its offsets, as before).
 pub const STREAM_KEY: u32 = 0x1_0000;
@@ -1406,11 +1454,10 @@ pub fn plan(w: &ShaderDb<'_>, db: &ShaderDb<'_>, o: &Options, planned: Planned<'
     for e in &db.entries {
         let name: &[u8] = &e.name;
         let low = lower(name);
-        let leaf = rsplit_last(&low);
         if !t.wnames.contains_key(name)
             || !o.filters.iter().any(|f| contains(&low, f))
             || o.exclude.iter().any(|x| contains(&low, x))
-            || o.keep_donor.iter().any(|k| contains(leaf, k))
+            || is_donor_kept(name, &o.keep_donor, &o.dice_twins)
             || o.only.as_ref().is_some_and(|only| !only.contains(name))
             || o.dice_twins.contains(&mesh_of(name))
         {
@@ -2425,5 +2472,84 @@ mod tests {
         assert_eq!(kinds, vec![false, true]);
         db.parts.push(named(&format!("{p1}_lod1/arms/Standard"), b'3'));
         assert!(matches!(soldier_layouts(&db), Err(Fatal::Exit(m)) if m.contains("first- and third-person")));
+    }
+
+    #[test]
+    fn scr4a_instancing_key_validator_checks_float_and_half_rows() {
+        let half_layout = layout(&[(8, 1, 0, 0), (8, 8, 0, 1)], 16);
+        let float_layout = layout(&[(8, 1, 0, 0), (4, 8, 0, 1)], 16);
+        assert_eq!(instancing_kind(Some(&half_layout)).unwrap(), 2);
+        assert_eq!(instancing_kind(Some(&float_layout)).unwrap(), 1);
+
+        let mut layouts: HashMap<&[u8], &[u8]> = HashMap::new();
+        layouts.insert(b"half____________", &half_layout);
+        layouts.insert(b"float___________", &float_layout);
+
+        let mk_prog = |lg: &[u8], instanced: bool, b4: u8| -> Program {
+            let mut key = vec![0u8; 0x3C];
+            key[0x34] = b4;
+            Program {
+                layout: lg.to_vec(),
+                instanced,
+                perm: key[0x30..].to_vec(),
+                template: 0,
+                source: 0,
+                refs: [0; 4],
+                inputs: Vec::new(),
+                src: Vec::new(),
+                rank: 1,
+                by: "layout",
+                kind: 0,
+                strip: false,
+                patch: false,
+                meshless: false,
+                fragment: Ok(vec![0; 16]),
+                key,
+                pid: [0; 16],
+            }
+        };
+        let ok_entry = Entry {
+            name: b"Objects/Undergrowth/Grass_Mesh/grass".to_vec(),
+            guid: vec![0; 16],
+            programs: vec![
+                mk_prog(b"half____________", true, 2),
+                mk_prog(b"float___________", true, 1),
+                mk_prog(b"float___________", false, 0),
+            ],
+            error: None,
+        };
+        assert_eq!(validate_instancing_keys(&[ok_entry], &layouts).unwrap().len(), 0);
+
+        let bad_entry = Entry {
+            name: b"Objects/Undergrowth/Grass_Mesh/grass".to_vec(),
+            guid: vec![0; 16],
+            programs: vec![mk_prog(b"half____________", true, 1)],
+            error: None,
+        };
+        let bad = validate_instancing_keys(&[bad_entry], &layouts).unwrap();
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains("key[0x34]=1 != expected 2"));
+    }
+
+    #[test]
+    fn scr6a_keep_donor_glass_limited_to_hash_identical_dice_twins() {
+        let keep = vec![b"rotor".to_vec(), b"propeller".to_vec(), b"glass".to_vec()];
+        let mut twins = HashSet::new();
+        twins.insert(b"objects/shared/humvee_mesh".to_vec());
+
+        // Hash-identical DICE twin glass stays on donor
+        assert!(is_donor_kept(b"Objects/Shared/Humvee_Mesh/window_glass", &keep, &twins));
+        // BF1943-only glass translates (not kept on donor)
+        assert!(!is_donor_kept(
+            b"Objects/Vehicles/Zero_Mesh/cockpit_glass",
+            &keep,
+            &twins
+        ));
+        // Rotors & propellers remain on donor
+        assert!(is_donor_kept(
+            b"Objects/Vehicles/Zero_Mesh/propeller_blur",
+            &keep,
+            &twins
+        ));
     }
 }
