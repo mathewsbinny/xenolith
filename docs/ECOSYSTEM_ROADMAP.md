@@ -2,18 +2,20 @@
 
 This document defined the target architecture across **Xenolith** (`xenolith`), **Battlefield OPFOR** (`battlefield-opfor`), and a proposed **Frostbite Tool Suite** (`frostbite-tool-suite`, evolving from `bfbc2-tool-suite`, `bf1943-tool-suite`, and `project-opfor-moh` research).
 
-## Status (checked 2026-11-28)
+## Status (checked 2026-11-30)
 
 Parts of this roadmap are done and parts are superseded. What holds today:
 
-| Item | State (2026-11-28) |
+| Item | State (2026-11-30) |
 |---|---|
-| Phase 1.1: `xma` feature in `x360-frostbite` | **Done** (commit e2bd23c): `engines/frostbite/Cargo.toml` has `default = ["xma"]`, and `apps/xenolith` forwards it (`xma = ["dep:x360-xma", "x360-frostbite?/xma"]`). Built with `default-features = false`, a crate links no LGPL code. |
-| Phase 1.2: `engines/frostbite-core` | **First part done (round XM3, 2026-11-28).** The suite's FbRB, DBX (binary, DbxEdit's XML and import), xml-instance and APT / BIGF modules were moved from `bc2-formats` with their tests; xenolith's own FbRB and DBX rewrites were deleted and every caller repointed ([BENCHMARKS.md](BENCHMARKS.md#xm3)). Left: the suite depending on `frostbite-core` by tag instead of its own copy, and the other families XM0 lists as copies (STFS / XISO / PE / Havok / Granny / mesh / audio). |
-| Phase 2: `opfor-cli` on xenolith's MIT crates | **Done.** battlefield-opfor's `crates/opfor-cli/Cargo.toml` depends on `x360-containers` and `x360-frostbite` (`default-features = false`) pinned to rev e2bd23c; it reads FbRB / STFS through them and converts DBX in memory (since XM3: `x360_frostbite::dbx::to_xml` and `dbxedit::reimport`, DbxEdit's XML and import). It still runs `utility/xenolith.exe` for the console ports. |
-| `dinput8.dll` in the battlefield-opfor release | **Being retired** (2026-11-28): battlefield-opfor's host (`OPFOREngine.exe`) replaces the proxy, and a live round is deleting `crates/opfor-dll`. |
-| Section 4: `frostbite-tool-suite` | **Superseded.** The suite stays `bfbc2-tool-suite` (the editor, NavKit, the specification) and is to depend on xenolith by version tag; other Frostbite games (MoH 2010, BF3 / BF4) are a later goal of the suite, not a new repository. The section is kept below as the original proposal. |
-| The shader translator | **Forked** (2026-11-27): the suite's `bc2-shader` has the forward-jump emitter that `x360-xenos-shader` lacks on main; a live round is syncing them, and round XM4 is to move `bc2-shader` into xenolith. |
+| Phase 1.1: `xma` feature in `x360-frostbite` | **Done** (`v0.1.0`+): `engines/frostbite/Cargo.toml` has `default = ["xma"]`, and `apps/xenolith` forwards it (`xma = ["dep:x360-xma", "x360-frostbite?/xma"]`). Built with `default-features = false`, a crate links no LGPL code. |
+| Phase 1.2: `engines/frostbite-core` + `XM3B`/`XM3C` | **Done** (`v0.1.0` / `v0.1.1`): `frostbite-core` holds FbRB, DBX, `EditDbx`, xml-instance, APT/BIGF; `bfbc2-tool-suite`'s `bc2-formats` re-exports all format families (`apt`, `bigf`, `dbx`, `fbrb`, `stfs`, `xiso`, `granny`, `havok`, `pe`, `wave`, `audioframe`, `aimanim`, `meshdata`) from `xenolith` MIT crates (`default-features = false`). |
+| Phase 1.3: `platform/xenolith-ledger` (`XM5`) | **Done** (`v0.2.0`, `7046f4c`): `atomic`, `ledger` (`opfor-ledger/1`), `liveness`, `sha256`, and `stages` live in `xenolith-ledger`; `bc2-gamefs`, `bc2-install`, and `battlefield-opfor`'s `opfor-cli` share it. |
+| Phase 2: `opfor-cli` on xenolith's MIT crates | **Done.** `battlefield-opfor/crates/opfor-cli/Cargo.toml` depends on `x360-containers`, `xenolith-ledger`, and `x360-frostbite` (`default-features = false`) pinned to `v0.2.0` (`rev 7046f4c4`). It still runs `utility/xenolith.exe` across the process boundary for XMA2 audio and shader compilation. |
+| `dinput8.dll` (`opfor-dll`) in `battlefield-opfor` | **Retired** (round `HK1a`, 2026-11-28): `OPFOREngine.exe` replaces the proxy; `crates/opfor-dll` has been deleted. |
+| The shader translator (`XM4`, `SC1b-2`) | **Unified & done** (`v0.1.0`+): `x360-xenos-shader` and `x360-xma` are the single source of truth; `bfbc2-tool-suite`'s `bc2-shader` and `bc2-xma` re-export from `xenolith` (33,927 duplicate lines deleted across `XM3B`/`XM4`/`XM3C`/`XM5`). |
+| OPFOR mod install pipelines (`XM6`/`XM7`) | **User ruling (2026-11-29):** Keep `xenolith` a clean reusable format/asset/shader/ledger toolkit (no OPFOR-specific mod recipes); Onslaught (`XM6`) and BF1943/WW2 (`XM7`) install pipelines live in `battlefield-opfor`. |
+| Section 4: `frostbite-tool-suite` | **Superseded.** The suite stays `bfbc2-tool-suite` (the editor, NavKit, the specification) and depends on `xenolith` by version tag; other Frostbite games (MoH 2010, BF3 / BF4) are a later goal of the suite, not a new repository. The section is kept below as the original proposal. |
 
 The three repositories' current relations, allowed and forbidden dependency edges and versioning rules are kept in
 battlefield-opfor's knowledge base (`docs/architecture/`), which is updated as rounds land.
