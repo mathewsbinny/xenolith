@@ -19,6 +19,7 @@ members = [
     "platform/x360-xma",
     "platform/x360-xenos-shader",
     "platform/x360-xenos-texture",
+    "platform/xenolith-ledger",
     "middleware/havok",
     "middleware/granny",
     "engines/frostbite-core",
@@ -59,6 +60,8 @@ serde_json = "=1.0.151"
 # the shader builder: the merge store (as bfbc2-tool-suite) and d3dcompiler_47 loaded at run time
 bumpalo = "=3.20.3"
 libloading = "=0.8.9"
+# process liveness and host name (xenolith-ledger's lock)
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

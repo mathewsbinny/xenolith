@@ -1,0 +1,19 @@
+[package]
+name = "xenolith-ledger"
+description = "Install ledger (opfor-ledger/1), atomic writes, process liveness, SHA-256, and stage runner (round XM5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[lints]
+workspace = true
