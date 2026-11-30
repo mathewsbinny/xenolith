@@ -385,7 +385,7 @@ fn load_stock_twins(path: &Path) -> HashSet<Vec<u8>> {
 fn bf1943_wake_island_s_donor_ratchet() {
     let projects = PathBuf::from(r"C:\Programming\Projects");
     let xbox_root = env::var("BF1943_XENON_LEVELS").map_or_else(
-        |_| projects.join(r"operation-rising-sun\work\extracted\dist\xenon\levels"),
+        |_| projects.join(r"_data\extracted\bf1943\dist\xenon\levels"),
         PathBuf::from,
     );
     let opfor_levels = env::var("OPFOR_LEVELS").map_or_else(

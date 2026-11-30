@@ -7,41 +7,168 @@
       "weapons": false,
       "max_ms": 180000,
       "dx": {
-        "9": {
-          "entries": 2339,
-          "programs": 29783,
-          "objects": { "translated": 205, "planned": 205 },
-          "strips": { "translated": 8, "planned": 8 },
-          "patches": { "translated": 34, "planned": 34 },
-          "systems": { "translated": 51, "planned": 72 },
-          "matched": { "translated": 45, "planned": 48 },
-          "weapons": { "translated": 0, "planned": 0 },
-          "donor_sampler_states": 44,
-          "failed_entries": []
-        },
         "10": {
           "entries": 2339,
           "programs": 29875,
-          "objects": { "translated": 205, "planned": 205 },
-          "strips": { "translated": 8, "planned": 8 },
-          "patches": { "translated": 34, "planned": 34 },
-          "systems": { "translated": 51, "planned": 72 },
-          "matched": { "translated": 0, "planned": 2 },
-          "weapons": { "translated": 0, "planned": 0 },
+          "objects": {
+            "translated": 205,
+            "planned": 205
+          },
+          "strips": {
+            "translated": 8,
+            "planned": 8
+          },
+          "patches": {
+            "translated": 34,
+            "planned": 34
+          },
+          "systems": {
+            "translated": 51,
+            "planned": 72
+          },
+          "matched": {
+            "translated": 0,
+            "planned": 2
+          },
+          "weapons": {
+            "translated": 0,
+            "planned": 0
+          },
           "donor_sampler_states": 0,
-          "failed_entries": []
+          "failed_entries": [
+            "Objects/Undergrowth/Beach_grass_01_Mesh/terrains/mp_004/undergrowth/shaders/mp04_grass",
+            "Objects/Undergrowth/Fern02_Mesh/terrains/sp_01/undergrowth/shaders/smalleaf",
+            "Shaders/Debug/Black",
+            "Shaders/Debug/Color",
+            "Shaders/WaterLakeOutlet",
+            "Shaders/WaterOcean",
+            "Shaders/WaterRiver",
+            "Systems/Emitter/Shaders/CostColor",
+            "Systems/Emitter/Shaders/Emissive",
+            "Systems/Emitter/Shaders/EmissiveSimple",
+            "Systems/Emitter/Shaders/Nice",
+            "Systems/Emitter/Shaders/NiceEmissive",
+            "Systems/Emitter/Shaders/NiceEmissiveSimple",
+            "Systems/Emitter/Shaders/NiceSimple",
+            "Systems/Emitter/Shaders/Opaque",
+            "Systems/Emitter/Shaders/OpaqueSimple",
+            "Systems/Emitter/Shaders/Overdraw",
+            "Systems/Emitter/Shaders/Simple",
+            "Systems/Emitter/Shaders/ZOcclusion",
+            "Systems/Weather/Shaders/Surface/EnvironmentCubemapMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentHalfResMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentMain",
+            "Terrains/Wake_island_s/Shaders/Wake_Water"
+          ]
         },
         "11": {
           "entries": 2339,
           "programs": 18979,
-          "objects": { "translated": 205, "planned": 205 },
-          "strips": { "translated": 8, "planned": 8 },
-          "patches": { "translated": 34, "planned": 34 },
-          "systems": { "translated": 51, "planned": 72 },
-          "matched": { "translated": 0, "planned": 2 },
-          "weapons": { "translated": 0, "planned": 0 },
+          "objects": {
+            "translated": 205,
+            "planned": 205
+          },
+          "strips": {
+            "translated": 8,
+            "planned": 8
+          },
+          "patches": {
+            "translated": 34,
+            "planned": 34
+          },
+          "systems": {
+            "translated": 51,
+            "planned": 72
+          },
+          "matched": {
+            "translated": 0,
+            "planned": 2
+          },
+          "weapons": {
+            "translated": 0,
+            "planned": 0
+          },
           "donor_sampler_states": 0,
-          "failed_entries": []
+          "failed_entries": [
+            "Objects/Undergrowth/Beach_grass_01_Mesh/terrains/mp_004/undergrowth/shaders/mp04_grass",
+            "Objects/Undergrowth/Fern02_Mesh/terrains/sp_01/undergrowth/shaders/smalleaf",
+            "Shaders/Debug/Black",
+            "Shaders/Debug/Color",
+            "Shaders/WaterLakeOutlet",
+            "Shaders/WaterOcean",
+            "Shaders/WaterRiver",
+            "Systems/Emitter/Shaders/CostColor",
+            "Systems/Emitter/Shaders/Emissive",
+            "Systems/Emitter/Shaders/EmissiveSimple",
+            "Systems/Emitter/Shaders/Nice",
+            "Systems/Emitter/Shaders/NiceEmissive",
+            "Systems/Emitter/Shaders/NiceEmissiveSimple",
+            "Systems/Emitter/Shaders/NiceSimple",
+            "Systems/Emitter/Shaders/Opaque",
+            "Systems/Emitter/Shaders/OpaqueSimple",
+            "Systems/Emitter/Shaders/Overdraw",
+            "Systems/Emitter/Shaders/Simple",
+            "Systems/Emitter/Shaders/ZOcclusion",
+            "Systems/Weather/Shaders/Surface/EnvironmentCubemapMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentHalfResMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentMain",
+            "Terrains/Wake_island_s/Shaders/Wake_Water"
+          ]
+        },
+        "9": {
+          "entries": 2339,
+          "programs": 29783,
+          "objects": {
+            "translated": 205,
+            "planned": 205
+          },
+          "strips": {
+            "translated": 8,
+            "planned": 8
+          },
+          "patches": {
+            "translated": 34,
+            "planned": 34
+          },
+          "systems": {
+            "translated": 51,
+            "planned": 72
+          },
+          "matched": {
+            "translated": 45,
+            "planned": 48
+          },
+          "weapons": {
+            "translated": 0,
+            "planned": 0
+          },
+          "donor_sampler_states": 44,
+          "failed_entries": [
+            "Objects/Beach_Objects/Vegetation/Fill_Tree/Fill_Tree_Mesh/Objects/Vegetation/Shaders/Beech/Frond",
+            "Objects/Undergrowth/Beach_grass_01_Mesh/terrains/mp_004/undergrowth/shaders/mp04_grass",
+            "Objects/Undergrowth/Fern02_Mesh/terrains/sp_01/undergrowth/shaders/smalleaf",
+            "Shaders/Debug/Black",
+            "Shaders/Debug/Color",
+            "Shaders/WaterLakeOutlet",
+            "Shaders/WaterOcean",
+            "Shaders/WaterRiver",
+            "Systems/Emitter/Shaders/CostColor",
+            "Systems/Emitter/Shaders/Emissive",
+            "Systems/Emitter/Shaders/EmissiveSimple",
+            "Systems/Emitter/Shaders/Nice",
+            "Systems/Emitter/Shaders/NiceEmissive",
+            "Systems/Emitter/Shaders/NiceEmissiveSimple",
+            "Systems/Emitter/Shaders/NiceSimple",
+            "Systems/Emitter/Shaders/Opaque",
+            "Systems/Emitter/Shaders/OpaqueSimple",
+            "Systems/Emitter/Shaders/Overdraw",
+            "Systems/Emitter/Shaders/Simple",
+            "Systems/Emitter/Shaders/ZOcclusion",
+            "Systems/Weather/Shaders/Surface/EnvironmentCubemapMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentHalfResMain",
+            "Systems/Weather/Shaders/Surface/EnvironmentMain",
+            "Terrains/Wake_island_s/Shaders/Wake_Water"
+          ]
         }
       }
     }
