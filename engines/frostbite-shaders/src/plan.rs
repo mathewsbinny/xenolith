@@ -146,7 +146,7 @@ pub type Input = (u32, u32, u32, u32);
 
 /// One program of the plan, in the order `translate_db` makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
+#[expect(
     clippy::struct_excessive_bools,
     reason = "four independent facts of a program (instanced, strip, patch, meshless)"
 )]
@@ -178,7 +178,7 @@ pub struct Program {
     /// A terrain patch program.
     pub patch: bool,
     /// A meshless engine entry's program (decal, emitter, sky, water, billboard, UgMask): its blocks' named constants
-    /// are the engine's draw-time values (an emitter's g_* parameters), written by name, not material values.
+    /// are the engine's draw-time values (or checked under `Job::strict` for BF1943 system shaders).
     pub meshless: bool,
     /// The renderer fragment, or why there is none.
     pub fragment: Result<Vec<u8>, Fail>,
@@ -205,6 +205,10 @@ pub struct Entry {
 pub type PlannedParts = HashMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>, bool)>>;
 
 /// `translate_db`'s arguments.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent planning switches (soldier, emitter_vtex_dice, meshless, strict_meshless)"
+)]
 pub struct Options {
     /// The renderer (10 / 11).
     pub dx: u32,
@@ -233,6 +237,13 @@ pub struct Options {
     /// A meshless entry's PC-only layout beside a matched one (the emitter's `EmitterShaderFragmentVTex` layout) is
     /// left to its template's (DICE's) programs instead of BFBC1's program read through the matched layout.
     pub emitter_vtex_dice: bool,
+    /// Plan a meshless entry (no mesh part, no planned part) on its template's own engine layouts that the source's
+    /// programs name too (tree billboards, engine system shaders: SC1b-1 / SC1b-2). Off for OPFOR's WW2 pipeline,
+    /// whose oracle holds those entries on their donors.
+    pub meshless: bool,
+    /// Refuse a meshless entry when the source lacks a program for any of the template's engine layouts (BF1943
+    /// system shaders under `Job::strict`).
+    pub strict_meshless: bool,
 }
 
 /// The parts the install will register (`planned_parts`), asked for once, when an entry has no other layout.
@@ -968,13 +979,49 @@ impl Planner<'_, '_, '_, '_> {
             }
         }
         let mut meshless = false;
-        if part_l.is_empty() && !patch && !strip {
-            // a meshless engine entry (decal, emitter, soot, water, sky, billboard, UgMask): the layouts of its
-            // template's own programs, each with the Xbox program layout it is (template_layouts)
-            for (lg, inst, rec) in self.template_layouts(g, &xl()?)? {
-                set_l(&mut part_l, &lg, inst);
-                part_bf.insert(lg, rec);
-                meshless = true;
+        if part_l.is_empty() && !patch && !strip && self.o.meshless {
+            if self.o.strict_meshless {
+                let Some(&tprogs) = self.t.pg.get(g) else {
+                    fail!(out, Fail::KeyBytes(g.to_vec()))
+                };
+                let xls = xl()?;
+                let mut lost: Vec<String> = Vec::new();
+                for &i in tprogs {
+                    let k = self
+                        .db
+                        .keys
+                        .get(usize::from(i))
+                        .ok_or(Fatal::Short("the program keys"))?;
+                    let lg = slice(k, 0x20..0x30).to_vec();
+                    let sx = swap_guid(&lg);
+                    match (xls.contains(sx.as_slice()), self.t.w_layouts.get(sx.as_slice())) {
+                        (true, Some(rec)) if self.t.layouts.contains_key(lg.as_slice()) => {
+                            set_l(&mut part_l, &lg, byte(k, 0x34, "a program key")? != 0);
+                            part_bf.insert(lg, rec.to_vec());
+                        }
+                        _ => lost.push(crate::shaderdb::merge::hex(&lg)),
+                    }
+                }
+                if !part_l.is_empty() && !lost.is_empty() {
+                    lost.sort();
+                    lost.dedup();
+                    fail!(
+                        out,
+                        Fail::Translate(format!(
+                            "meshless: the source has no program on the engine layout(s) {}",
+                            lost.join(", ")
+                        ))
+                    );
+                }
+                meshless = !part_l.is_empty();
+            } else {
+                // a meshless engine entry (decal, emitter, soot, water, sky, billboard, UgMask): the layouts of its
+                // template's own programs, each with the Xbox program layout it is (template_layouts)
+                for (lg, inst, rec) in self.template_layouts(g, &xl()?)? {
+                    set_l(&mut part_l, &lg, inst);
+                    part_bf.insert(lg, rec);
+                    meshless = true;
+                }
             }
         }
         if part_l.is_empty() {

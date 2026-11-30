@@ -3,7 +3,7 @@
 //! back with a `shaders.dbx` that names them as DICE's PC files do (`<Name>/Dx9_Single`, `Dx10_Single`,
 //! `Dx11_Single` on render paths `ShaderRenderPath_Dx9/10/11`), every console shader database stripped.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -203,6 +203,8 @@ fn build_one(
         soldier: false,
         weapons: false,
         emitter_vtex_dice,
+        twins: HashSet::new(),
+        single_bone: HashSet::new(),
     };
     build::build(&mut inp)
 }
@@ -260,6 +262,7 @@ pub fn failures(s: &Summary) -> Vec<String> {
         ("system", &s.systems),
         ("matched", &s.matched),
         ("weapon", &s.weapons),
+        ("system", &s.systems),
     ] {
         for (e, why) in &r.failed {
             v.push(format!("{what} kept on donor: {e}: {}", one_line(why)));
@@ -451,6 +454,7 @@ pub fn bf1943_level(
     shared: &[PathBuf],
     out: &Path,
     weapons: bool,
+    twins: &HashSet<Vec<u8>>,
     log: &mut dyn FnMut(&str),
 ) -> Res<()> {
     let xa = read(xbox)?;
@@ -472,6 +476,22 @@ pub fn bf1943_level(
     }
     tex.add(&xa);
     drop(xa);
+    // the soldier entries OPFOR's pipeline translated on Dx10 (all ours there): its skinning-kind offers are proven
+    let mut single_bone: HashSet<Vec<u8>> = HashSet::new();
+    if let Some(e) = pa
+        .entries
+        .iter()
+        .find(|e| e.type_name == "Dx10ShaderDatabase" && !is_big_endian(&e.data))
+        && let Ok(d10) = shaderdb::parse(&e.data, 10, false)
+    {
+        let dice = build::dice_entries(&d10);
+        single_bone.extend(
+            d10.entries
+                .iter()
+                .filter(|n| n.name.to_ascii_lowercase().starts_with(b"characters/") && !dice.contains(&*n.name))
+                .map(|n| n.name.to_ascii_lowercase()),
+        );
+    }
     for dx in [9u32, 10, 11] {
         let Some(i) = pa
             .entries
@@ -493,6 +513,8 @@ pub fn bf1943_level(
             soldier: true,
             weapons,
             emitter_vtex_dice: false,
+            twins: twins.clone(),
+            single_bone: single_bone.clone(),
         };
         let (b, s) = build::build_onto(&mut inp)?;
         log(&describe(dx, &s));

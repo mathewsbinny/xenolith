@@ -14,6 +14,19 @@ fn strip_res(p: &str) -> String {
     l.strip_suffix(".res").map(str::to_owned).unwrap_or(l)
 }
 
+/// An entry's mesh (lower): the translator's `mesh_of`, and a soldier's (`<mesh>_Mesh/Characters/...`), which
+/// `mesh_of` cuts at the material's last folder (`SC1a`'s "missing 9": every WW2 soldier mesh set counted as having
+/// no entry though its entries are there).
+#[must_use]
+pub fn entry_mesh(name: &[u8]) -> Vec<u8> {
+    let low = name.to_ascii_lowercase();
+    let at = |p: &[u8]| low.windows(p.len()).position(|x| x == p);
+    match at(b"_mesh/characters/") {
+        Some(k) if at(b"_mesh/objects/").is_none_or(|o| k < o) => low[..k + 5].to_vec(),
+        _ => crate::plan::mesh_of(name),
+    }
+}
+
 fn is_mesh_set(e: &BundleEntry) -> bool {
     matches!(
         e.type_name.as_str(),
@@ -107,10 +120,32 @@ pub type Table = BTreeMap<&'static str, BTreeMap<&'static str, usize>>;
 /// A database that does not read.
 #[allow(clippy::too_many_lines)]
 pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
+    coverage_with(arc, stock, &[])
+}
+
+/// [`coverage`] with more mesh sets counted as the bundle's own: those of a shared bundle the level's databases draw
+/// (`extra`, lower, no `.res`: BF1943's `ww2_common`, which holds 546 mesh sets and no database - SC1b-2).
+///
+/// # Errors
+/// A database that does not read.
+#[allow(clippy::too_many_lines)]
+pub fn coverage_with(
+    arc: &Bundle,
+    stock: &HashSet<String>,
+    extra: &[String],
+) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
-    for e in arc.entries.iter().filter(|e| is_mesh_set(e)) {
-        let m = strip_res(&e.name);
+    let mine: Vec<String> = arc
+        .entries
+        .iter()
+        .filter(|e| is_mesh_set(e))
+        .map(|e| strip_res(&e.name))
+        .chain(extra.iter().cloned())
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect();
+    for m in mine {
         if stock.contains(&m) {
             twins += 1;
         } else {
@@ -146,7 +181,7 @@ pub fn coverage(arc: &Bundle, stock: &HashSet<String>) -> Result<(usize, usize, 
             let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
             let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
             for en in &db.entries {
-                let mut mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                let mut mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
                 if !own.contains_key(&mesh) {
                     // a mesh under levels/ whose shader path starts with another root (the minimap meshes'
                     // Terrains/<T>/Shaders/...): the longest own mesh the entry name starts with
@@ -261,7 +296,7 @@ pub fn inventory(arc: &Bundle) -> Result<Vec<String>, String> {
                 if d == 0 {
                     continue;
                 }
-                let mesh = String::from_utf8_lossy(&crate::plan::mesh_of(&en.name)).into_owned();
+                let mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
                 out.push(format!(
                     "Dx{dx}\t{}\t{coll}\t{}\t{}",
                     if o == 0 { "donor" } else { "mixed" },
@@ -288,6 +323,144 @@ pub fn xbox_entries(arc: &Bundle) -> Vec<String> {
         }
     }
     out
+}
+
+/// `shader-constants` (SC1b-2, the engine contract): for each entry whose name holds `part` (lower) in a bundle's
+/// database of `dx` (0: the Xbox 360 one), each program's pass and kind, then its vertex and pixel shader's constant
+/// table (name, register, count) and, for Xenos code, the float constant registers its ALU instructions read
+/// (`read c..`: literals excluded). One line each.
+///
+/// # Errors
+/// A database that does not read.
+pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>, String> {
+    use x360_xenos_shader::xenos;
+    let mut out = Vec::new();
+    let part = part.to_ascii_lowercase();
+    for e in &arc.entries {
+        let be = is_big_endian(&e.data);
+        let ok = if dx == 0 {
+            e.type_name.contains("ShaderDatabase") && be
+        } else {
+            e.type_name == format!("Dx{dx}ShaderDatabase") && !be
+        };
+        if !ok {
+            continue;
+        }
+        let db = shaderdb::parse(&e.data, if dx == 9 || dx == 0 { 9 } else { 10 }, be).map_err(|x| x.to_string())?;
+        let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+        for en in &db.entries {
+            let name = String::from_utf8_lossy(&en.name).into_owned();
+            if !name.to_ascii_lowercase().contains(&part) {
+                continue;
+            }
+            out.push(format!("== {name}"));
+            for &i in groups.get(en.guid).copied().unwrap_or_default() {
+                let i = usize::from(i);
+                let k = db.keys.get(i).copied().unwrap_or_default();
+                let Ok([v, f, _, _]) = shaderdb::merge::program_refs(&db, i) else {
+                    continue;
+                };
+                for bi in [2usize, 3] {
+                    let Some(&p) = db.programs.get(i) else { break };
+                    let Some(r) = shaderdb::query::program_refs(p, be) else {
+                        break;
+                    };
+                    if let Some(blk) = db.params.get(r[bi] as usize) {
+                        let named: Vec<String> = shaderdb::query::block_constants(blk, be)
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}@c{}={:?}/{}",
+                                    String::from_utf8_lossy(c.name),
+                                    c.register,
+                                    c.values,
+                                    c.components
+                                )
+                            })
+                            .collect();
+                        out.push(format!("    program block {} constants: {}", bi - 1, named.join(" ")));
+                    }
+                }
+                out.push(format!(
+                    "  program {i}: pass {} kind {} instanced {} variant {}",
+                    k.get(0x30).copied().unwrap_or(0),
+                    k.get(0x33).copied().unwrap_or(0),
+                    k.get(0x34).copied().unwrap_or(0),
+                    k.get(0x38).copied().unwrap_or(0)
+                ));
+                for (what, sh, px) in [("vs", db.vs.get(v), false), ("ps", db.ps.get(f), true)] {
+                    let Some(sh) = sh else { continue };
+                    let code = sh.code;
+                    // the binding table: (parameter id, register, index, count) records the engine writes
+                    if let Some(bt) = db.bindings.get(sh.binding as usize) {
+                        let u16_at = |o: usize| -> usize {
+                            bt.get(o..o + 2).map_or(0, |x| {
+                                usize::from(if be {
+                                    u16::from_be_bytes([x[0], x[1]])
+                                } else {
+                                    u16::from_le_bytes([x[0], x[1]])
+                                })
+                            })
+                        };
+                        let (k, first) = (u16_at(0), u16_at(2));
+                        let recs: Vec<String> = (0..k)
+                            .filter_map(|j| bt.get(4 + 4 * j..8 + 4 * j))
+                            .map(|r| format!("id{}@c{}[{}]x{}", r[0], r[1], r[2], r[3]))
+                            .collect();
+                        out.push(format!("    {what} binding first c{first}: {}", recs.join(" ")));
+                    }
+                    // the shader's own block's named constants (what an engine system writes by name)
+                    if let Some(blk) = db.params.get(sh.param as usize) {
+                        let named: Vec<String> = shaderdb::query::block_constants(blk, be)
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "{}@c{}={:?}/{}",
+                                    String::from_utf8_lossy(c.name),
+                                    c.register,
+                                    c.values,
+                                    c.components
+                                )
+                            })
+                            .collect();
+                        out.push(format!("    {what} own block constants: {}", named.join(" ")));
+                    }
+                    if be {
+                        match xenos::parse(code, Some(px)) {
+                            Ok(sh) => {
+                                let ct: Vec<String> = sh
+                                    .constants()
+                                    .iter()
+                                    .map(|c| format!("{}:{:?}@{}x{}", c.name, c.regset, c.reg, c.count))
+                                    .collect();
+                                let lits: std::collections::BTreeSet<i64> = sh.literals.iter().map(|l| l.0).collect();
+                                let mut read = std::collections::BTreeSet::new();
+                                for ins in &sh.instructions {
+                                    if let xenos::InstrKind::Alu(a) = &ins.kind {
+                                        for o in a.vector_operands.iter().chain(&a.scalar_operands) {
+                                            if o.file == xenos::File::Const && !lits.contains(&i64::from(o.index)) {
+                                                read.insert(o.index);
+                                            }
+                                        }
+                                    }
+                                }
+                                out.push(format!("    {what} ctab {} | read c{read:?}", ct.join(" ")));
+                            }
+                            Err(x) => out.push(format!("    {what} xenos error {x}")),
+                        }
+                    } else if dx == 9 {
+                        let body = code.get(1..).unwrap_or_default();
+                        let ct: Vec<String> = crate::pcbuild::consts_dx9(body)
+                            .iter()
+                            .map(|(n, r, c)| format!("{n}@{r}x{c}"))
+                            .collect();
+                        out.push(format!("    {what} ctab {}", ct.join(" ")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

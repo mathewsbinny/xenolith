@@ -18,7 +18,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use rayon::prelude::*;
@@ -203,6 +203,13 @@ pub struct Interface {
     /// Vertex inputs (usage indices) the PC side has no element for (a stream the engine does not feed: BFBC1's
     /// undergrowth stream 2, which DICE's layouts and programs do not have): a fetch of one reads zero.
     pub absent_inputs: Vec<i64>,
+    /// Shader model 3 pixel shaders (SC1b-2b, the Dx9 terrain patches fxc cannot fit in 32 temporaries): a 2D
+    /// fetch inside a branch samples with `tex2Dgrad`, its gradients computed once from the interpolated
+    /// coordinates (`ddx` / `ddy` at the top) and carried through the code's linear arithmetic, so fxc may branch
+    /// over a layer instead of flattening every layer's fetches into one block (it decides: an explicit `[branch]`
+    /// lets it sink the `ddx` into the branch, X4014); a fetch whose coordinate is not linear in the interpolators
+    /// keeps `tex2D`.
+    pub grad_from_base: bool,
 }
 
 impl Interface {
@@ -229,6 +236,7 @@ impl Interface {
             texture_dims: HashMap::new(),
             fetch_override: HashMap::new(),
             absent_inputs: Vec::new(),
+            grad_from_base: false,
         }
     }
 }
@@ -318,6 +326,144 @@ struct Sampler {
     name: String,
 }
 
+/// The longest expression [`Grad`] keeps (a longer one makes the value unknown).
+const GRAD_CAP: usize = 240;
+
+/// [`Interface::grad_from_base`]: a value's screen-space derivative as a linear form over the interpolated
+/// coordinates' components, and its value where it is uniform.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Grad {
+    /// (interpolator usage index, component) -> coefficient (an HLSL expression of uniforms); `None`: not linear.
+    co: Option<BTreeMap<(u32, u8), String>>,
+    /// The value as an expression of uniforms, where it is uniform and known.
+    val: Option<String>,
+}
+
+impl Grad {
+    const fn unknown() -> Self {
+        Self { co: None, val: None }
+    }
+
+    fn uniform(v: Option<String>) -> Self {
+        Self {
+            co: Some(BTreeMap::new()),
+            val: v.filter(|s| s.len() <= GRAD_CAP),
+        }
+    }
+
+    fn of(co: BTreeMap<(u32, u8), String>, val: Option<String>) -> Self {
+        if co.values().any(|c| c.len() > GRAD_CAP) {
+            return Self::unknown();
+        }
+        Self {
+            co: Some(co),
+            val: val.filter(|s| s.len() <= GRAD_CAP),
+        }
+    }
+
+    fn is_uniform(&self) -> bool {
+        self.co.as_ref().is_some_and(BTreeMap::is_empty)
+    }
+
+    fn neg(self) -> Self {
+        Self {
+            co: self
+                .co
+                .map(|m| m.into_iter().map(|(k, c)| (k, format!("(-{c})"))).collect()),
+            val: self.val.map(|v| format!("(-{v})")),
+        }
+    }
+
+    /// A function of a uniform value (uniform again); of a varying one, not linear.
+    fn func(&self, f: &str) -> Self {
+        if self.is_uniform() {
+            Self::uniform(self.val.as_ref().map(|v| format!("{f}({v})")))
+        } else {
+            Self::unknown()
+        }
+    }
+
+    /// A piecewise-constant function (`floor`, `trunc`): no derivative; its value where uniform.
+    fn steps(&self, f: &str) -> Self {
+        Self::uniform(if self.is_uniform() {
+            self.val.as_ref().map(|v| format!("{f}({v})"))
+        } else {
+            None
+        })
+    }
+
+    /// `frac`: the derivative of its argument (the wrap is a step), its value where uniform.
+    fn frac(self) -> Self {
+        let val = self.val.filter(|_| self.co.as_ref().is_some_and(BTreeMap::is_empty));
+        Self {
+            val: val.map(|v| format!("frac({v})")),
+            co: self.co,
+        }
+    }
+
+    fn add(a: &Self, b: &Self, sub: bool) -> Self {
+        let (Some(x), Some(y)) = (&a.co, &b.co) else {
+            return Self::unknown();
+        };
+        let mut m = x.clone();
+        for (k, c) in y {
+            let c = if sub { format!("(-{c})") } else { c.clone() };
+            m.entry(*k).and_modify(|e| *e = format!("({e} + {c})")).or_insert(c);
+        }
+        let op = if sub { '-' } else { '+' };
+        let val = match (&a.val, &b.val) {
+            (Some(p), Some(q)) if m.is_empty() => Some(format!("({p} {op} {q})")),
+            _ => None,
+        };
+        Self::of(m, val)
+    }
+
+    fn mul(a: &Self, b: &Self) -> Self {
+        if a.is_uniform() && b.is_uniform() {
+            return Self::uniform(match (&a.val, &b.val) {
+                (Some(p), Some(q)) => Some(format!("({p} * {q})")),
+                _ => None,
+            });
+        }
+        let (k, v) = if a.is_uniform() {
+            (&a.val, b)
+        } else if b.is_uniform() {
+            (&b.val, a)
+        } else {
+            return Self::unknown();
+        };
+        let (Some(k), Some(m)) = (k, &v.co) else {
+            return Self::unknown();
+        };
+        Self::of(m.iter().map(|(i, c)| (*i, format!("({c} * {k})"))).collect(), None)
+    }
+
+    /// The derivative along x (`dx`) or y of a linear form as HLSL, from the per-component `gx` / `gy` names;
+    /// records the components used.
+    fn derivative(m: &BTreeMap<(u32, u8), String>, dx: bool, used: &mut BTreeSet<(u32, u8)>) -> String {
+        if m.is_empty() {
+            return "0.0".into();
+        }
+        let d = if dx { "gx" } else { "gy" };
+        let terms: Vec<String> = m
+            .iter()
+            .map(|(&(u, c), k)| {
+                used.insert((u, c));
+                format!("{k} * {d}{u}{}", grad_comp(c))
+            })
+            .collect();
+        format!("({})", terms.join(" + "))
+    }
+}
+
+fn grad_comp(c: u8) -> char {
+    ['x', 'y', 'z', 'w'].get(usize::from(c)).copied().unwrap_or('x')
+}
+
+fn comp_index(c: char) -> Option<u8> {
+    "xyzw".find(c).and_then(|i| u8::try_from(i).ok())
+}
+
 struct Emitter<'a> {
     sh: &'a Shader,
     iface: &'a Interface,
@@ -338,6 +484,12 @@ struct Emitter<'a> {
     cube_dir_set: bool,
     need_world: bool,
     cube_given: Option<bool>,
+    /// [`Interface::grad_from_base`]: each temp component's [`Grad`], the previous scalar's, the interpolator
+    /// components whose `ddx` / `ddy` the fetches use.
+    grad: bool,
+    gst: HashMap<(u32, u8), Grad>,
+    gps: Grad,
+    grad_used: BTreeSet<(u32, u8)>,
 }
 
 impl<'a> Emitter<'a> {
@@ -362,7 +514,153 @@ impl<'a> Emitter<'a> {
             cube_dir_set: false,
             need_world: false,
             cube_given: None,
+            grad: iface.grad_from_base && iface.sm3 && sh.is_pixel,
+            gst: HashMap::new(),
+            gps: Grad::uniform(Some("0.0".into())),
+            grad_used: BTreeSet::new(),
         }
+    }
+
+    /// Opens an `if` (`line` ends in `{`).
+    fn open_if(&mut self, line: &str) {
+        self.w(line);
+        self.depth += 1;
+    }
+
+    fn close_if(&mut self) {
+        self.depth -= 1;
+        self.w("}");
+    }
+
+    /// The [`Grad`] of an operand's component `comp` (a swizzle letter).
+    fn g_operand(&self, o: &Operand, comp: char) -> Grad {
+        let Some(ci) = comp_index(comp) else {
+            return Grad::unknown();
+        };
+        if o.rel.is_some() {
+            return Grad::unknown();
+        }
+        let mut g = if o.file == File::Temp {
+            self.gst
+                .get(&(o.index, ci))
+                .cloned()
+                .unwrap_or_else(|| Grad::uniform(Some("0.0".into())))
+        } else {
+            let base = self
+                .cmap
+                .get(&i64::from(o.index))
+                .cloned()
+                .unwrap_or_else(|| "float4(0.0, 0.0, 0.0, 0.0)".into());
+            Grad::uniform(Some(format!("{base}.{comp}")))
+        };
+        if o.abs {
+            g = g.func("abs");
+        }
+        if o.negate {
+            g = g.neg();
+        }
+        g
+    }
+
+    /// The [`Grad`] of component `c` of a vector instruction's result.
+    fn g_vector(&self, ins: &Alu, c: usize) -> Grad {
+        let ops = &ins.vector_operands;
+        let arg = |i: usize| -> Grad {
+            ops.get(i).map_or_else(Grad::unknown, |o| {
+                let ch = o.swizzle().chars().nth(c).unwrap_or('x');
+                self.g_operand(o, ch)
+            })
+        };
+        let same = ops.len() == 2 && ops.first() == ops.get(1);
+        match ins.vector_op() {
+            "add" => Grad::add(&arg(0), &arg(1), false),
+            "mul" => Grad::mul(&arg(0), &arg(1)),
+            "mad" => Grad::add(&Grad::mul(&arg(0), &arg(1)), &arg(2), false),
+            "max" | "min" if same => arg(0),
+            "frc" => arg(0).frac(),
+            "floor" => arg(0).steps("floor"),
+            "trunc" => arg(0).steps("trunc"),
+            _ if (0..ops.len()).all(|i| arg(i).is_uniform()) => Grad::uniform(None),
+            _ => Grad::unknown(),
+        }
+    }
+
+    /// The [`Grad`] of a scalar instruction's result.
+    fn g_scalar(&self, ins: &Alu) -> Grad {
+        let op = ins.scalar_op();
+        let ops = &ins.scalar_operands;
+        let comps = |o: &Operand| o.components.clone().unwrap_or_default();
+        let (a, b, same) = if let [o0, o1] = ops.as_slice() {
+            let (c0, c1) = (comps(o0), comps(o1));
+            let a = self.g_operand(o0, c0.chars().next().unwrap_or('x'));
+            let b = self.g_operand(o1, c1.chars().next().unwrap_or('x'));
+            (a, b, o0 == o1 && c0 == c1)
+        } else if let Some(o) = ops.first() {
+            let cs: Vec<char> = comps(o).chars().collect();
+            let a = self.g_operand(o, cs.first().copied().unwrap_or('x'));
+            let b = cs.get(1).map_or_else(Grad::unknown, |&c1| self.g_operand(o, c1));
+            (a, b, cs.len() == 2 && cs.first() == cs.get(1))
+        } else {
+            return Grad::unknown();
+        };
+        let ps = &self.gps;
+        match op {
+            "retain_prev" => ps.clone(),
+            "adds" | "addsc" => Grad::add(&a, &b, false),
+            "adds_prev" => Grad::add(&a, ps, false),
+            "subs" | "subsc" => Grad::add(&a, &b, true),
+            "subs_prev" => Grad::add(&a, ps, true),
+            "muls" | "mulsc" => Grad::mul(&a, &b),
+            "muls_prev" => Grad::mul(&a, ps),
+            "maxs" | "mins" if same => a,
+            "frcs" => a.frac(),
+            "floors" => a.steps("floor"),
+            "truncs" => a.steps("trunc"),
+            "rcp" | "rcpc" | "rcpf" | "rsq" | "rsqc" | "rsqf" => {
+                a.func(&format!("x{}{}", op.get(..3).unwrap_or(""), op.get(3..).unwrap_or("")))
+            }
+            _ if a.is_uniform() && (b.is_uniform() || ops.len() < 2) => Grad::uniform(None),
+            _ => Grad::unknown(),
+        }
+    }
+
+    /// Records the [`Grad`]s an ALU instruction's destinations take (both computed from the state before it).
+    fn g_alu(&mut self, ins: &Alu) {
+        let vec: Option<Vec<(usize, Grad)>> = (!ins.vector_nop).then(|| {
+            (0..4)
+                .filter(|&c| ins.vector_dest.write.chars().nth(c).is_some_and(|ch| ch != '_'))
+                .map(|c| (c, self.g_vector(ins, c)))
+                .collect()
+        });
+        let sca = (!ins.scalar_nop).then(|| self.g_scalar(ins));
+        let put = |d: &Dest, c: usize, g: Grad, gst: &mut HashMap<(u32, u8), Grad>| {
+            if d.file != File::Temp || d.rel.is_some() {
+                return;
+            }
+            let g = match d.write.chars().nth(c).unwrap_or('_') {
+                '_' => return,
+                '0' => Grad::uniform(Some("0.0".into())),
+                '1' => Grad::uniform(Some("1.0".into())),
+                _ if d.saturate => g.func("saturate"),
+                _ => g,
+            };
+            if let Ok(ci) = u8::try_from(c) {
+                gst.insert((d.index.unwrap_or(0), ci), g);
+            }
+        };
+        let mut gst = std::mem::take(&mut self.gst);
+        if let Some(v) = vec {
+            for (c, g) in v {
+                put(&ins.vector_dest, c, g, &mut gst);
+            }
+        }
+        if let Some(s) = sca {
+            for c in 0..4 {
+                put(&ins.scalar_dest, c, s.clone(), &mut gst);
+            }
+            self.gps = s;
+        }
+        self.gst = gst;
     }
 
     fn w(&mut self, s: impl AsRef<str>) {
@@ -812,6 +1110,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn alu(&mut self, address: u32, ins: &Alu) -> Result<()> {
+        if self.grad {
+            self.g_alu(ins);
+        }
         self.pred_written = false;
         self.pending_a0 = None;
         let k = address;
@@ -980,6 +1281,45 @@ impl<'a> Emitter<'a> {
         if !op.starts_with("tfetch") {
             return Err(terr(format!("fetch op {op}")));
         }
+        // Interface::grad_from_base: a 2D fetch with a computed LOD inside a branch, its coordinate linear in the
+        // interpolators: tex2Dgrad with the gradients carried from the top (the LOD bias scales them)
+        let grad_args: Option<(String, String)> =
+            if self.grad && typ == "Texture2D" && !explicit_lod && !t.unnormalized && self.depth > 1 {
+                let sw: Vec<char> = t.src_swizzle.chars().collect();
+                let form = |k: usize| {
+                    let ci = sw.get(k).and_then(|&ch| comp_index(ch))?;
+                    self.gst
+                        .get(&(ins.src, ci))
+                        .cloned()
+                        .unwrap_or_else(|| Grad::uniform(Some("0.0".into())))
+                        .co
+                };
+                match (form(0), form(1)) {
+                    (Some(u), Some(v)) => {
+                        let scale = if t.lod_bias == 0.0 {
+                            String::new()
+                        } else {
+                            format!(" * {}", hlsl_float(2f64.powf(t.lod_bias)))
+                        };
+                        let mut used = std::mem::take(&mut self.grad_used);
+                        let gx = format!(
+                            "float2({}, {}){scale}",
+                            Grad::derivative(&u, true, &mut used),
+                            Grad::derivative(&v, true, &mut used)
+                        );
+                        let gy = format!(
+                            "float2({}, {}){scale}",
+                            Grad::derivative(&u, false, &mut used),
+                            Grad::derivative(&v, false, &mut used)
+                        );
+                        self.grad_used = used;
+                        Some((gx, gy))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
         let ps = self.ps;
         let sample = |coord: &str| {
             if sm3 {
@@ -1047,7 +1387,10 @@ impl<'a> Emitter<'a> {
             } else {
                 format!("({src} + float2({o0}, {o1}) / {})", tdim("an offset fetch")?)
             };
-            sample(&coord)
+            match &grad_args {
+                Some((gx, gy)) => format!("tex2Dgrad({tex}, ({coord}).xy, {gx}, {gy})"),
+                None => sample(&coord),
+            }
         };
         if let Some(fix) = self.iface.sampler_fix.get(&reg).filter(|f| !f.is_empty()) {
             e = if fix.contains("{}") {
@@ -1062,6 +1405,15 @@ impl<'a> Emitter<'a> {
     }
 
     fn fetch_write(&mut self, ins: &Fetch, val: &str) {
+        if self.grad {
+            // a fetched value (a mask, an indirection page) is constant across a quad's pixels as far as a
+            // coordinate built on it goes: no derivative, value not known
+            for (c, ch) in (0u8..).zip(ins.dst_swizzle.chars()) {
+                if ch != '_' && ch != '?' {
+                    self.gst.insert((ins.dst, c), Grad::uniform(None));
+                }
+            }
+        }
         let target = self.reg(ins.dst);
         for (c, ch) in "xyzw".chars().zip(ins.dst_swizzle.chars()) {
             match ch {
@@ -1080,16 +1432,14 @@ impl<'a> Emitter<'a> {
         };
         let pred = predicated && self.block_pred != Some(cond);
         if pred {
-            self.w(format!("if (p0 == {}) {{", py_true(cond)));
-            self.depth += 1;
+            self.open_if(&format!("if (p0 == {}) {{", py_true(cond)));
         }
         match &ins.kind {
             InstrKind::Alu(a) => self.alu(ins.address, a)?,
             InstrKind::Fetch(f) => self.fetch(ins.address, f)?,
         }
         if pred {
-            self.depth -= 1;
-            self.w("}");
+            self.close_if();
         }
         Ok(())
     }
@@ -1108,8 +1458,7 @@ impl<'a> Emitter<'a> {
                     };
                     let pred_block = op.starts_with("cond_exec_pred");
                     if pred_block {
-                        self.w(format!("if (p0 == {}) {{", py_true(condition)));
-                        self.depth += 1;
+                        self.open_if(&format!("if (p0 == {}) {{", py_true(condition)));
                         self.block_pred = Some(condition);
                     } else {
                         self.block_pred = None;
@@ -1120,8 +1469,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     if pred_block {
-                        self.depth -= 1;
-                        self.w("}");
+                        self.close_if();
                     }
                     self.block_pred = None;
                     if is_end && i != lst.len() - 1 && lst.iter().skip(i + 1).any(|c| c.op() != "alloc") {
@@ -1150,11 +1498,9 @@ impl<'a> Emitter<'a> {
                         Some(t) if t > i && t <= end => t,
                         _ => return Err(terr(format!("jump to cf {address} is not a nested forward jump"))),
                     };
-                    self.w(format!("if ({cond}) {{"));
-                    self.depth += 1;
+                    self.open_if(&format!("if ({cond}) {{"));
                     self.cfs(lst, i + 1, t)?;
-                    self.depth -= 1;
-                    self.w("}");
+                    self.close_if();
                     i = t;
                 }
                 _ => return Err(terr(format!("control flow {op} is not supported"))),
@@ -1277,6 +1623,19 @@ impl<'a> Emitter<'a> {
                 .any(|i| matches!(&i.kind, InstrKind::Alu(a) if a.vector_op() == "cube" && !a.vector_nop))
         });
         self.constants()?;
+        if self.grad {
+            for it in &sh.header.interpolators {
+                for c in 0..4u8 {
+                    let form = BTreeMap::from([((it.usage_index, c), "1.0".to_owned())]);
+                    self.gst.insert((it.reg, c), Grad::of(form, None));
+                }
+            }
+            if sh.header.sc_output_screen_xy() {
+                for c in 0..4u8 {
+                    self.gst.insert((sh.header.param_gen_pos(), c), Grad::unknown());
+                }
+            }
+        }
         if !self.ps {
             for el in &sh.header.vertex_elements {
                 if el.usage != "TEXCOORD" {
@@ -1391,6 +1750,13 @@ impl<'a> Emitter<'a> {
                 }
                 out.push(format!("    r{} = i.t{};", it.reg, it.usage_index));
             }
+            // Interface::grad_from_base: the interpolated coordinates' gradients, once, in uniform control flow
+            for &(u, c) in &self.grad_used {
+                let ch = grad_comp(c);
+                out.push(format!(
+                    "    float gx{u}{ch} = ddx(i.t{u}.{ch}); float gy{u}{ch} = ddy(i.t{u}.{ch});"
+                ));
+            }
             if h.sc_output_screen_xy() {
                 let n = h.param_gen_pos();
                 if iface.sm3 {
@@ -1487,6 +1853,26 @@ pub fn sm3_helpers() -> String {
         "float xmul1(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }",
         "float xmul1(float a, float b) { return a * b; }",
     );
+    // ps_3_0 / vs_3_0 allow no infinite literal (X4579): fxc folds a reciprocal of a constant 0 (BF1943's terrain
+    // patches: an unused layer's scale) into one. Xenos gives +-inf there; the largest float stands in, as the
+    // translator writes every infinite constant (`hlsl_float`) - SC1b-2
+    h = h.replace(
+        "float xrcp(float a) { return a == 1.0 ? 1.0 : 1.0 / a; }",
+        "float xrcp(float a) { return a == 1.0 ? 1.0 : (a == 0.0 ? 3.402823466e+38 : 1.0 / a); }",
+    );
+    h = h.replace(
+        "float xrsq(float a) { return a == 1.0 ? 1.0 : rsqrt(a); }",
+        "float xrsq(float a) { return a == 1.0 ? 1.0 : (a == 0.0 ? 3.402823466e+38 : rsqrt(a)); }",
+    );
+    // the flushing forms still give 0 for 0 (rcpf / rsqf: inf -> 0)
+    h = h.replace(
+        "float xrcpf(float a) { float t = xrcp(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+        "float xrcpf(float a) { float t = a == 0.0 ? 0.0 : xrcp(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+    );
+    h = h.replace(
+        "float xrsqf(float a) { float t = xrsq(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+        "float xrsqf(float a) { float t = a == 0.0 ? 0.0 : xrsq(a); return isinf(t) ? (t < 0.0 ? -0.0 : 0.0) : t; }",
+    );
     h.push_str(
         "\nfloat3 xsizeLod(float3 whn, float lod) { float m = clamp(floor(lod + 0.5), 0.0, whn.z - 1.0); \
          return float3(max(float2(1.0, 1.0), floor(whn.xy / exp2(m))), m); }",
@@ -1519,4 +1905,31 @@ pub fn translate_given(sh: &Shader, iface: &Interface, cube_dir_set: bool) -> Re
 #[must_use]
 pub fn translate_all(items: &[(&Shader, &Interface)]) -> Vec<Result<String>> {
     items.par_iter().map(|(sh, iface)| translate(sh, iface)).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
+mod tests {
+    use super::*;
+
+    fn base(u: u32, c: u8) -> Grad {
+        Grad::of(BTreeMap::from([((u, c), "1.0".to_owned())]), None)
+    }
+
+    #[test]
+    fn grad_carries_linear_arithmetic() {
+        let k = Grad::uniform(Some("lit1.x".into()));
+        // (t5.x * k + t5.x) - frac keeps the derivative, floor drops it
+        let a = Grad::add(&Grad::mul(&base(5, 0), &k), &base(5, 0), false).frac();
+        let m = a.co.clone().unwrap();
+        assert_eq!(m.get(&(5, 0)).map(String::as_str), Some("((1.0 * lit1.x) + 1.0)"));
+        assert!(base(5, 0).steps("floor").is_uniform());
+        // a product of two varying values is not linear; a fetched (piecewise-constant, unknown) factor neither
+        assert_eq!(Grad::mul(&base(5, 0), &base(5, 1)).co, None);
+        assert_eq!(Grad::mul(&base(5, 0), &Grad::uniform(None)).co, None);
+        let mut used = BTreeSet::new();
+        assert_eq!(Grad::derivative(&m, true, &mut used), "(((1.0 * lit1.x) + 1.0) * gx5x)");
+        assert!(used.contains(&(5, 0)));
+        assert_eq!(Grad::derivative(&BTreeMap::new(), false, &mut used), "0.0");
+    }
 }

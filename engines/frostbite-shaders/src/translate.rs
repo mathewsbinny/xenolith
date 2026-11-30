@@ -148,6 +148,10 @@ pub struct Job {
     pub soldier: bool,
     /// Emitters: DICE's `EmitterShaderFragmentVTex` programs kept (`plan::Options::emitter_vtex_dice`).
     pub emitter_vtex_dice: bool,
+    /// Refuse a program that reads a constant neither BF1943's blocks give a value nor the PC engine writes by name
+    /// (the engine system shaders: emitters, weather, decals, soot, water, undergrowth masks - SC1b-2). Such a
+    /// constant would read 0 on PC; the entry keeps its donor and the names are reported (an engine contract).
+    pub strict: bool,
 }
 
 /// What a translation did.
@@ -211,7 +215,8 @@ fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2], al
         for b in blocks {
             for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
                 let n = latin(c.name);
-                if all || pc::ENGINE_NAMED.contains(&n.as_str()) {
+                let system = pc::ENGINE_NAMED_SYSTEMS.contains(&n.as_str()) && c.values.iter().all(|&v| v == 0.0);
+                if all || pc::ENGINE_NAMED.contains(&n.as_str()) || system {
                     named.entry(i64::from(c.register)).or_insert_with(|| n.clone());
                     info.entry(n).or_insert((c.components, c.values));
                 }
@@ -228,45 +233,16 @@ fn engine_textures(w: &ShaderDb<'_>, b: usize) -> Vec<(String, u16)> {
         .collect()
 }
 
-/// SM3's sampler registers for a pixel shader: the textures' and engine textures' Xenos registers its code fetches
-/// (`dropped` left out: a Dx9 patch's normal maps past its first) kept where below 16, the others moved to free
-/// registers below 16 (`None` when more than 16 are fetched). Only fetched samplers count: fxc binds no other, and
-/// a 17th constant-table sampler no fetch reads pushed the fetched ones past s15 (CT1's X4509).
-fn sm3_registers(
-    ps: &xenos::Shader,
-    texl: &[(u8, u8, Vec<u8>)],
-    dropped: &BTreeSet<i64>,
-) -> Option<BTreeMap<i64, i64>> {
-    let fetched = fetched_samplers(ps);
-    let live = |r: i64| fetched.contains(&r) && !dropped.contains(&r);
-    let mut regs: BTreeSet<i64> = ps
-        .constants()
-        .iter()
-        .filter(|c| c.regset.is("sampler"))
-        .map(|c| i64::from(c.reg))
-        .filter(|&r| live(r))
-        .collect();
-    regs.extend(texl.iter().map(|t| i64::from(t.0)).filter(|&r| live(r)));
-    if regs.len() > 16 {
-        return None;
-    }
-    let mut free: Vec<i64> = (0..16).filter(|r| !regs.contains(r)).collect();
-    free.reverse();
-    let mut m = BTreeMap::new();
-    for r in regs {
-        let to = if r < 16 { r } else { free.pop()? };
-        m.insert(r, to);
-    }
-    Some(m)
-}
-
-/// The texture fetch constants a shader's code samples (`tfetch` / `getWeights`; not `setTexLOD`).
-fn fetched_samplers(ps: &xenos::Shader) -> BTreeSet<i64> {
-    ps.instructions
+/// The sampler registers a shader's code really fetches from (its texture fetches with a destination; `setTexLOD`
+/// only sets the LOD). fxc binds only these, so only these count against shader model 3's 16 samplers (SC1b-2:
+/// CT1's X4509 - every constant-table sampler was counted, so a shader fetching 16 or fewer kept its s16+ registers).
+#[must_use]
+pub fn fetched_samplers(sh: &xenos::Shader) -> BTreeSet<i64> {
+    sh.instructions
         .iter()
         .filter_map(|i| match &i.kind {
             xenos::InstrKind::Fetch(f) => match &f.kind {
-                xenos::FetchKind::Texture(t) if f.op != "setTexLOD" => Some(i64::from(t.const_index)),
+                xenos::FetchKind::Texture(t) if t.has_dest && f.op != "setTexLOD" => Some(i64::from(t.const_index)),
                 _ => None,
             },
             xenos::InstrKind::Alu(_) => None,
@@ -274,34 +250,9 @@ fn fetched_samplers(ps: &xenos::Shader) -> BTreeSet<i64> {
         .collect()
 }
 
-/// DICE's Dx9 patch rule (`dice_dx9_cut.json`: 83 of 83 textures DICE's Dx9 patches leave out of their Dx10 twins are
-/// normal maps; never a colour, detail or mask layer; at most one normal map): a patch pixel shader's normal-map
-/// samplers past its first, `(register, the texture's HLSL name)`.
-fn dx9_patch_dropped(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Vec<(i64, String)> {
-    let fetched = fetched_samplers(ps);
-    let mut normals: Vec<i64> = texl
-        .iter()
-        .filter(|(r, _, n)| fetched.contains(&i64::from(*r)) && is_normal_map(n))
-        .map(|(r, _, _)| i64::from(*r))
-        .collect();
-    normals.sort_unstable();
-    normals.dedup();
-    normals
-        .into_iter()
-        .skip(1)
-        .filter_map(|r| {
-            ps.constants()
-                .iter()
-                .find(|c| c.regset.is("sampler") && i64::from(c.reg) == r)
-                .map(|c| {
-                    (
-                        r,
-                        format!("texture_{}", c.name.strip_prefix("sampler_").unwrap_or(&c.name)),
-                    )
-                })
-        })
-        .collect()
-}
+/// A flat tangent-space normal in every encoding a normal map is read with (`.xyz * 2 - 1`, DXN `.xy`, `DXT5nm`
+/// `.wy`): what a layer whose normal map is cut reads instead.
+pub const FLAT_NORMAL: &str = "float4(0.5, 0.5, 1.0, 0.5)";
 
 /// A normal map by its texture name (`..._N`, `..._n`, `..._nrm`, `..._normal`: BFBC1's and DICE's naming).
 fn is_normal_map(name: &[u8]) -> bool {
@@ -310,9 +261,103 @@ fn is_normal_map(name: &[u8]) -> bool {
     leaf.ends_with(b"_n") || leaf.ends_with(b"_nrm") || leaf.ends_with(b"_normal")
 }
 
-/// A Dx9 program's textures and sampler records moved to its SM3 registers.
-fn sm3_remap(texl: &mut [(u8, u8, Vec<u8>)], recs: &mut [u8], m: &BTreeMap<i64, i64>) {
-    let to = |r: u8| m.get(&i64::from(r)).map_or(r, |&x| x as u8);
+/// What [`sm3_registers`] decided for a Dx9 pixel shader.
+#[derive(Debug, Default, Clone)]
+pub struct Sm3Fit {
+    /// Xenos sampler register -> SM3 register (every constant-table sampler, fetched ones first below 16).
+    pub map: BTreeMap<i64, i64>,
+    /// Normal-map textures cut the way DICE's Dx9 patches have them (one normal map): texture variable -> the flat
+    /// value its fetches read instead.
+    pub cut: HashMap<String, String>,
+    /// The Xenos registers of the cut textures (their bindings dropped).
+    pub cut_regs: BTreeSet<i64>,
+}
+
+/// SM3's sampler registers for a pixel shader. Only the samplers its code fetches count (fxc binds only those); they
+/// keep their Xenos register where below 16, the others move to free registers below 16. Past 16 fetched samplers
+/// (CT1 X4510: a 6-7 layer BF1943 / BFBC1 terrain patch blends up to 11 layer textures and 6 normal maps; Xenos has
+/// 32 fetch slots, `ps_3_0` 16) the patch is cut as DICE's own Dx9 patches are: one normal map (DICE's PC patch
+/// programs bind at most 9 textures and 1 normal map, SC1 audit of `mp_012gr`; the SC1b-2 audit found DICE's Dx10 and
+/// Dx9 patches of `mp_012gr` name the same textures, so the one normal map is DICE's rule, kept on every renderer):
+/// the first normal map (lowest register) kept, the others read [`FLAT_NORMAL`]. Unfetched constant-table samplers
+/// take the registers left (declarations only: fxc drops them). `Err` when even the cut needs more than 16.
+///
+/// # Errors
+/// More than 16 samplers fetched after the cut.
+pub fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Res<Sm3Fit> {
+    let declared: BTreeMap<i64, String> = ps
+        .constants()
+        .iter()
+        .filter(|c| c.regset.is("sampler"))
+        .map(|c| (i64::from(c.reg), c.name.clone()))
+        .collect();
+    let mut fetched = fetched_samplers(ps);
+    let mut fit = Sm3Fit::default();
+    if fetched.len() > 16 {
+        let mut normals: Vec<i64> = texl
+            .iter()
+            .filter(|t| is_normal_map(&t.2) && fetched.contains(&i64::from(t.0)))
+            .map(|t| i64::from(t.0))
+            .collect();
+        normals.sort_unstable();
+        normals.dedup();
+        for r in normals.into_iter().skip(1) {
+            if let Some(n) = declared.get(&r) {
+                let tex = format!("texture_{}", n.strip_prefix("sampler_").unwrap_or(n));
+                fit.cut.insert(tex, FLAT_NORMAL.to_owned());
+                fit.cut_regs.insert(r);
+                fetched.remove(&r);
+            }
+        }
+        if fetched.len() > 16 {
+            return Err(format!(
+                "CompileError: ps_3_0: {} samplers fetched after DICE's Dx9 layer cut (one normal map); ps_3_0 has 16",
+                fetched.len()
+            ));
+        }
+    }
+    let mut free: Vec<i64> = (0..16).filter(|r| !fetched.contains(r)).collect();
+    free.reverse();
+    for &r in &fetched {
+        let to = if r < 16 {
+            r
+        } else {
+            free.pop().ok_or("CompileError: ps_3_0: no free sampler register")?
+        };
+        fit.map.insert(r, to);
+    }
+    // the texture list's other registers and the unfetched declarations: free registers, else s15 (never fetched
+    // there, so fxc drops them before binding)
+    let rest: BTreeSet<i64> = declared
+        .keys()
+        .copied()
+        .chain(texl.iter().map(|t| i64::from(t.0)))
+        .filter(|r| !fetched.contains(r))
+        .collect();
+    for r in rest {
+        let to = if r < 16 && !fit.map.values().any(|&v| v == r) && !fetched.contains(&r) {
+            free.retain(|&f| f != r);
+            r
+        } else {
+            free.pop().unwrap_or(15)
+        };
+        fit.map.insert(r, to);
+    }
+    Ok(fit)
+}
+
+/// A Dx9 program's textures and sampler records moved to its SM3 registers; the cut textures' bindings dropped.
+fn sm3_remap(texl: &mut Vec<(u8, u8, Vec<u8>)>, recs: &mut Vec<u8>, fit: &Sm3Fit) {
+    let cut = |r: u8| fit.cut_regs.contains(&i64::from(r));
+    texl.retain(|t| !cut(t.0));
+    let mut kept = Vec::with_capacity(recs.len());
+    for r in recs.chunks(8) {
+        if r.len() == 8 && !cut(r[0]) {
+            kept.extend_from_slice(r);
+        }
+    }
+    *recs = kept;
+    let to = |r: u8| fit.map.get(&i64::from(r)).map_or(r, |&x| u8::try_from(x).unwrap_or(r));
     for t in texl.iter_mut() {
         t.0 = to(t.0);
     }
@@ -323,6 +368,7 @@ fn sm3_remap(texl: &mut [(u8, u8, Vec<u8>)], recs: &mut [u8], m: &BTreeMap<i64, 
 
 /// One program's translation inputs, shared by programs of the same key.
 #[derive(Clone)]
+#[expect(clippy::struct_excessive_bools, reason = "a work item's independent switches")]
 struct Work {
     vs: hlsl::Interface,
     ps: hlsl::Interface,
@@ -332,6 +378,7 @@ struct Work {
     strip: bool,
     cutout: Option<f64>,
     dx9_patch: bool,
+    strict: bool,
 }
 
 /// A compiled program's code and what was read back from it.
@@ -393,6 +440,29 @@ fn pc_strip_position(v: &str) -> Res<String> {
     ))
 }
 
+/// The constants a translated shader reads at 0 because nothing gives them a value: the translator's
+/// `// material constant <name>: no value given, 0` names whose `m_<name>_<k>` is used past its declaration.
+fn unvalued_reads(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for l in src.lines() {
+        let Some(rest) = l.trim().strip_prefix("// material constant ") else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(": no value given, 0") else {
+            continue;
+        };
+        let pre = format!("m_{name}_");
+        let uses = src
+            .lines()
+            .filter(|x| x.contains(&pre) && !x.trim_start().starts_with("static const float4"))
+            .count();
+        if uses > 0 {
+            out.insert(name.to_owned());
+        }
+    }
+    out
+}
+
 /// The HLSL of a work item: translated, the PC position contract and alpha test added, packed for SM3.
 fn sources(
     w: &ShaderDb<'_>,
@@ -409,11 +479,24 @@ fn sources(
     };
     let mut v = hlsl::translate(tree(false, it.bvs)?, &it.vs).map_err(|e| format!("TranslateError: {e}"))?;
     let mut p = hlsl::translate(tree(true, it.bps)?, &it.ps).map_err(|e| format!("TranslateError: {e}"))?;
+    if it.strict {
+        let mut miss = unvalued_reads(&v);
+        miss.extend(unvalued_reads(&p));
+        if !miss.is_empty() {
+            return Err(format!(
+                "EngineContract: reads constants BF1943's blocks give no value and the PC engine does not write by name: {}",
+                miss.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
     if it.dx9_patch {
         v = dx9::patch_position(&v)?;
     } else if it.patch {
         v = pc_patch_position(&v)?;
-    } else if it.strip {
+    } else if it.strip && v.contains("heightmapDecalOffsetY") {
+        // the strips' decal offset (DICE's PC strip contract); a system drawn on the strip layout whose source
+        // never offsets (Systems/Terrain/Surface/DynamicDecalMask: DICE's PC block names no decal offset either,
+        // its VS places the mask quad from posScaleAndOffsetXZ / z) keeps its own position (SC1b-2b)
         v = pc_strip_position(&v)?;
     }
     if let Some(c) = it.cutout {
@@ -457,16 +540,40 @@ fn compile_once(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
         Ok(c) => Ok(c),
         Err(e) if dx9 && e.0.contains("X4505") => {
             // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
-            // SC1b-1: then the lower optimisation levels, which schedule fetches less eagerly (each the same code,
-            // only its register allocation differs)
+            // SC1b-1 / SC1b-2: then the lower optimisation levels, which schedule fetches less eagerly (each the same
+            // code, only its register allocation differs)
             d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3 | d3dc::PREFER_FLOW_CONTROL)
                 .or_else(|_| d3dc::compile(src, profile, d3dc::PREFER_FLOW_CONTROL))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL2))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL1))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL0))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL0 | d3dc::PREFER_FLOW_CONTROL))
                 .map_err(|e| format!("CompileError: {e}"))
         }
         Err(e) => Err(format!("CompileError: {e}")),
+    }
+}
+
+/// A work item's sources compiled; a Dx9 pixel shader fxc cannot fit in shader model 3's temporaries (X4505,
+/// after every retry) is translated again with its branch fetches on gradients carried from the interpolated
+/// coordinates (`hlsl::Interface::grad_from_base`, SC1b-2b), so its layer branches are real branches - no layer,
+/// normal map or LOD given up. Every shader that compiled as it was keeps its translation byte for byte.
+fn build_work(
+    dx: u32,
+    w: &ShaderDb<'_>,
+    it: &Work,
+    trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
+    (named, etex, vse): (&BTreeMap<String, (u8, [f32; 4])>, &BTreeSet<String>, &BTreeSet<String>),
+) -> Res<Compiled> {
+    let (v, p) = sources(w, it, trees)?;
+    match compile_work(dx, &v, &p, named, etex, vse) {
+        Err(e) if dx == 9 && e.contains("X4505") => {
+            let mut g = it.clone();
+            g.ps.grad_from_base = true;
+            let (v, p) = sources(w, &g, trees)?;
+            compile_work(dx, &v, &p, named, etex, vse)
+        }
+        r => r,
     }
 }
 
@@ -703,6 +810,8 @@ pub fn translate_db<'a>(
         terrain_fragments: (pf.as_bytes().to_vec(), sf.as_bytes().to_vec()),
         soldier: job.soldier,
         emitter_vtex_dice: job.emitter_vtex_dice,
+        meshless: true,
+        strict_meshless: job.strict,
     };
     let mut none = || Ok(HashMap::new());
     let todo = plan::plan(w, db, &opts, &mut none).map_err(|e| format!("plan: {e}"))?;
@@ -730,9 +839,10 @@ pub fn translate_db<'a>(
         let mut list = Vec::new();
         let mut err: Option<String> = None;
         for p in &e.programs {
-            match plan_program(w, db, dx, p, tex, &trees, &cutout_cache) {
-                Ok((work, named, etex, vs_engine, mut mk)) => {
-                    let k = work_key(&work, &mk);
+            match plan_program(w, db, dx, p, tex, &trees, &cutout_cache, job.strict) {
+                Ok((mut work, named, etex, vs_engine, mut mk)) => {
+                    work.strict = job.strict || p.meshless;
+                    let k = work_key(&work, &mk) + if work.strict { "|strict" } else { "" };
                     let wi = *work_ix.entry(k).or_insert_with(|| {
                         works.push(work);
                         ctx.push((named, etex, vs_engine));
@@ -767,10 +877,7 @@ pub fn translate_db<'a>(
     let built: Vec<Res<Compiled>> = works
         .par_iter()
         .zip(ctx.par_iter())
-        .map(|(it, (named, etex, vse))| {
-            let (v, p) = sources(w, it, &trees)?;
-            compile_work(dx, &v, &p, named, etex, vse)
-        })
+        .map(|(it, (named, etex, vse))| build_work(dx, w, it, &trees, (named, etex, vse)))
         .collect();
 
     let empty_block = db
@@ -862,6 +969,10 @@ fn work_key(it: &Work, mk: &Make<'_>) -> String {
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_lines)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal program planner taking translation context"
+)]
 fn plan_program<'p>(
     w: &ShaderDb<'_>,
     db: &ShaderDb<'_>,
@@ -870,6 +981,7 @@ fn plan_program<'p>(
     tex: &dyn Textures,
     trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
     cutout_cache: &std::cell::RefCell<HashMap<usize, bool>>,
+    strict: bool,
 ) -> Res<(
     Work,
     BTreeMap<String, (u8, [f32; 4])>,
@@ -925,6 +1037,11 @@ fn plan_program<'p>(
     if state.0 & 0x10 != 0 && state.0 & 1 == 0 {
         let r = f64::from(state.1 & 0xff) / 255.0;
         cutout = Some(if r > 0.0 { r } else { 0.5 });
+    } else if state.0 & 0x20 != 0 && state.0 & 1 == 0 {
+        // alpha to coverage (state bit 0x20): the PC renderers test it at the half (RQ-DX9's d3d9 reference 127;
+        // DICE's Dx10 / 11 shaders discard at 0.5) - DICE's Dx9 shaders carry no discard, so the template's code
+        // alone left a Dx9 translation opaque (SC1b-2b: Fill_Tree's leaf cards)
+        cutout = Some(0.5);
     } else {
         let tps = refs(db, p.template)?[1];
         let d = *cutout_cache
@@ -937,8 +1054,12 @@ fn plan_program<'p>(
     }
     let wvs = w.vs.get(bvs).ok_or("IndexError: Xbox VS past its section")?;
     let wps = w.ps.get(bps).ok_or("IndexError: Xbox PS past its section")?;
-    let (named_vs, named_ps, named_info) =
-        named_maps(w, [wvs.param as usize, bb1], [wps.param as usize, bb2], p.meshless);
+    let (named_vs, named_ps, named_info) = named_maps(
+        w,
+        [wvs.param as usize, bb1],
+        [wps.param as usize, bb2],
+        p.meshless && !strict,
+    );
     let engine: BTreeSet<String> = engine_textures(w, bb2)
         .into_iter()
         .map(|(n, _)| n)
@@ -1012,12 +1133,11 @@ fn plan_program<'p>(
     ps_if.pc_shadow_atlas = true;
     ps_if.sampler_registers = samp_map.clone().into_iter().collect();
     let mut texl = texl;
-    if sm3
-        && let Some(Ok(pst)) = trees.get(&(true, bps))
-        && let Some(m) = sm3_registers(pst, &texl, &BTreeSet::new())
-    {
-        ps_if.sampler_registers = m.clone().into_iter().collect();
-        sm3_remap(&mut texl, &mut samp_recs, &m);
+    if sm3 && let Some(Ok(pst)) = trees.get(&(true, bps)) {
+        let fit = sm3_registers(pst, &texl)?;
+        ps_if.sampler_registers = fit.map.clone().into_iter().collect();
+        ps_if.fetch_override.extend(fit.cut.clone());
+        sm3_remap(&mut texl, &mut samp_recs, &fit);
     }
     ps_if.named_vs = named_vs;
     ps_if.named_ps = named_ps;
@@ -1050,6 +1170,7 @@ fn plan_program<'p>(
         strip: p.strip,
         cutout,
         dx9_patch: false,
+        strict: false,
     };
     let mk = Make {
         template: p.template,
@@ -1393,23 +1514,18 @@ pub fn translate_dx9_patches<'a>(
             iface.named_ps = named_ps;
             iface.sm3 = true;
             let mut texl = texl;
-            // DICE's Dx9 patches keep one normal map: the others read flat (tangent-space up, either encoding)
-            let dropped: Vec<(i64, String)> = match trees.get(&(true, bps)) {
-                Some(Ok(pst)) => dx9_patch_dropped(pst, &texl),
-                _ => Vec::new(),
-            };
-            for (_, tn) in &dropped {
-                iface
-                    .fetch_override
-                    .insert(tn.clone(), "float4(0.5, 0.5, 1.0, 0.5)".into());
-            }
-            let dropped_regs: BTreeSet<i64> = dropped.iter().map(|d| d.0).collect();
-            texl.retain(|t| !dropped_regs.contains(&i64::from(t.0)));
-            if let Some(Ok(pst)) = trees.get(&(true, bps))
-                && let Some(m) = sm3_registers(pst, &texl, &dropped_regs)
-            {
-                iface.sampler_registers = m.clone().into_iter().collect();
-                sm3_remap(&mut texl, &mut samp_recs, &m);
+            if let Some(Ok(pst)) = trees.get(&(true, bps)) {
+                match sm3_registers(pst, &texl) {
+                    Ok(fit) => {
+                        iface.sampler_registers = fit.map.clone().into_iter().collect();
+                        iface.fetch_override.extend(fit.cut.clone());
+                        sm3_remap(&mut texl, &mut samp_recs, &fit);
+                    }
+                    Err(e) => {
+                        err = Some(e);
+                        break;
+                    }
+                }
             }
             let mut viface = iface.clone();
             // the patch VS's height-map fetch constant -> its sampler register (as the object path's vs_fetch)
@@ -1455,6 +1571,7 @@ pub fn translate_dx9_patches<'a>(
                 strip: false,
                 cutout: None,
                 dx9_patch: true,
+                strict: false,
             };
             let mk = Make {
                 template: ti,
@@ -1491,10 +1608,7 @@ pub fn translate_dx9_patches<'a>(
     let built: Vec<Res<Compiled>> = works
         .par_iter()
         .zip(ctx.par_iter())
-        .map(|(it, (named, etex, vse))| {
-            let (v, p) = sources(w, it, &trees)?;
-            compile_work(9, &v, &p, named, etex, vse)
-        })
+        .map(|(it, (named, etex, vse))| build_work(9, w, it, &trees, (named, etex, vse)))
         .collect();
     let empty_block = db
         .params

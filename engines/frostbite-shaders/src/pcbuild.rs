@@ -65,6 +65,32 @@ pub const ENGINE_NAMED: [&str; 13] = [
     "posScaleAndOffsetXZ",
 ];
 
+/// Block constants BFBC2's PC renderer writes by name for its systems' shaders (SC1b-2b, the engine contract; the
+/// writers' addresses in BFBC2Game.exe): the overgrowth billboards (0x00C2C420: `fadeParams`, `parentCameraPos`,
+/// `cameraDir`, `lodScale`, `billboardShadowOffset`, `billboardClipV`, `windDirAndPower`, `ttime`, `sunDir`,
+/// `LodIndex`), the soot charts (0x00C3D050 / 0x00C40A20: `chartCount`, `chartOffset`, `fadeFactor`) and the
+/// terrain decal masks' `z` (`DynamicDecalMask`, loaded by 0x00A29700, and `NullUgMask`: DICE's PC blocks name it, so
+/// ours gets what DICE's own shader gets). They count
+/// only where BF1943's block leaves the constant at 0 (the placeholder the engine fills; a material that sets a
+/// value keeps it), and each is
+/// checked against DICE's own PC block of the same entry, which names the same constants.
+pub const ENGINE_NAMED_SYSTEMS: [&str; 14] = [
+    "fadeParams",
+    "parentCameraPos",
+    "cameraDir",
+    "lodScale",
+    "billboardShadowOffset",
+    "billboardClipV",
+    "windDirAndPower",
+    "ttime",
+    "sunDir",
+    "LodIndex",
+    "chartCount",
+    "chartOffset",
+    "fadeFactor",
+    "z",
+];
+
 /// `ENGINE_TEXTURES`: textures a block names by parameter (the terrain's height map and mask atlases).
 pub const ENGINE_TEXTURES: [&str; 4] = [
     "heightmap",

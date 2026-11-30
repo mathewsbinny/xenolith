@@ -78,6 +78,13 @@ pub struct Inputs<'x> {
     /// BFBC1 emitters: keep DICE's `EmitterShaderFragmentVTex` programs (BFBC2's particle vertex shadows) instead of
     /// translating BFBC1's own emitter program onto them (the default, the user's 2026-11-28 ruling).
     pub emitter_vtex_dice: bool,
+    /// DICE's own meshes the level draws (stock-named twins, lower, no `.res`: CA0's stock list): DICE's shaders
+    /// are their ground truth, so no BF1943 material of the same name is put on them (SC1b-2).
+    pub twins: HashSet<Vec<u8>>,
+    /// Soldier entries OPFOR's WW2 pipeline translated on Dx10 / 11 by offering BF1943's programs as the other
+    /// skinning kind (`ww2_char_shaders.offer_kinds`, after reading the meshes: every part drawing the material is
+    /// single-bone): the same offer is made for them on Dx9 (SC1b-2).
+    pub single_bone: HashSet<Vec<u8>>,
 }
 
 /// What [`build`] did.
@@ -107,6 +114,18 @@ pub struct Summary {
     pub matched: Report,
     /// The WW2 hand-held weapons BF1943 names exactly (`ww2_weapon_shaders = translated`).
     pub weapons: Report,
+}
+
+/// An engine system shader's entry (lower case): drawn by an engine system on its own vertex layouts, not by a
+/// mesh (`Shaders/...` decals, soot, water, debug; `Systems/...` emitters, weather, overgrowth, terrain surface; a
+/// terrain's undergrowth masks, undergrowth cache and water).
+#[must_use]
+pub fn is_system_entry(low: &[u8]) -> bool {
+    let has = |p: &[u8]| low.windows(p.len()).any(|x| x == p);
+    low.starts_with(b"shaders/")
+        || low.starts_with(b"systems/")
+        || (low.starts_with(b"terrains/")
+            && (has(b"/ugmaskshaders/") || low.ends_with(b"_ugcache") || low.ends_with(b"_water")))
 }
 
 fn latin(b: &[u8]) -> String {
@@ -622,6 +641,44 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         ..Job::default()
     };
     sum.objects = translate::translate_db(w, &mut db, st, &job, inp.textures)?;
+    // the engine system shaders BF1943 names exactly, and the KEEP_DONOR materials (rotors, propellers, glass) but
+    // the weapons', each under the engine contract check (SC1b-2, the shader-100 ruling): what reads an engine value
+    // the PC renderer does not write keeps its donor and is reported
+    let wn: HashSet<&[u8]> = w.entries.iter().map(|e| &*e.name).collect();
+    let kd: Vec<Vec<u8>> = inp
+        .keep_donor
+        .iter()
+        .map(|k| k.to_ascii_lowercase().into_bytes())
+        .collect();
+    let is_weapon = |l: &[u8]| {
+        WW2_WEAPONS
+            .iter()
+            .any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()))
+    };
+    let sys: HashSet<Vec<u8>> = db
+        .entries
+        .iter()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            let leaf = low.rsplit(|&c| c == b'/').next().unwrap_or_default();
+            let kept = kd.iter().any(|k| leaf.windows(k.len()).any(|x| x == k.as_slice()));
+            wn.contains(&*e.name)
+                && (is_system_entry(&low)
+                    || (kept && !is_weapon(&low) && job.filters.iter().any(|f| low.starts_with(f.as_bytes()))))
+        })
+        .map(|e| e.name.to_vec())
+        .collect();
+    if !sys.is_empty() {
+        let j = Job {
+            filters: vec![String::new()],
+            exclude: Vec::new(),
+            keep_donor: Vec::new(),
+            only: Some(sys),
+            strict: true,
+            ..job.clone()
+        };
+        sum.systems = translate::translate_db(w, &mut db, st, &j, inp.textures)?;
+    }
     if inp.weapons {
         // the weapons BF1943's database names exactly, glass and scopes included (no KEEP_DONOR for them)
         let j = Job {
@@ -653,7 +710,16 @@ pub fn build_onto(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
         };
     }
     if inp.soldier {
-        sum.matched = translate_matched(&store, w, &mut db, &job, inp.textures, dx == 9, inp.weapons)?;
+        sum.matched = translate_matched(
+            &store,
+            w,
+            &mut db,
+            &job,
+            inp.textures,
+            dx == 9,
+            inp.weapons,
+            (&inp.twins, &inp.single_bone),
+        )?;
     }
     let bytes = shaderdb::write(&db);
     let fin = shaderdb::parse(&bytes, parse_kind(dx), false).map_err(|e| format!("result: {e}"))?;
@@ -702,12 +768,20 @@ pub const BF1943_WEAPON_MESHES: [(&str, &str); 10] = [
 /// BF1943-model meshes as OPFOR lists them ([`BF1943_WEAPON_MESHES`]), then every other weapon mesh of ours that
 /// BF1943's database does not name: the BF1943 weapon mesh with the most materials in common (a third-person or
 /// variant mesh of the same weapon draws the first-person mesh's materials: `M1Garand_Mesh3p` <- `M1Garand_Mesh`).
-fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+///
+/// With `weapons` false the same for the other objects (SC1b-2, CT1 `xbox-name-sibling-map`): a ported object mesh
+/// BF1943's database does not name draws the materials of the BF1943 mesh it was cut from or shares them with
+/// (`BeachHouse_t02/PoleGround` <- `BeachHouse_t01/PoleGround`), so its entries translate from that mesh's.
+fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>, weapons: bool) -> Vec<(Vec<u8>, Vec<u8>)> {
     let b = "objects/weapons/handheld/beach/";
-    let mut out: Vec<(Vec<u8>, Vec<u8>)> = BF1943_WEAPON_MESHES
-        .iter()
-        .map(|(o, t)| (format!("{b}{o}").into_bytes(), format!("{b}{t}").into_bytes()))
-        .collect();
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = if weapons {
+        BF1943_WEAPON_MESHES
+            .iter()
+            .map(|(o, t)| (format!("{b}{o}").into_bytes(), format!("{b}{t}").into_bytes()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let norm = |n: &[u8]| -> Vec<u8> {
         let l = n.to_ascii_lowercase();
         let mut v = Vec::with_capacity(l.len());
@@ -724,9 +798,14 @@ fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> 
         v
     };
     let is_weapon = |l: &[u8]| {
-        WW2_WEAPONS
+        let weapon = WW2_WEAPONS
             .iter()
-            .any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()))
+            .any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()));
+        if weapons {
+            weapon
+        } else {
+            !weapon && l.starts_with(b"objects/")
+        }
     };
     // BF1943's weapon materials: material -> its meshes
     let mut by_mat: HashMap<Vec<u8>, BTreeSet<Vec<u8>>> = HashMap::new();
@@ -754,8 +833,16 @@ fn weapon_table(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> 
             *votes.entry(m.clone()).or_default().entry(wm.clone()).or_default() += 1;
         }
     }
+    // ties: the BF1943 mesh of our mesh's kind (a projectile's material from BF1943's projectile mesh, which is
+    // rigid as ours, not from the skinned first-person grenade: SC1b-2), then the longest common path, then the name
+    let proj = |x: &[u8]| x.windows(10).any(|w| w == b"projectile");
+    let common = |x: &[u8], y: &[u8]| x.iter().zip(y).take_while(|(a, b)| a == b).count();
     for (m, v) in votes {
-        if let Some((wm, _)) = v.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
+        let key = |(wm, n): &(Vec<u8>, usize)| (*n, proj(wm) == proj(&m), common(wm, &m));
+        if let Some((wm, _)) = v
+            .into_iter()
+            .max_by(|a, b| key(a).cmp(&key(b)).then_with(|| b.0.cmp(&a.0)))
+        {
             out.push((m, wm));
         }
     }
@@ -828,11 +915,93 @@ fn perms(db: &ShaderDb<'_>, names: &HashSet<Vec<u8>>) -> HashMap<Vec<u8>, HashSe
     out
 }
 
+/// The vertex layouts the mesh parts of an entry's mesh are drawn with (`<mesh>_lodN/<part>/<technique>`).
+fn part_layouts_of(db: &ShaderDb<'_>, entry: &[u8]) -> HashSet<Vec<u8>> {
+    let low = entry.to_ascii_lowercase();
+    db.parts
+        .iter()
+        .filter(|p| {
+            let nl = p.name.to_ascii_lowercase();
+            nl.windows(4)
+                .position(|x| x == b"_lod")
+                .is_some_and(|k| k > 0 && low.starts_with(&nl[..k]) && low.get(k) == Some(&b'/'))
+        })
+        .map(|p| p.guid.to_vec())
+        .collect()
+}
+
+/// The entries with a program whose vertex or pixel shader DICE's compiler made (a donor's, in part or whole).
+pub(crate) fn dice_entries(db: &ShaderDb<'_>) -> HashSet<Vec<u8>> {
+    let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
+    let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
+    let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
+    let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    db.entries
+        .iter()
+        .filter(|en| {
+            groups.get(en.guid).copied().unwrap_or_default().iter().any(|&i| {
+                shaderdb::merge::program_refs(db, usize::from(i)).is_ok_and(|[v, f, _, _]| {
+                    cv.get(v).copied().unwrap_or(false) || cp.get(f).copied().unwrap_or(false)
+                })
+            })
+        })
+        .map(|en| en.name.to_vec())
+        .collect()
+}
+
+/// BF1943's own meshes whose one PC material BF1943's database names otherwise (SC1b-2; CT1
+/// `ported-mesh-dice-material-names`, `undergrowth-translate`): the mesh is BF1943's (its name in both databases)
+/// but OPFOR's port drew it with a stand-in material (Wake's undergrowth: DICE's `mp04_grass` / `smalleaf`, OPFOR's
+/// `UG_STANDIN`; Coral Sea's and Iwo Jima's boulders: Wake's `Boulder_wake`), while BF1943's database has the mesh
+/// with its own material (`Beach_grass_01`, `Smallplant_01`, `Boulder_coral`). Paired only when unambiguous: the
+/// mesh's one PC entry BF1943 does not name, and its one BF1943 entry the PC database does not name. `(ours,
+/// BF1943's)`, in the PC database's order.
+#[must_use]
+pub fn mesh_material_pairs(w: &ShaderDb<'_>, db: &ShaderDb<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let wn: HashSet<&[u8]> = w.entries.iter().map(|e| &*e.name).collect();
+    let dn: HashSet<Vec<u8>> = db.entries.iter().map(|e| e.name.to_ascii_lowercase()).collect();
+    let with_parts: HashSet<Vec<u8>> = db
+        .parts
+        .iter()
+        .filter_map(|p| {
+            let l = p.name.to_ascii_lowercase();
+            l.windows(4).position(|x| x == b"_lod").map(|k| l[..k].to_vec())
+        })
+        .collect();
+    let mut theirs: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    for e in &w.entries {
+        let m = mesh_of(&e.name);
+        if !m.is_empty() && !dn.contains(&e.name.to_ascii_lowercase()) {
+            theirs.entry(m).or_default().push(e.name.to_vec());
+        }
+    }
+    let mut ours: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+    let mut order: Vec<Vec<u8>> = Vec::new();
+    for e in &db.entries {
+        let m = mesh_of(&e.name);
+        if m.is_empty() || !with_parts.contains(&m) || wn.contains(&*e.name) {
+            continue;
+        }
+        if !ours.contains_key(&m) {
+            order.push(m.clone());
+        }
+        ours.entry(m).or_default().push(e.name.to_vec());
+    }
+    let mut out = Vec::new();
+    for m in order {
+        if let (Some([o]), Some([t])) = (ours.get(&m).map(Vec::as_slice), theirs.get(&m).map(Vec::as_slice)) {
+            out.push((o.clone(), t.clone()));
+        }
+    }
+    out
+}
+
 /// The soldiers (`Characters/WW2/` <- BF1943's `Characters/Beach/`) and the BF1943-model weapons, which BF1943
 /// names under its own meshes (`match_entries`), translated over an alias of BF1943's database that holds BF1943's
 /// entries under our names, their soldier textures renamed to the WW2 copies (OPFOR `ww2_char_shaders.translate`,
 /// without its offer of the other skinning kind: an entry that would lose a permutation its parts draw with keeps its
 /// donor). Soldiers only where `soldiers` (Dx9: OPFOR's WW2 pipeline translates them on Dx10 / 11 already).
+#[expect(clippy::too_many_arguments, reason = "the build's inputs, passed through")]
 fn translate_matched<'a>(
     store: &'a ArenaStore,
     w: &ShaderDb<'_>,
@@ -841,8 +1010,18 @@ fn translate_matched<'a>(
     tex: &dyn Textures,
     soldiers: bool,
     weapons_on: bool,
+    (twins, single_bone): (&HashSet<Vec<u8>>, &HashSet<Vec<u8>>),
 ) -> Res<Report> {
-    let weapons = if weapons_on { weapon_table(w, db) } else { Vec::new() };
+    let mut weapons = if weapons_on {
+        weapon_table(w, db, true)
+    } else {
+        Vec::new()
+    };
+    weapons.extend(
+        weapon_table(w, db, false)
+            .into_iter()
+            .filter(|(o, _)| !twins.contains(o)),
+    );
     let keep: Vec<Vec<u8>> = job
         .keep_donor
         .iter()
@@ -851,8 +1030,23 @@ fn translate_matched<'a>(
     // weapons translated: their glass and scopes too (no KEEP_DONOR for them)
     let keep = if weapons_on { Vec::new() } else { keep };
     let mut matched = crate::plan::match_entries(w, db, &keep, &weapons);
+    for (o, t) in mesh_material_pairs(w, db)
+        .into_iter()
+        .filter(|(o, _)| !twins.contains(&mesh_of(o)))
+    {
+        let l = o.to_ascii_lowercase();
+        let weapon = WW2_WEAPONS
+            .iter()
+            .any(|p| l.windows(p.len()).any(|x| x == p.as_bytes()));
+        if (weapons_on || !weapon) && !matched.iter().any(|(n, _)| *n == o) {
+            matched.push((o, t));
+        }
+    }
     // entries BF1943 names exactly were translated by the objects / weapons passes
     matched.retain(|(o, t)| o != t);
+    // an entry already all ours (OPFOR's WW2 pipeline translated it, Dx10 / 11) is left as it is
+    let dice = dice_entries(db);
+    matched.retain(|(o, _)| dice.contains(o.as_slice()));
     if !soldiers {
         matched.retain(|(o, _)| !o.to_ascii_lowercase().starts_with(b"characters/"));
     }
@@ -918,7 +1112,50 @@ fn translate_matched<'a>(
         }
     }
     let mut only: HashSet<Vec<u8>> = matched.iter().map(|(o, _)| o.clone()).collect();
-    let before = perms(db, &only);
+    // the permutations the entry's mesh parts draw with: those on a layout one of its parts uses (a donor clone
+    // carries its donor mesh's layouts too, which no part of ours draws: SC1b-2, the Dx9 soldiers SC1a kept on
+    // their donors without saying)
+    let mut before = perms(db, &only);
+    for (n, set) in &mut before {
+        let used = part_layouts_of(db, n);
+        if !used.is_empty() {
+            set.retain(|(_, lg, _, _)| used.contains(lg));
+        }
+    }
+    // the skinning kinds our parts draw with that BF1943 did not compile: BF1943's programs of the material offered
+    // as that kind (OPFOR's ww2_char_shaders.offer_kinds, the user's SC1b-2 ruling for the third-person weapons):
+    // for a kind-1 (one-bone) need every part is single-bone by its kind; a kind-4 need only where OPFOR proved the
+    // parts single-bone (`single_bone`)
+    {
+        let need: HashMap<Vec<u8>, Vec<(u8, u8)>> = before
+            .iter()
+            .map(|(n, set)| (n.clone(), set.iter().map(|(p, _, k, _)| (*p, *k)).collect()))
+            .collect();
+        let single: HashMap<Vec<u8>, bool> = only
+            .iter()
+            .map(|n| {
+                let ones = need.get(n).is_none_or(|v| v.iter().all(|(_, k)| *k != 4));
+                (n.clone(), ones || single_bone.contains(&n.to_ascii_lowercase()))
+            })
+            .collect();
+        let entries: Vec<(Vec<u8>, Vec<u8>)> = only.iter().map(|n| (n.clone(), n.clone())).collect();
+        let off = crate::plan::offer_kinds(&wa, &entries, &need, &single)?;
+        for (i, key) in &off.added {
+            let prog = *wa.programs.get(*i).ok_or("an offered program past the section")?;
+            wa.programs.push(prog);
+            wa.keys.push((&store).keep(key));
+        }
+        let gl: Vec<&[u8]> = wa.groups.iter().map(|(g, _)| *g).collect();
+        wa.groups = gl
+            .into_iter()
+            .zip(&off.groups)
+            .map(|(g, (_, v))| (g, v.iter().filter_map(|&i| u16::try_from(i).ok()).collect()))
+            .collect();
+        for (n, why) in &off.bad {
+            rep.failed.insert(latin(n), why.clone());
+            only.remove(n);
+        }
+    }
     let st: &dyn Store<'_> = &store;
     for _ in 0..3 {
         let snapshot = shaderdb::write(db);
@@ -946,12 +1183,46 @@ fn translate_matched<'a>(
             .collect();
         if lost.is_empty() {
             *db = trial;
+            // the entries an earlier round gave up ("would lose a permutation") stay reported (SC1b-2: they were
+            // dropped from the report with the trial they failed in)
+            let earlier = std::mem::take(&mut rep.failed);
             rep = r;
+            rep.planned += earlier.len();
+            rep.failed.extend(earlier);
             return Ok(rep);
         }
         for n in lost {
-            rep.failed
-                .insert(latin(&n), "would lose a permutation its parts draw with".into());
+            let gone: BTreeSet<String> = before
+                .get(&n)
+                .into_iter()
+                .flatten()
+                .filter(|p| after.get(&n).is_none_or(|a| !a.contains(*p)))
+                .map(|(pass, lg, kind, inst)| {
+                    format!(
+                        "pass {pass} layout {} kind {kind} instanced {inst}",
+                        shaderdb::merge::hex(lg)
+                    )
+                })
+                .collect();
+            rep.failed.insert(
+                latin(&n),
+                format!(
+                    "would lose a permutation its parts draw with ({}; the translation has {})",
+                    gone.into_iter().collect::<Vec<_>>().join("; "),
+                    after
+                        .get(&n)
+                        .into_iter()
+                        .flatten()
+                        .map(|(pass, lg, kind, inst)| format!(
+                            "pass {pass} layout {} kind {kind} instanced {inst}",
+                            shaderdb::merge::hex(lg)
+                        ))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            );
             only.remove(&n);
         }
         if only.is_empty() {
