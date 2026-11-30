@@ -278,6 +278,13 @@ fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|k| k + from)
 }
 
+/// Whether an entry name refers to a vegetation billboard / impostor shader (`SCR3`).
+#[must_use]
+pub fn is_billboard_entry(name: &[u8]) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.windows(9).any(|w| w == b"billboard") || low.windows(8).any(|w| w == b"impostor")
+}
+
 /// `mesh_of(entry)`: the mesh (lower) an entry's name begins with (up to `_mesh` before `/objects/` or
 /// `/terrains/`, else up to `/objects/` from the ninth character, else up to its last `/`).
 #[must_use]
@@ -1018,6 +1025,28 @@ impl Planner<'_, '_, '_, '_> {
                 // a meshless engine entry (decal, emitter, soot, water, sky, billboard, UgMask): the layouts of its
                 // template's own programs, each with the Xbox program layout it is (template_layouts)
                 for (lg, inst, rec) in self.template_layouts(g, &xl()?)? {
+                    set_l(&mut part_l, &lg, inst);
+                    part_bf.insert(lg, rec);
+                    meshless = true;
+                }
+            }
+        }
+        if part_l.is_empty() && !patch && !strip && is_billboard_entry(name) {
+            // SCR3: meshless vegetation billboard / impostor entries get DICE's billboard layout
+            // (first from their own template, else from Systems/Overgrowth/DefaultBillboardShader).
+            let xls = xl()?;
+            for (lg, inst, rec) in self.template_layouts(g, &xls)? {
+                set_l(&mut part_l, &lg, inst);
+                part_bf.insert(lg, rec);
+                meshless = true;
+            }
+            if part_l.is_empty()
+                && let Some(bb) = self.db.entries.iter().find(|e| {
+                    e.name
+                        .eq_ignore_ascii_case(b"Systems/Overgrowth/DefaultBillboardShader")
+                })
+            {
+                for (lg, inst, rec) in self.template_layouts(bb.guid, &xls)? {
                     set_l(&mut part_l, &lg, inst);
                     part_bf.insert(lg, rec);
                     meshless = true;

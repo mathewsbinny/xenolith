@@ -291,7 +291,23 @@ pub fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Res<Sm3F
         .filter(|c| c.regset.is("sampler"))
         .map(|c| (i64::from(c.reg), c.name.clone()))
         .collect();
-    let mut fetched = fetched_samplers(ps);
+    let fetched = fetched_samplers(ps);
+    sm3_plan(&declared, &fetched, texl)
+}
+
+/// Core SM3 sampler-register planner (`SCR2`): maps every live fetched sampler (`fetched`, from
+/// `tfetch` instructions) to a register in `0..16`, applying DICE's one-normal-map cut if more
+/// than 16 samplers are actually fetched, and places unfetched constant-table declarations in
+/// leftover slots so `fxc` never hits `X4509`.
+///
+/// # Errors
+/// More than 16 samplers fetched even after DICE's one-normal-map cut.
+pub fn sm3_plan(
+    declared: &BTreeMap<i64, String>,
+    live_fetched: &BTreeSet<i64>,
+    texl: &[(u8, u8, Vec<u8>)],
+) -> Res<Sm3Fit> {
+    let mut fetched = live_fetched.clone();
     let mut fit = Sm3Fit::default();
     if fetched.len() > 16 {
         let mut normals: Vec<i64> = texl
@@ -1693,5 +1709,42 @@ mod sc1b_tests {
         assert!(is_normal_map(b"textures/terrain/rock/rock_02_n"));
         assert!(!is_normal_map(b"Textures/Terrain/Rock/Rock_06_C"));
         assert!(!is_normal_map(b"Terrains/MP_Harbour/Textures/Harbour_Intencity_RG"));
+    }
+
+    #[test]
+    fn sm3_sampler_map_remaps_live_tfetch_above_s15_without_x4509() {
+        // 20 constant-table samplers declared (s0..s19), but only 4 live tfetch samplers including s17 & s19.
+        let declared: BTreeMap<i64, String> = (0..20i64).map(|r| (r, format!("sampler_t{r}"))).collect();
+        let fetched = BTreeSet::from([0, 5, 17, 19]);
+
+        let fit = sm3_plan(&declared, &fetched, &[]).unwrap();
+        assert_eq!(fit.map.get(&0), Some(&0));
+        assert_eq!(fit.map.get(&5), Some(&5));
+        assert!(fit.map.get(&17).is_some_and(|&r| r < 16 && r != 0 && r != 5));
+        assert!(fit.map.get(&19).is_some_and(|&r| r < 16 && r != 0 && r != 5));
+        assert_ne!(fit.map.get(&17), fit.map.get(&19));
+
+        // 18 live fetched samplers with 3 normal maps -> keeps lowest normal map (s10), cuts s16 & s17
+        let fetched_over: BTreeSet<i64> = (0..18i64).collect();
+        let texl = vec![
+            (10u8, 0u8, b"Textures/Terrain/Mud_N".to_vec()),
+            (16u8, 0u8, b"Textures/Terrain/Rock_N".to_vec()),
+            (17u8, 0u8, b"Textures/Terrain/Sand_normal".to_vec()),
+        ];
+        let fit2 = sm3_plan(&declared, &fetched_over, &texl).unwrap();
+        assert!(fit2.cut_regs.contains(&16));
+        assert!(fit2.cut_regs.contains(&17));
+        assert!(!fit2.cut_regs.contains(&10));
+        assert!(fit2.map.values().all(|&r| r < 16));
+    }
+
+    #[test]
+    fn scr3_identifies_billboard_and_impostor_entries() {
+        assert!(plan::is_billboard_entry(
+            b"Objects/Vegetation/Palm/Palm_Billboard_Shader"
+        ));
+        assert!(plan::is_billboard_entry(b"Systems/Overgrowth/DefaultBillboardShader"));
+        assert!(plan::is_billboard_entry(b"Objects/Trees/Pine_Impostor"));
+        assert!(!plan::is_billboard_entry(b"Objects/Props/Crate/Crate_Shader"));
     }
 }

@@ -235,20 +235,46 @@ pub fn describe(dx: u32, s: &Summary) -> String {
     )
 }
 
-/// A failure reason on one line: a compiler message's error lines (its warnings dropped: fxc's first line is often a
-/// warning such as X4008, the error that failed the compile on a later line), joined by ` | `, at most 600 chars.
-fn one_line(why: &str) -> String {
+/// A failure reason on one line (`SCR1`): preserves every compiler error line in full (warnings such as
+/// `X4008` are dropped when an actual `error` line follows so the root cause is never truncated or hidden).
+#[must_use]
+pub fn one_line(why: &str) -> String {
     let lines: Vec<&str> = why.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let errors: Vec<&str> = lines.iter().copied().filter(|l| l.contains("error")).collect();
     if errors.is_empty() || lines.first().is_some_and(|l| l.contains("error")) {
-        return lines.join(" | ").chars().take(600).collect();
+        return lines.join(" | ");
     }
     // the first line's head ("CompileError: ps_3_0 main") before the errors it was followed by
     let head: Vec<&str> = lines.first().map_or("", |l| *l).splitn(3, ": ").take(2).collect();
     format!("{}: {}", head.join(": "), errors.join(" | "))
-        .chars()
-        .take(600)
-        .collect()
+}
+
+/// Extract the first HLSL/FXC error code (e.g. `X4505`, `X4509`) from a compiler message (`SCR1`).
+///
+/// Prefers `error XNNNN` over earlier `warning X4008` lines so classifiers bucket on the actual
+/// failing error rather than a leading warning.
+#[must_use]
+pub fn first_error_code(msg: &str) -> Option<String> {
+    let find_code = |s: &str| -> Option<String> {
+        let bytes = s.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'X'
+                && let Some(digits) = bytes.get(i + 1..i + 5)
+                && digits.iter().all(u8::is_ascii_digit)
+            {
+                return Some(String::from_utf8_lossy(&bytes[i..i + 5]).into_owned());
+            }
+        }
+        None
+    };
+    for line in msg.lines() {
+        if let Some(pos) = line.find("error ")
+            && let Some(code) = find_code(&line[pos..])
+        {
+            return Some(code);
+        }
+    }
+    find_code(msg)
 }
 
 /// The failures of a build, one per line.
@@ -259,7 +285,6 @@ pub fn failures(s: &Summary) -> Vec<String> {
         ("object", &s.objects),
         ("strip", &s.strips),
         ("patch", &s.patches),
-        ("system", &s.systems),
         ("matched", &s.matched),
         ("weapon", &s.weapons),
         ("system", &s.systems),
@@ -681,4 +706,23 @@ pub fn entry_report(data: &[u8], dx: u32, sub: &str) -> Res<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{first_error_code, one_line};
+
+    #[test]
+    fn scr1_keeps_full_compiler_errors_and_buckets_on_first_error_not_x4008() {
+        let padding = "a".repeat(700);
+        let msg = format!(
+            "CompileError: ps_3_0 main: warning X4008: floating point division by zero\n\
+             translated.hlsl(42,5): error X4505: maximum temp register index exceeded ({padding})"
+        );
+        let line = one_line(&msg);
+        assert!(line.len() > 650, "must not truncate compiler diagnostics at 600 chars");
+        assert!(line.contains("error X4505"));
+        assert!(!line.contains("warning X4008"));
+        assert_eq!(first_error_code(&msg).as_deref(), Some("X4505"));
+    }
 }
