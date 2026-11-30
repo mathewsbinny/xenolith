@@ -418,6 +418,11 @@ fn bf1943_wake_island_s_donor_ratchet() {
     .expect("bf1943_level succeeded");
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let _ = fs::remove_file(&out_bundle);
+    if env::var("XENOLITH_DUMP_LOGS").as_deref() == Ok("1") {
+        for l in &logs {
+            eprintln!("{l}");
+        }
+    }
 
     let current_dx = parse_build_logs(&logs);
     let path = ratchet_path();

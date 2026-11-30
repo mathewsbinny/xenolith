@@ -1035,11 +1035,13 @@ impl Planner<'_, '_, '_, '_> {
         }
         let mut meshless = false;
         if part_l.is_empty() && !patch && !strip && self.o.meshless {
+            let xls = xl()?;
+            let matched_layouts = self.template_layouts(g, &xls)?;
             if self.o.strict_meshless {
                 let Some(&tprogs) = self.t.pg.get(g) else {
                     fail!(out, Fail::KeyBytes(g.to_vec()))
                 };
-                let xls = xl()?;
+                let covered: HashSet<&[u8]> = matched_layouts.iter().map(|(lg, _, _)| lg.as_slice()).collect();
                 let mut lost: Vec<String> = Vec::new();
                 for &i in tprogs {
                     let k = self
@@ -1047,15 +1049,14 @@ impl Planner<'_, '_, '_, '_> {
                         .keys
                         .get(usize::from(i))
                         .ok_or(Fatal::Short("the program keys"))?;
-                    let lg = slice(k, 0x20..0x30).to_vec();
-                    let sx = swap_guid(&lg);
-                    match (xls.contains(sx.as_slice()), self.t.w_layouts.get(sx.as_slice())) {
-                        (true, Some(rec)) if self.t.layouts.contains_key(lg.as_slice()) => {
-                            set_l(&mut part_l, &lg, byte(k, 0x34, "a program key")? != 0);
-                            part_bf.insert(lg, rec.to_vec());
-                        }
-                        _ => lost.push(crate::shaderdb::merge::hex(&lg)),
+                    let lg = slice(k, 0x20..0x30);
+                    if !covered.contains(lg) {
+                        lost.push(crate::shaderdb::merge::hex(lg));
                     }
+                }
+                for (lg, inst, rec) in matched_layouts {
+                    set_l(&mut part_l, &lg, inst);
+                    part_bf.insert(lg, rec);
                 }
                 if !part_l.is_empty() && !lost.is_empty() {
                     lost.sort();
@@ -1072,7 +1073,7 @@ impl Planner<'_, '_, '_, '_> {
             } else {
                 // a meshless engine entry (decal, emitter, soot, water, sky, billboard, UgMask): the layouts of its
                 // template's own programs, each with the Xbox program layout it is (template_layouts)
-                for (lg, inst, rec) in self.template_layouts(g, &xl()?)? {
+                for (lg, inst, rec) in matched_layouts {
                     set_l(&mut part_l, &lg, inst);
                     part_bf.insert(lg, rec);
                     meshless = true;
