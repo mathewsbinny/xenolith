@@ -170,3 +170,104 @@ pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bu
         removed,
     )
 }
+
+/// Content-proof record for one vehicle/weapon partition evaluated against `mp_common` (`CV5a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DedupPartitionProof {
+    /// Lowercased partition path inside the bundle.
+    pub path: String,
+    /// `true` if the partition was removed by [`deduplicate_common_entries_guid_aware`].
+    pub removed: bool,
+    /// Number of GUIDs in `level_arc` present in `common_arc`'s matching DBX.
+    pub matched_guids: usize,
+    /// Number of GUIDs in `level_arc` missing from `common_arc`'s matching DBX.
+    pub missing_guids: usize,
+}
+
+/// Field/GUID-compare every shared vehicle/weapon `.dbx` partition between `level_arc` and
+/// `common_arc` (`CV5a` / `BC1-DICE` content proof).
+///
+/// Guarantees that every removed partition has `missing_guids == 0` relative to `common_arc`.
+#[must_use]
+pub fn verify_dedup_content(level_arc: &Bundle, common_arc: &Bundle) -> Vec<DedupPartitionProof> {
+    let (deduped, _) = deduplicate_common_entries_guid_aware(level_arc, common_arc);
+    let kept_paths: BTreeSet<String> = deduped
+        .entries
+        .iter()
+        .map(|e| e.name.replace('\\', "/").to_ascii_lowercase())
+        .collect();
+    let common_dbx: BTreeMap<String, &[u8]> = common_arc
+        .entries
+        .iter()
+        .filter(|e| !e.data.is_empty() && e.flags != 0)
+        .map(|e| (e.name.replace('\\', "/").to_ascii_lowercase(), e.data.as_slice()))
+        .collect();
+
+    let mut proofs = Vec::new();
+    for entry in &level_arc.entries {
+        let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
+        if !std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
+            || !(lower.contains("vehicles/") || lower.contains("weapons/"))
+        {
+            continue;
+        }
+        let Some(&com_bytes) = common_dbx.get(&lower) else {
+            continue;
+        };
+        let lvl_guids = extract_guids_lower(&entry.data);
+        let com_guids = extract_guids_lower(com_bytes);
+        let matched = lvl_guids.iter().filter(|g| com_guids.contains(*g)).count();
+        let missing = lvl_guids.len().saturating_sub(matched);
+        proofs.push(DedupPartitionProof {
+            removed: !kept_paths.contains(&lower),
+            path: lower,
+            matched_guids: matched,
+            missing_guids: missing,
+        });
+    }
+    proofs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fbrb::BundleEntry;
+
+    #[test]
+    fn cv5a_dedup_content_proof_preserves_missing_guid_partitions_and_removes_identical() {
+        let g_shared = "11111111-2222-3333-4444-555555555555";
+        let g_unique = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let level_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Vehicles/Tank.dbx",
+                "<non-resource>",
+                format!("ref=\"Objects/Vehicles/Tank/{g_shared}\"").into_bytes(),
+            ),
+            BundleEntry::new(
+                "Objects/Weapons/Rifle.dbx",
+                "<non-resource>",
+                format!("ref=\"Objects/Weapons/Rifle/{g_unique}\"").into_bytes(),
+            ),
+        ]);
+        let common_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Vehicles/Tank.dbx",
+                "<non-resource>",
+                g_shared.as_bytes().to_vec(),
+            ),
+            BundleEntry::new(
+                "Objects/Weapons/Rifle.dbx",
+                "<non-resource>",
+                g_shared.as_bytes().to_vec(),
+            ),
+        ]);
+        let proofs = verify_dedup_content(&level_arc, &common_arc);
+        assert_eq!(proofs.len(), 2);
+        let tank = proofs.iter().find(|p| p.path.ends_with("tank.dbx"));
+        assert!(tank.is_some_and(|p| p.removed && p.missing_guids == 0));
+        let rifle = proofs.iter().find(|p| p.path.ends_with("rifle.dbx"));
+        assert!(rifle.is_some_and(|p| !p.removed && p.missing_guids == 1));
+    }
+}

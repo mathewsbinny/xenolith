@@ -238,6 +238,27 @@ pub fn to_pc(b: &[u8], map: Option<&dyn Fn(u8) -> Option<u8>>) -> Result<Vec<u8>
     }
 }
 
+/// Verify an Xbox 360 big-endian `AimAnimation` converts identically to a shipped DICE PC
+/// little-endian twin (`CV5b` animation-tree oracle).
+///
+/// # Errors
+/// Returns a human-readable mismatch description if parsing fails or any field differs.
+pub fn verify_be_to_le_oracle(xbox_be: &[u8], pc_le: &[u8]) -> std::result::Result<(), String> {
+    let converted = to_pc(xbox_be, None).map_err(|_| "failed to convert BE AimAnimation to PC LE".to_owned())?;
+    let a = parse(&converted, false).map_err(|_| "failed to parse converted PC AimAnimation".to_owned())?;
+    let b = parse(pc_le, false).map_err(|_| "failed to parse reference PC AimAnimation".to_owned())?;
+    if a != b {
+        return Err(format!(
+            "converted AimAnimation (poses={}, bones={}) differs from PC twin (poses={}, bones={})",
+            a.poses,
+            a.bones.len(),
+            b.poses,
+            b.bones.len()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::indexing_slicing, clippy::cast_precision_loss)]
@@ -308,6 +329,17 @@ mod tests {
         let mut bad = sample();
         bad.bones[1].1 = 0;
         assert_eq!(write(&bad), Err(Refused));
+        Ok(())
+    }
+
+    #[test]
+    fn cv5b_be_to_le_oracle_matches_shipped_pc_twin() -> Result<()> {
+        let pc = write(&sample())?;
+        let be = big(&pc, 3);
+        assert_eq!(verify_be_to_le_oracle(&be, &pc), Ok(()));
+        let mut altered = sample();
+        altered.addr = altered.addr.wrapping_add(16);
+        assert!(verify_be_to_le_oracle(&be, &write(&altered)?).is_err());
         Ok(())
     }
 }

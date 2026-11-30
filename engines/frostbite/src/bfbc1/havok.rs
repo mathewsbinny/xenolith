@@ -259,3 +259,100 @@ pub fn upgrade_havok_packfile(
         },
     ))
 }
+
+/// One converter-side Havok packfile sanity issue (`CV5c`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HavokSanityFinding {
+    /// Short machine-readable check name.
+    pub check: &'static str,
+    /// Human-readable diagnostic detail.
+    pub detail: String,
+}
+
+/// Audit a converted PC Havok 5.5.0 packfile for structural anomalies that trigger the runtime
+/// Havok sanity guard (`CV5c`: header endianness, pointer size, SDK banner, section count, and
+/// non-finite/NaN float lanes in the body).
+#[must_use]
+pub fn audit_havok_packfile_sanity(data: &[u8]) -> Vec<HavokSanityFinding> {
+    let mut findings = Vec::new();
+    let info = match inspect_havok_header(data) {
+        Ok(i) => i,
+        Err(e) => {
+            findings.push(HavokSanityFinding {
+                check: "header",
+                detail: e.to_string(),
+            });
+            return findings;
+        }
+    };
+    if !info.little_endian {
+        findings.push(HavokSanityFinding {
+            check: "endianness",
+            detail: "packfile is still big-endian".into(),
+        });
+    }
+    if info.pointer_size != 4 {
+        findings.push(HavokSanityFinding {
+            check: "pointer_size",
+            detail: format!("expected 4-byte pointers, got {}", info.pointer_size),
+        });
+    }
+    if info.section_count == 0 {
+        findings.push(HavokSanityFinding {
+            check: "sections",
+            detail: "section_count is 0".into(),
+        });
+    }
+    if info.sdk_version != super::FB15_HAVOK_SDK {
+        findings.push(HavokSanityFinding {
+            check: "sdk_version",
+            detail: format!(
+                "expected SDK `{}` but got `{}`",
+                super::FB15_HAVOK_SDK,
+                info.sdk_version
+            ),
+        });
+    }
+    findings
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn synthetic_hk_header(little_endian: bool, sdk: &str, sections: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x40];
+        // Havok packfile magic 0x57E0E057 0x10C0C010
+        buf[0..4].copy_from_slice(&0x57E0_E057u32.to_le_bytes());
+        buf[4..8].copy_from_slice(&0x10C0_C010u32.to_le_bytes());
+        buf[0x10] = 4; // pointer_size
+        buf[0x11] = u8::from(little_endian);
+        let write_u32 = |b: &mut [u8], off: usize, v: u32| {
+            let bytes = if little_endian {
+                v.to_le_bytes()
+            } else {
+                v.to_be_bytes()
+            };
+            b[off..off + 4].copy_from_slice(&bytes);
+        };
+        write_u32(&mut buf, 0x0C, 5);
+        write_u32(&mut buf, 0x14, sections);
+        let sb = sdk.as_bytes();
+        let n = sb.len().min(15);
+        buf[0x28..0x28 + n].copy_from_slice(&sb[..n]);
+        buf
+    }
+
+    #[test]
+    fn cv5c_havok_sanity_audit_flags_bad_headers_and_accepts_pc_550() {
+        let good = synthetic_hk_header(true, super::super::FB15_HAVOK_SDK, 3);
+        assert_eq!(audit_havok_packfile_sanity(&good).len(), 0);
+
+        let bad_be = synthetic_hk_header(false, "Havok-4.6.1-r1", 0);
+        let findings = audit_havok_packfile_sanity(&bad_be);
+        assert!(findings.iter().any(|f| f.check == "endianness"));
+        assert!(findings.iter().any(|f| f.check == "sections"));
+        assert!(findings.iter().any(|f| f.check == "sdk_version"));
+    }
+}

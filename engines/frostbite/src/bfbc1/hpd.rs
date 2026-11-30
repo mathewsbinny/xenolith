@@ -210,3 +210,160 @@ pub fn upgrade_kynogon_hpd(data: &[u8]) -> Result<(Vec<u8>, HpdUpgradeReport), B
     out.extend_from_slice(&new_payload);
     Ok((out, report))
 }
+
+/// Trailing Kynogon navmesh payload kind inside an HPD sector (`CV8a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KynogonMeshFormat {
+    /// Frostbite 1.0 (BFBC1) `"Kynogon InPlace Mesh"` sector payload.
+    InPlaceMesh,
+    /// Frostbite 1.5 (BFBC2 PC) `"Kynogon RuntimeMesh"` sector payload.
+    RuntimeMesh,
+    /// Unrecognized or empty trailing mesh payload.
+    Unknown,
+}
+
+/// Decoded per-sector mesh layout descriptor produced by [`inspect_hpd_mesh_layouts`] (`CV8a`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KynogonSectorMeshLayout {
+    /// Zero-based sector index.
+    pub sector_index: usize,
+    /// Number of graph nodes in the sector.
+    pub nodes: usize,
+    /// Number of graph edges in the sector.
+    pub edges: usize,
+    /// Byte offset of the trailing mesh payload within the sector.
+    pub mesh_offset_in_sector: usize,
+    /// Byte length of the trailing mesh payload.
+    pub mesh_size: usize,
+    /// Detected Kynogon mesh payload format.
+    pub format: KynogonMeshFormat,
+}
+
+/// Decode and compare trailing Kynogon `InPlace Mesh` vs `RuntimeMesh` sector layouts for an
+/// HPD v1 (`1.3f`) or HPD v2 (`"Kynogon HPD\0"`) file (`CV8a`).
+///
+/// # Errors
+/// Returns [`Bfbc1Error::Hpd`] if the header or sector table is truncated or unrecognized.
+pub fn inspect_hpd_mesh_layouts(data: &[u8]) -> Result<Vec<KynogonSectorMeshLayout>, Bfbc1Error> {
+    let (hdr_len, sector_count, edge_len) = if data.starts_with(b"Kynogon HPD\0") {
+        if data.len() < HPD_V2_HDR_LEN {
+            return Err(Bfbc1Error::Hpd("truncated HPD v2 header".into()));
+        }
+        let sc = hpd_u32_le(data, 0x14).unwrap_or(0) as usize;
+        (HPD_V2_HDR_LEN, sc, HPD_V2_EDGE_LEN)
+    } else if hpd_u32_le(data, 0) == Some(HPD_V1_MAGIC) {
+        if data.len() < HPD_V1_HDR_LEN {
+            return Err(Bfbc1Error::Hpd("truncated HPD v1 header".into()));
+        }
+        let sc = hpd_u32_le(data, 4).unwrap_or(0) as usize;
+        (HPD_V1_HDR_LEN, sc, HPD_V1_EDGE_LEN)
+    } else {
+        return Err(Bfbc1Error::Hpd("unrecognized HPD header magic".into()));
+    };
+
+    let tbl_end = hdr_len
+        .checked_add(sector_count.saturating_mul(HPD_SECTOR_ENTRY_LEN))
+        .ok_or_else(|| Bfbc1Error::Hpd("sector table overflow".into()))?;
+    if tbl_end > data.len() {
+        return Err(Bfbc1Error::Hpd("sector table exceeds file size".into()));
+    }
+    let pay_base = if sector_count == 0 {
+        tbl_end
+    } else {
+        let last = hdr_len + (sector_count - 1) * HPD_SECTOR_ENTRY_LEN;
+        let last_sz = hpd_u32_le(data, last + 0x20).unwrap_or(0) as usize;
+        let last_off = hpd_u32_le(data, last + 0x24).unwrap_or(0) as usize;
+        let total = last_off
+            .checked_add(last_sz)
+            .ok_or_else(|| Bfbc1Error::Hpd("payload overflow".into()))?;
+        data.len()
+            .checked_sub(total)
+            .ok_or_else(|| Bfbc1Error::Hpd("payload exceeds file size".into()))?
+    };
+
+    let mut out = Vec::with_capacity(sector_count);
+    for i in 0..sector_count {
+        let epos = hdr_len + i * HPD_SECTOR_ENTRY_LEN;
+        let sz = hpd_u32_le(data, epos + 0x20).unwrap_or(0) as usize;
+        let off = hpd_u32_le(data, epos + 0x24).unwrap_or(0) as usize;
+        let s_start = pay_base
+            .checked_add(off)
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("sector {i} offset overflow")))?;
+        let s_end = s_start
+            .checked_add(sz)
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("sector {i} size overflow")))?;
+        let sec = data
+            .get(s_start..s_end)
+            .filter(|s| s.len() >= 8)
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("sector {i} out of bounds")))?;
+        let nodes = hpd_u32_le(sec, 0).unwrap_or(0) as usize;
+        let edges = hpd_u32_le(sec, 4).unwrap_or(0) as usize;
+        let mesh_off = 8usize
+            .saturating_add(nodes.saturating_mul(HPD_NODE_LEN))
+            .saturating_add(edges.saturating_mul(edge_len));
+        let tail = sec.get(mesh_off..).unwrap_or_default();
+        let format = if tail.windows(20).any(|w| w == b"Kynogon InPlace Mesh") {
+            KynogonMeshFormat::InPlaceMesh
+        } else if tail.windows(19).any(|w| w == b"Kynogon RuntimeMesh") {
+            KynogonMeshFormat::RuntimeMesh
+        } else {
+            KynogonMeshFormat::Unknown
+        };
+        out.push(KynogonSectorMeshLayout {
+            sector_index: i,
+            nodes,
+            edges,
+            mesh_offset_in_sector: mesh_off,
+            mesh_size: tail.len(),
+            format,
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn synthetic_hpd_v1(mesh_banner: &[u8]) -> Vec<u8> {
+        let mut sector = Vec::new();
+        sector.extend_from_slice(&1u32.to_le_bytes()); // 1 node
+        sector.extend_from_slice(&1u32.to_le_bytes()); // 1 edge
+        sector.extend_from_slice(&[0u8; HPD_NODE_LEN]);
+        sector.extend_from_slice(&[0u8; HPD_V1_EDGE_LEN]);
+        sector.extend_from_slice(mesh_banner);
+
+        let mut hdr = vec![0u8; HPD_V1_HDR_LEN];
+        hdr[0..4].copy_from_slice(&HPD_V1_MAGIC.to_le_bytes());
+        hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        hdr[0x7C..0x80].copy_from_slice(&(HPD_NODE_LEN as u32).to_le_bytes());
+        hdr[0x80..0x84].copy_from_slice(&(HPD_V1_EDGE_LEN as u32).to_le_bytes());
+
+        let mut entry = [0u8; HPD_SECTOR_ENTRY_LEN];
+        entry[0x20..0x24].copy_from_slice(&(sector.len() as u32).to_le_bytes());
+        entry[0x24..0x28].copy_from_slice(&0u32.to_le_bytes());
+
+        let mut out = hdr;
+        out.extend_from_slice(&entry);
+        out.extend_from_slice(&sector);
+        out
+    }
+
+    #[test]
+    fn cv8a_inspects_inplace_and_runtime_hpd_sector_mesh_layouts() {
+        let v1 = synthetic_hpd_v1(b"Kynogon InPlace Mesh\0\0\0\0");
+        let layouts_v1 = inspect_hpd_mesh_layouts(&v1).unwrap();
+        assert_eq!(layouts_v1.len(), 1);
+        assert_eq!(layouts_v1[0].format, KynogonMeshFormat::InPlaceMesh);
+        assert_eq!(layouts_v1[0].mesh_offset_in_sector, 8 + HPD_NODE_LEN + HPD_V1_EDGE_LEN);
+
+        let (v2, report) = upgrade_kynogon_hpd(&v1).unwrap();
+        assert_eq!(report.sectors, 1);
+        let layouts_v2 = inspect_hpd_mesh_layouts(&v2).unwrap();
+        assert_eq!(layouts_v2.len(), 1);
+        assert_eq!(layouts_v2[0].format, KynogonMeshFormat::InPlaceMesh);
+        assert_eq!(layouts_v2[0].mesh_offset_in_sector, 8 + HPD_NODE_LEN + HPD_V2_EDGE_LEN);
+        assert_eq!(layouts_v2[0].mesh_size, layouts_v1[0].mesh_size);
+    }
+}

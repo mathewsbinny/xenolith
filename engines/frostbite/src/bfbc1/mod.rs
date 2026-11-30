@@ -33,12 +33,17 @@ use crate::dbx::DbxError;
 pub use self::dbx::{
     DbxSchemaRules, DbxUpgradeReport, DefaultField, build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
 };
-pub use self::dedup::{deduplicate_common_entries, deduplicate_common_entries_guid_aware};
-pub use self::havok::{
-    HavokExeData, HavokHeaderInfo, HavokPortContext, HavokUpgradeReport, inspect_havok_header, load_havok_port_data,
-    port_havok_461_to_550_pc, upgrade_havok_packfile,
+pub use self::dedup::{
+    DedupPartitionProof, deduplicate_common_entries, deduplicate_common_entries_guid_aware, verify_dedup_content,
 };
-pub use self::hpd::{HpdUpgradeReport, upgrade_kynogon_hpd};
+pub use self::havok::{
+    HavokExeData, HavokHeaderInfo, HavokPortContext, HavokSanityFinding, HavokUpgradeReport,
+    audit_havok_packfile_sanity, inspect_havok_header, load_havok_port_data, port_havok_461_to_550_pc,
+    upgrade_havok_packfile,
+};
+pub use self::hpd::{
+    HpdUpgradeReport, KynogonMeshFormat, KynogonSectorMeshLayout, inspect_hpd_mesh_layouts, upgrade_kynogon_hpd,
+};
 pub use self::terrain::{
     PcVertexLayout, TerrainUpgradeReport, XBOX_ONLY_FORMAT, build_pc_layout_body, compute_pc_vertex_layout,
     downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_stream0_body, pc_stride, upgrade_heightfield,
