@@ -134,8 +134,31 @@ pub fn coverage_with(
     stock: &HashSet<String>,
     extra: &[String],
 ) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
+    coverage_with_twins(arc, stock, &HashMap::new(), extra)
+}
+
+/// [`coverage_with`] with SHA-1 twin verification (`CV4`): when `stock_hashes` maps a stock mesh-set name to its
+/// DICE PC SHA-1 hex digest, a mesh set in `arc` is counted as a hash-identical DICE twin (`native` in the renderer
+/// table, and included in the returned twin count) only when its bytes match `stock_hashes`. A same-named mesh whose
+/// bytes differ from stock stays in `own` so its shader status is audited.
+///
+/// # Errors
+/// A database that does not read.
+#[allow(clippy::too_many_lines)]
+pub fn coverage_with_twins(
+    arc: &Bundle,
+    stock: &HashSet<String>,
+    stock_hashes: &HashMap<String, String>,
+    extra: &[String],
+) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut native_twins: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
+    let arc_hashes = if stock_hashes.is_empty() {
+        BTreeMap::new()
+    } else {
+        mesh_hashes(arc)
+    };
     let mine: Vec<String> = arc
         .entries
         .iter()
@@ -146,7 +169,15 @@ pub fn coverage_with(
         .into_iter()
         .collect();
     for m in mine {
-        if stock.contains(&m) {
+        if let Some(stock_sha) = stock_hashes.get(&m) {
+            if arc_hashes.get(&m).is_some_and(|h| h.eq_ignore_ascii_case(stock_sha)) {
+                twins += 1;
+                native_twins.insert(m.clone(), group(&m, &m, ""));
+            } else {
+                let g = group(&m, &m, "");
+                own.insert(m, g);
+            }
+        } else if stock.contains(&m) {
             twins += 1;
         } else {
             let g = group(&m, &m, "");
@@ -165,6 +196,9 @@ pub fn coverage_with(
             .filter(|e| routes.iter().any(|(n, p)| *p == want && strip_res(&e.name) == *n))
             .collect();
         let mut table: Table = BTreeMap::new();
+        for g in native_twins.values() {
+            *table.entry(g).or_default().entry("native").or_default() += 1;
+        }
         if routed.is_empty() {
             for g in own.values() {
                 *table.entry(g).or_default().entry("console-only").or_default() += 1;
@@ -250,6 +284,19 @@ pub fn mesh_names(arc: &Bundle) -> Vec<String> {
         .iter()
         .filter(|e| is_mesh_set(e))
         .map(|e| strip_res(&e.name))
+        .collect()
+}
+
+/// The mesh-set names (lower, no `.res`) and SHA-1 hex digests of a bundle (`CV4` twin identity hash).
+#[must_use]
+pub fn mesh_hashes(arc: &Bundle) -> BTreeMap<String, String> {
+    arc.entries
+        .iter()
+        .filter(|e| is_mesh_set(e))
+        .map(|e| {
+            let sha = sha1_smol::Sha1::from(&e.data).digest().to_string();
+            (strip_res(&e.name), sha)
+        })
         .collect()
 }
 
@@ -466,7 +513,9 @@ pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
-    use super::group;
+    use super::{coverage_with_twins, group, mesh_hashes};
+    use std::collections::{HashMap, HashSet};
+    use x360_frostbite::fbrb::{Bundle, BundleEntry};
 
     #[test]
     fn groups_as_ca0() {
@@ -480,5 +529,33 @@ mod tests {
         );
         assert_eq!(group("Characters/US/A_Mesh/S", "characters/us/a_mesh", ""), "soldiers");
         assert_eq!(group("Terrains/A/PatchMaskShaders/B", "terrains/a", ""), "terrain");
+    }
+
+    #[test]
+    fn hash_identical_dice_twins_count_as_native() {
+        let stock_arc = Bundle::new(vec![
+            BundleEntry::new("Objects/Props/Crate_Mesh.res", "RigidMeshSet", b"same-bytes".to_vec()),
+            BundleEntry::new(
+                "Objects/Props/Barrel_Mesh.res",
+                "RigidMeshSet",
+                b"stock-barrel".to_vec(),
+            ),
+        ]);
+        let stock_hashes: HashMap<String, String> = mesh_hashes(&stock_arc).into_iter().collect();
+
+        let mod_arc = Bundle::new(vec![
+            BundleEntry::new("Objects/Props/Crate_Mesh.res", "RigidMeshSet", b"same-bytes".to_vec()),
+            BundleEntry::new(
+                "Objects/Props/Barrel_Mesh.res",
+                "RigidMeshSet",
+                b"ported-barrel".to_vec(),
+            ),
+        ]);
+        let (own, twins, tables) = coverage_with_twins(&mod_arc, &HashSet::new(), &stock_hashes, &[]).unwrap();
+        assert_eq!(twins, 1, "only hash-identical Crate_Mesh is a DICE twin");
+        assert_eq!(own, 1, "modified Barrel_Mesh remains in own for audit");
+        let dx9 = &tables[0].2;
+        assert_eq!(dx9["objects/architecture"].get("native"), Some(&1));
+        assert_eq!(dx9["objects/architecture"].get("console-only"), Some(&1));
     }
 }

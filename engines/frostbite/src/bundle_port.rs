@@ -588,8 +588,12 @@ fn convert_anim_tree_info(d: &[u8]) -> Option<Vec<u8>> {
     Some(pc)
 }
 
-fn convert_irradiance_volume(d: &[u8]) -> Vec<u8> {
-    // 6 f32 AABB + 3 u32 grid dims (BE -> LE), followed by dx*dy*dz u8 voxels
+/// Convert an Xbox 360 `IrradianceVolume` resource to PC little-endian (`CV3`).
+///
+/// Swaps the 36-byte header (6 `f32` AABB bounds + 3 `u32` grid dimensions) from BE to LE while
+/// preserving the trailing `dx * dy * dz` `u8` voxel bytes.
+#[must_use]
+pub fn convert_irradiance_volume(d: &[u8]) -> Vec<u8> {
     let mut pc = d.to_vec();
     if let Some(hdr) = pc.get_mut(..36) {
         swap_u32_be_to_le_in_place(hdr);
@@ -597,7 +601,13 @@ fn convert_irradiance_volume(d: &[u8]) -> Vec<u8> {
     pc
 }
 
-fn convert_occluder_mesh(d: &[u8]) -> Vec<u8> {
+/// Convert an Xbox 360 `OccluderMesh` resource to PC little-endian (`CV3`).
+///
+/// Layout: `0x00..0x18` 6 `f32` AABB, `0x18` `u32` payload size, `0x1C` `u16` vertex/index counts,
+/// `0x20..0x2C` 3 `u32` relative offsets (`vert_off`, `idx_off`, `edge_off` relative to `0x1C`),
+/// `0x2C..0x1C+idx_off` 32-bit words, and `0x1C+idx_off..` `u16` indices.
+#[must_use]
+pub fn convert_occluder_mesh(d: &[u8]) -> Vec<u8> {
     // 0x00..0x18: 6 f32 AABB; 0x18: u32 payload_size; 0x1C: u16 v_cnt, u16 i_cnt;
     // 0x20..0x2C: u32 vert_off, idx_off, edge_off (relative to 0x1C);
     // 0x1C+edge_off..0x1C+idx_off: u32/f32 words; 0x1C+idx_off..end: u16 indices.
@@ -686,5 +696,80 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ports_bf1943_irradiance_and_occluder_to_pc_le() {
+        // IrradianceVolume: 6 f32 AABB + 3 u32 dims (2x2x2) + 8 voxel bytes
+        let mut irr = Vec::new();
+        for f in [-1.0f32, -2.0, -3.0, 1.0, 2.0, 3.0] {
+            irr.extend_from_slice(&f.to_be_bytes());
+        }
+        for dim in [2u32, 2, 2] {
+            irr.extend_from_slice(&dim.to_be_bytes());
+        }
+        irr.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+
+        // OccluderMesh: 6 f32 AABB + u32 payload_size + u16 v_cnt + u16 i_cnt + 3 u32 offsets + 3 f32 vert + 3 u16 idx
+        let mut occ = Vec::new();
+        for f in [-5.0f32, 0.0, -5.0, 5.0, 4.0, 5.0] {
+            occ.extend_from_slice(&f.to_be_bytes());
+        }
+        occ.extend_from_slice(&34u32.to_be_bytes()); // payload_size
+        occ.extend_from_slice(&1u16.to_be_bytes()); // v_cnt
+        occ.extend_from_slice(&3u16.to_be_bytes()); // i_cnt
+        occ.extend_from_slice(&16u32.to_be_bytes()); // vert_off (0x1C + 16 = 0x2C = 44)
+        occ.extend_from_slice(&28u32.to_be_bytes()); // idx_off  (0x1C + 28 = 56)
+        occ.extend_from_slice(&16u32.to_be_bytes()); // edge_off
+        for f in [1.5f32, 2.5, 3.5] {
+            occ.extend_from_slice(&f.to_be_bytes());
+        }
+        for idx in [0u16, 1, 2] {
+            occ.extend_from_slice(&idx.to_be_bytes());
+        }
+
+        let arc = Bundle::new(vec![
+            BundleEntry::new("objects/hut_irradiance.res", "IrradianceVolume", irr),
+            BundleEntry::new("objects/hut_occludermesh.res", "OccluderMesh", occ),
+        ]);
+        let raw = arc.to_bytes_zipped(false).unwrap_or_default();
+        let (out_bytes, report) = port_fbrb_bytes(&raw, &PortOptions::default()).unwrap_or_default();
+        assert_eq!(report.converted, 2);
+        assert_eq!(report.by_kind.get("IrradianceVolume -> PC"), Some(&1));
+        assert_eq!(report.by_kind.get("OccluderMesh -> PC"), Some(&1));
+
+        let parsed = Bundle::parse(&out_bytes).unwrap_or_default();
+        let pc_irr = parsed.entries.first().map_or_default(|e| e.data.as_slice());
+        assert_eq!(
+            f32::from_le_bytes(pc_irr.get(0..4).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])),
+            -1.0
+        );
+        assert_eq!(
+            u32::from_le_bytes(pc_irr.get(24..28).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])),
+            2
+        );
+        assert_eq!(pc_irr.get(36..44), Some([10, 20, 30, 40, 50, 60, 70, 80].as_slice()));
+
+        let pc_occ = parsed.entries.get(1).map_or_default(|e| e.data.as_slice());
+        assert_eq!(
+            u16::from_le_bytes(pc_occ.get(28..30).and_then(|s| s.try_into().ok()).unwrap_or([0; 2])),
+            1
+        );
+        assert_eq!(
+            u16::from_le_bytes(pc_occ.get(30..32).and_then(|s| s.try_into().ok()).unwrap_or([0; 2])),
+            3
+        );
+        assert_eq!(
+            f32::from_le_bytes(pc_occ.get(44..48).and_then(|s| s.try_into().ok()).unwrap_or([0; 4])),
+            1.5
+        );
+        assert_eq!(
+            u16::from_le_bytes(pc_occ.get(56..58).and_then(|s| s.try_into().ok()).unwrap_or([0; 2])),
+            0
+        );
+        assert_eq!(
+            u16::from_le_bytes(pc_occ.get(60..62).and_then(|s| s.try_into().ok()).unwrap_or([0; 2])),
+            2
+        );
     }
 }

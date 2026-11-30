@@ -356,11 +356,16 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         #[cfg(feature = "frostbite")]
         "shader-coverage" | "mesh-names" | "shader-inventory" | "xbox-entries" => {
             let mut stock = std::collections::HashSet::new();
+            let mut stock_hashes = std::collections::HashMap::new();
+            let mut emit_hashes = false;
             let mut extra: Vec<String> = Vec::new();
             let mut files = Vec::new();
             let mut i = 1;
             while let Some(a) = args.get(i) {
-                if a == "--meshes-of" {
+                if a == "--hashes" {
+                    emit_hashes = true;
+                    i += 1;
+                } else if a == "--meshes-of" {
                     // a shared bundle whose mesh sets the level's databases draw (BF1943's ww2_common)
                     let f = args.get(i + 1).ok_or("--meshes-of needs a bundle")?;
                     let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
@@ -370,7 +375,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 } else if a == "--stock" {
                     let f = args.get(i + 1).ok_or("--stock needs a file")?;
                     let t = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
-                    stock.extend(t.lines().map(|l| l.trim().to_owned()).filter(|l| !l.is_empty()));
+                    for line in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        if let Some((name, sha)) = line.split_once('\t') {
+                            stock_hashes.insert(name.trim().to_ascii_lowercase(), sha.trim().to_owned());
+                        } else {
+                            stock.insert(line.to_ascii_lowercase());
+                        }
+                    }
                     i += 2;
                 } else {
                     files.push(a.clone());
@@ -394,15 +405,20 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 if cmd == "mesh-names" {
-                    for n in x360_frostbite_shaders::coverage::mesh_names(&arc) {
-                        outln(&n);
+                    if emit_hashes {
+                        for (n, sha) in x360_frostbite_shaders::coverage::mesh_hashes(&arc) {
+                            outln(&format!("{n}\t{sha}"));
+                        }
+                    } else {
+                        for n in x360_frostbite_shaders::coverage::mesh_names(&arc) {
+                            outln(&n);
+                        }
                     }
                     continue;
                 }
-                let (own, twins, tables) = x360_frostbite_shaders::coverage::coverage_with(&arc, &stock, &extra)?;
-                outln(&format!(
-                    "== {f}: own mesh sets {own} (stock-named twins left out: {twins})"
-                ));
+                let (own, twins, tables) =
+                    x360_frostbite_shaders::coverage::coverage_with_twins(&arc, &stock, &stock_hashes, &extra)?;
+                outln(&format!("== {f}: own mesh sets {own} (DICE twins: {twins})"));
                 for (dx, routed, table) in tables {
                     let mut tot: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
                     for row in table.values() {
