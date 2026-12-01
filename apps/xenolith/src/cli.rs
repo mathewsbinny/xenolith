@@ -456,6 +456,36 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             ));
             Ok(())
         }
+        #[cfg(feature = "frostbite")]
+        "port-bf1943-undergrowth" => {
+            let (Some(xb_common), Some(xb_level), Some(pc_level), Some(outp)) =
+                (args.get(1), args.get(2), args.get(3), args.get(4))
+            else {
+                return Err(
+                    "usage: xenolith port-bf1943-undergrowth <xbox_levels_common.fbrb> <xbox_level.fbrb> <pc_level.fbrb> <out.fbrb>".into(),
+                );
+            };
+            let xc = x360_frostbite::fbrb::Bundle::parse(
+                &fs::read(xb_common).map_err(|e| format!("read {xb_common}: {e}"))?,
+            )
+            .map_err(|e| e.to_string())?;
+            let xl = x360_frostbite::fbrb::Bundle::parse(
+                &fs::read(xb_level).map_err(|e| format!("read {xb_level}: {e}"))?,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut pl = x360_frostbite::fbrb::Bundle::parse(
+                &fs::read(pc_level).map_err(|e| format!("read {pc_level}: {e}"))?,
+            )
+            .map_err(|e| e.to_string())?;
+            let rep = x360_frostbite::bundle_port::port_bf1943_undergrowth_meshes(&xc, &xl, &mut pl);
+            let out_bytes = pl.to_bytes_zipped(true).map_err(|e| e.to_string())?;
+            fs::write(outp, &out_bytes).map_err(|e| format!("write {outp}: {e}"))?;
+            outln(&format!(
+                "SCR4b BF1943 undergrowth meshes: {} converted, {} skipped -> {outp}",
+                rep.converted, rep.skipped
+            ));
+            Ok(())
+        }
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "port-bf1943-soldier-sounds" => {
             let (Some(xb), Some(pc), Some(outp)) = (args.get(1), args.get(2), args.get(3)) else {

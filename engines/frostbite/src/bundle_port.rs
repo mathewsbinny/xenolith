@@ -647,6 +647,93 @@ fn lookup_mesh_layout<'a>(
     layouts.get(buf.as_slice())
 }
 
+/// Returns `true` if `name` is one of BF1943's native undergrowth mesh resources (`SCR4b` / `AUD-D5`:
+/// `Objects/Undergrowth/Beach_grass_01_Mesh*` or `Objects/Undergrowth/Fern02_Mesh*`) that OPFOR's
+/// `UG_STANDIN` step previously replaced with non-BF1943 1-part geometry.
+#[must_use]
+pub fn is_bf1943_undergrowth_mesh(name: &str) -> bool {
+    let low = name.to_ascii_lowercase().replace('\\', "/");
+    low.starts_with("objects/undergrowth/beach_grass_01_mesh")
+        || low.starts_with("objects/undergrowth/fern02_mesh")
+}
+
+/// Summary of a [`port_bf1943_undergrowth_meshes`] run (`SCR4b`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UndergrowthPortReport {
+    /// Undergrowth mesh resources converted from Xbox 360 -> PC LE (`RigidMeshSet`, `MeshData`, `SootMesh`).
+    pub converted: usize,
+    /// Undergrowth mesh resources that could not be converted (skipped).
+    pub skipped: usize,
+}
+
+/// Ports BF1943's native 2-part undergrowth meshes (`Beach_grass_01_Mesh`, `Fern02_Mesh`) from Xbox
+/// `levels-common-00.fbrb` into a PC BF1943 `level-00.fbrb` using `xbox_level`'s console shader
+/// database for vertex layout resolution (`SCR4b` / `O6` out).
+#[must_use]
+pub fn port_bf1943_undergrowth_meshes(
+    xbox_common: &Bundle,
+    xbox_level: &Bundle,
+    pc_level: &mut Bundle,
+) -> UndergrowthPortReport {
+    let mut layouts = LayoutMap::new();
+    for entry in &xbox_level.entries {
+        if matches!(
+            entry.type_name.as_str(),
+            "ShaderDatabase" | "Dx9ShaderDatabase" | "Dx10ShaderDatabase" | "Dx11ShaderDatabase"
+        ) && !entry.data.is_empty()
+        {
+            for (name, console_body) in meshconv::console_layouts(&entry.data) {
+                if let Some(pc_body) = bfbc1::build_pc_layout_body(&console_body) {
+                    let lower = name.to_ascii_lowercase();
+                    if let Some(slash) = lower.iter().rposition(|&b| b == b'/')
+                        && let Some(parent) = lower.get(..slash)
+                    {
+                        layouts
+                            .entry(parent.to_vec())
+                            .or_insert_with(|| (console_body.clone(), pc_body.clone()));
+                    }
+                    layouts.entry(lower).or_insert((console_body, pc_body));
+                }
+            }
+        }
+    }
+
+    let streams = StreamMap::new();
+    let opts = PortOptions::default();
+    let mut existing: HashMap<String, usize> = pc_level
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name.to_ascii_lowercase().replace('\\', "/"), i))
+        .collect();
+    let mut rep = UndergrowthPortReport::default();
+
+    for entry in &xbox_common.entries {
+        if entry.flags == 0 || !is_bf1943_undergrowth_mesh(&entry.name) {
+            continue;
+        }
+        let (converted_entry, status) = convert_one(entry, &opts, &layouts, &streams);
+        match status {
+            EntryStatus::Converted(_) | EntryStatus::Passthrough => {
+                let key = converted_entry.name.to_ascii_lowercase().replace('\\', "/");
+                if let Some(&idx) = existing.get(&key) {
+                    if let Some(slot) = pc_level.entries.get_mut(idx) {
+                        *slot = converted_entry;
+                    }
+                } else {
+                    existing.insert(key, pc_level.entries.len());
+                    pc_level.entries.push(converted_entry);
+                }
+                rep.converted += 1;
+            }
+            EntryStatus::Skipped(_) => {
+                rep.skipped += 1;
+            }
+        }
+    }
+    rep
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,5 +858,14 @@ mod tests {
             u16::from_le_bytes(pc_occ.get(60..62).and_then(|s| s.try_into().ok()).unwrap_or([0; 2])),
             2
         );
+    }
+
+    #[test]
+    fn scr4b_undergrowth_mesh_filter_matches_beach_grass_and_fern02() {
+        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Beach_grass_01_Mesh.res"));
+        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Beach_grass_01_Mesh_lod0_data.res"));
+        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Fern02_Mesh.res"));
+        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Fern02_Mesh_lod0_Soot.res"));
+        assert!(!is_bf1943_undergrowth_mesh("Objects/Undergrowth/Palm_01_Mesh.res"));
     }
 }
