@@ -295,3 +295,184 @@ pub fn decode(b: &[u8], source: &str, streams: &[Option<&[u8]>; 3]) -> Option<(V
     }
     Some((out, channels?, rate?))
 }
+
+/// Prefixes of BF1943's native soldier sound chains and waves in Xbox `levels-common-00.fbrb` (`CV12b`).
+pub const BF1943_SOLDIER_SOUND_PREFIXES: &[&str] = &[
+    "objects/soldiers/common/defaultsoldiersound",
+    "sound/character/clothing/",
+    "sound/character/fx/",
+    "sound/character/death_screams/",
+    "sound/character/equipment/parachute_activate",
+    "sound/character/footsteps/ladder/climb_ladder",
+    "sound/character/swim/swim_forward",
+    "sound/maoism/bullet_impacts/bullet_impact_soldier_body",
+    "sound/weapons/deploy/generic_deploy",
+    "sound/weapons/deploy/generic_zoom_iron_sight",
+];
+
+/// Summary of a [`port_bf1943_soldier_sounds`] run (`CV12b`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SoldierSoundReport {
+    /// Xbox `Wave` entries decoded from EA-XMA and re-encoded as PC EA-XAS.
+    pub waves_converted: usize,
+    /// Xbox `Wave` entries that failed conversion (skipped).
+    pub waves_failed: usize,
+    /// Soldier sound `.dbx` partitions copied/upgraded into the PC bundle.
+    pub dbxs_copied: usize,
+    /// Whether `Objects/Soldiers/Common/DefaultSoldierSound_Vietnam.dbx` was rewired to BF1943's chains.
+    pub vietnam_rewired: bool,
+}
+
+/// Returns `true` if `name` belongs to BF1943's native soldier sound chains (`CV12b`).
+#[must_use]
+pub fn is_bf1943_soldier_sound_entry(name: &str) -> bool {
+    let low = name.to_ascii_lowercase().replace('\\', "/");
+    BF1943_SOLDIER_SOUND_PREFIXES
+        .iter()
+        .any(|p| low.starts_with(p))
+}
+
+/// Rewires `DefaultSoldierSound_Vietnam.dbx` XML so all soldier foley, sprint, freefall, and
+/// bullet-impact chains point at BF1943's native ported sound partitions instead of Vietnam stand-ins.
+#[must_use]
+pub fn rewire_soldier_sound_xml(xml: &str) -> (String, usize) {
+    const REPLACEMENTS: &[(&str, &str)] = &[
+        (
+            "sound/character/fx/free_fall_01/3b7aa1b0-ffca-4eb1-8f1e-f6866dff2c88",
+            "sound/character/fx/freefall/a182dfcb-8d1e-48d3-a41c-77dc0045fd2f",
+        ),
+        (
+            "sound/maoism/bullet_impacts/bullet_impact_soldier_body_vietnam/144db083-942f-47d2-8c7b-1bcc3ef65a4d",
+            "sound/maoism/bullet_impacts/bullet_impact_soldier_body/4e448a56-a8d1-4135-a223-5bbc4d64e582",
+        ),
+    ];
+    let mut out = xml.to_owned();
+    let mut hits = 0usize;
+    for &(old_ref, new_ref) in REPLACEMENTS {
+        if out.contains(old_ref) {
+            out = out.replace(old_ref, new_ref);
+            hits += 1;
+        }
+    }
+    // Ensure ClothesSound and SprintSound point at BF1943's native chains if they were null/empty
+    for (field, target) in [
+        (
+            "ClothesSound",
+            "sound/character/clothing/clothes_move/55232cad-302f-45f4-a794-ad8aec26fc45",
+        ),
+        (
+            "SprintSound",
+            "sound/character/clothing/clothes_sprint_common/49bfd43e-6f41-40d8-afa4-7601f26b5726",
+        ),
+    ] {
+        let null_tag = format!("<ref name=\"{field}\" partitionGuid=\"null\" />");
+        let empty_tag = format!("<ref name=\"{field}\" />");
+        let filled = format!("<ref name=\"{field}\">{target}</ref>");
+        if out.contains(&null_tag) {
+            out = out.replace(&null_tag, &filled);
+            hits += 1;
+        } else if out.contains(&empty_tag) {
+            out = out.replace(&empty_tag, &filled);
+            hits += 1;
+        }
+    }
+    (out, hits)
+}
+
+/// Ports BF1943's native soldier sound chains and EA-XMA waves from Xbox `levels-common-00.fbrb`
+/// into a PC `ww2_common/level-00.fbrb` bundle, retiring the Vietnam soldier sound stand-in (`CV12b`).
+///
+/// # Errors
+/// Returns an error if XML reimport of `DefaultSoldierSound_Vietnam.dbx` fails.
+pub fn port_bf1943_soldier_sounds(
+    xbox_common: &crate::fbrb::Bundle,
+    pc_ww2_common: &mut crate::fbrb::Bundle,
+) -> Result<SoldierSoundReport, String> {
+    let mut rep = SoldierSoundReport::default();
+    let mut existing: std::collections::HashMap<String, usize> = pc_ww2_common
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.name.to_ascii_lowercase().replace('\\', "/"), i))
+        .collect();
+
+    for e in &xbox_common.entries {
+        if e.flags == 0 || !is_bf1943_soldier_sound_entry(&e.name) {
+            continue;
+        }
+        let key = e.name.to_ascii_lowercase().replace('\\', "/");
+        if e.type_name == "Wave" {
+            let Some(pc_wave) = convert(&e.data, "bf1943", &[None, None, None], 0) else {
+                rep.waves_failed += 1;
+                continue;
+            };
+            let entry = crate::fbrb::BundleEntry::new(e.name.clone(), "Wave", pc_wave);
+            if let Some(&idx) = existing.get(&key) {
+                if let Some(slot) = pc_ww2_common.entries.get_mut(idx) {
+                    *slot = entry;
+                }
+            } else {
+                existing.insert(key, pc_ww2_common.entries.len());
+                pc_ww2_common.entries.push(entry);
+            }
+            rep.waves_converted += 1;
+        } else if key.ends_with(".dbx") {
+            let entry = crate::fbrb::BundleEntry::new(e.name.clone(), e.type_name.clone(), e.data.clone());
+            if let Some(&idx) = existing.get(&key) {
+                if let Some(slot) = pc_ww2_common.entries.get_mut(idx) {
+                    *slot = entry;
+                }
+            } else {
+                existing.insert(key, pc_ww2_common.entries.len());
+                pc_ww2_common.entries.push(entry);
+            }
+            rep.dbxs_copied += 1;
+        }
+    }
+
+    // Rewire DefaultSoldierSound_Vietnam.dbx so all WW2 soldiers play BF1943's native soldier chains
+    if let Some(&idx) = existing.get("objects/soldiers/common/defaultsoldiersound_vietnam.dbx")
+        && let Some(slot) = pc_ww2_common.entries.get_mut(idx)
+        && let Ok(xml) = crate::dbx::to_xml(&slot.data)
+    {
+        let (rewired, hits) = rewire_soldier_sound_xml(&xml);
+        if hits > 0 {
+            let (rebuilt, _) = crate::dbxedit::reimport(&rewired, &slot.data)
+                .map_err(|err| format!("rewire DefaultSoldierSound_Vietnam.dbx: {err}"))?;
+            slot.data = rebuilt;
+            rep.vietnam_rewired = true;
+        }
+    }
+
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod cv12b_tests {
+    use super::*;
+
+    #[test]
+    fn rewire_soldier_sound_replaces_vietnam_chains_with_bf1943() {
+        let xml = concat!(
+            "<ref name=\"FreeFallingSound\">sound/character/fx/free_fall_01/3b7aa1b0-ffca-4eb1-8f1e-f6866dff2c88</ref>\n",
+            "<ref name=\"BulletImpactSound\">sound/maoism/bullet_impacts/bullet_impact_soldier_body_vietnam/144db083-942f-47d2-8c7b-1bcc3ef65a4d</ref>\n",
+            "<ref name=\"ClothesSound\" />\n",
+            "<ref name=\"SprintSound\" partitionGuid=\"null\" />\n",
+        );
+        let (out, hits) = rewire_soldier_sound_xml(xml);
+        assert_eq!(hits, 4);
+        assert!(out.contains("sound/character/fx/freefall/a182dfcb-8d1e-48d3-a41c-77dc0045fd2f"));
+        assert!(out.contains("sound/maoism/bullet_impacts/bullet_impact_soldier_body/4e448a56-a8d1-4135-a223-5bbc4d64e582"));
+        assert!(out.contains("sound/character/clothing/clothes_move/55232cad-302f-45f4-a794-ad8aec26fc45"));
+        assert!(out.contains("sound/character/clothing/clothes_sprint_common/49bfd43e-6f41-40d8-afa4-7601f26b5726"));
+        assert!(!out.contains("vietnam"));
+    }
+
+    #[test]
+    fn bf1943_soldier_sound_entry_filter_matches_expected_chains() {
+        assert!(is_bf1943_soldier_sound_entry("Objects/Soldiers/Common/DefaultSoldierSound.dbx"));
+        assert!(is_bf1943_soldier_sound_entry("Sound/Character/Clothing/Clothes_Movement_01_Wave.res"));
+        assert!(is_bf1943_soldier_sound_entry("Sound/Character/FX/Sprint_Recovery_Breathing.dbx"));
+        assert!(!is_bf1943_soldier_sound_entry("Sound/Weapons/Handheld/Vietnam/NAM_rif_M16A1.dbx"));
+    }
+}

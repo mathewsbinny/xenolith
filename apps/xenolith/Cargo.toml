@@ -13,7 +13,12 @@ path = "src/main.rs"
 
 [features]
 default = ["frostbite", "xma"]
-frostbite = ["dep:x360-frostbite", "dep:x360-frostbite-shaders"]
+frostbite = [
+    "dep:x360-frostbite",
+    "dep:x360-frostbite-shaders",
+    "dep:xenolith-port-bfbc2-console",
+    "dep:xenolith-port-bf1943",
+]
 xma = ["dep:x360-xma", "x360-frostbite?/xma"]
 
 [dependencies]
@@ -30,6 +35,8 @@ x360-havok.workspace = true
 x360-granny.workspace = true
 x360-frostbite = { workspace = true, optional = true, default-features = false }
 x360-frostbite-shaders = { workspace = true, optional = true }
+xenolith-port-bfbc2-console = { workspace = true, optional = true }
+xenolith-port-bf1943 = { workspace = true, optional = true }
 x360-xma = { workspace = true, optional = true }
 
 [lints]

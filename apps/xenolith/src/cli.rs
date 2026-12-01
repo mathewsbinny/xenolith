@@ -292,6 +292,190 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             outln(&format!("Unpacked {written} entries -> {out_dir}"));
             Ok(())
         }
+        "contract" => {
+            let contract = serde_json::json!({
+                "schema": "xenolith-cli-contract/1",
+                "contract_version": 1,
+                "package_version": env!("CARGO_PKG_VERSION"),
+                "features": {
+                    "frostbite": cfg!(feature = "frostbite"),
+                    "xma": cfg!(feature = "xma"),
+                },
+                "bfbc1_upgraders": [
+                    "dbx-schema",
+                    "sound-template-wires",
+                    "havok-5.5-to-6.5",
+                    "hpd-inplace-to-runtime",
+                    "terrain-heightfield",
+                    "dedup-fbrb",
+                ],
+                "commands": [
+                    "contract",
+                    "port-fbrb",
+                    "port-streaming-sounds",
+                    "port-bf1943-soldier-sounds",
+                    "port-onslaught",
+                    "port-bf1943",
+                    "upgrade-bfbc1-sound-templates",
+                    "bfbc1-level-shaders",
+                    "bf1943-level-shaders",
+                    "onslaught-level-shaders",
+                    "gunrack-shaders",
+                    "export-bf1943-menu",
+                    "upgrade-hpd",
+                    "make-sector-offsets",
+                    "dedup-fbrb",
+                ],
+            });
+            outln(&contract.to_string());
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "upgrade-bfbc1-sound-templates" => {
+            let (Some(inp), Some(outp)) = (args.get(1), args.get(2)) else {
+                return Err("usage: xenolith upgrade-bfbc1-sound-templates <in.fbrb> <out.fbrb>".into());
+            };
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            let mut arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+            let rules = x360_frostbite::bfbc1::DbxSchemaRules::default();
+            let mut upgraded = 0usize;
+            for e in &mut arc.entries {
+                if e.flags == 0 || !e.name.to_ascii_lowercase().ends_with(".dbx") {
+                    continue;
+                }
+                if !e.data.windows(b"Audio.SoundTemplate".len()).any(|w| w == b"Audio.SoundTemplate") {
+                    continue;
+                }
+                if let Ok((new_bytes, _rep)) = x360_frostbite::bfbc1::upgrade_dbx_bytes(&e.data, &rules)
+                    && new_bytes != e.data
+                {
+                    e.data = new_bytes;
+                    upgraded += 1;
+                }
+            }
+            let out_bytes = arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
+            fs::write(outp, &out_bytes).map_err(|e| format!("write {outp}: {e}"))?;
+            outln(&format!(
+                "Upgraded {upgraded} BFBC1 Audio.SoundTemplate DBX(s) -> {outp}"
+            ));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "port-onslaught" => {
+            let (Some(xb_dir), Some(stock_dir), Some(pc_dir)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: xenolith port-onslaught <xbox_levels_dir> <stock_pc_levels_dir> <pc_onslaught_levels_dir> [--out <dir>] [--level <ons_mp_002>] [--filter <prefix>]".into(),
+                );
+            };
+            let mut out_levels_dir = None;
+            let mut only_level = None;
+            let mut filters = Vec::new();
+            let mut i = 4usize;
+            while let Some(a) = args.get(i) {
+                match a.as_str() {
+                    "--out" => {
+                        out_levels_dir = Some(std::path::PathBuf::from(
+                            args.get(i + 1).ok_or("--out needs a path")?,
+                        ));
+                        i += 2;
+                    }
+                    "--level" => {
+                        only_level = Some(args.get(i + 1).ok_or("--level needs a name")?.clone());
+                        i += 2;
+                    }
+                    "--filter" => {
+                        filters.push(args.get(i + 1).ok_or("--filter needs a prefix")?.clone());
+                        i += 2;
+                    }
+                    other => return Err(format!("port-onslaught: unknown flag `{other}`")),
+                }
+            }
+            let inp = xenolith_port_bfbc2_console::OnslaughtShaderInputs {
+                xbox_levels_dir: std::path::PathBuf::from(xb_dir),
+                stock_pc_levels_dir: std::path::PathBuf::from(stock_dir),
+                pc_onslaught_levels_dir: std::path::PathBuf::from(pc_dir),
+                out_levels_dir,
+                only_level,
+                filters,
+            };
+            let mut log = |m: &str| outln(m);
+            let res = xenolith_port_bfbc2_console::translate_onslaught_levels(&inp, &mut log)
+                .map_err(|e| e.to_string())?;
+            outln(&format!("XM6 port-onslaught complete: {} level(s) translated", res.len()));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "port-bf1943" => {
+            let (Some(xb_dir), Some(pc_dir)) = (args.get(1), args.get(2)) else {
+                return Err(
+                    "usage: xenolith port-bf1943 <xbox_levels_dir> <pc_levels_dir> [--out <dir>] [--level <wake_island_s>] [--weapons] [--no-soldier-sounds]".into(),
+                );
+            };
+            let mut out_levels_dir = None;
+            let mut only_level = None;
+            let mut weapons = false;
+            let mut port_soldier_sounds = true;
+            let mut i = 3usize;
+            while let Some(a) = args.get(i) {
+                match a.as_str() {
+                    "--out" => {
+                        out_levels_dir = Some(std::path::PathBuf::from(
+                            args.get(i + 1).ok_or("--out needs a path")?,
+                        ));
+                        i += 2;
+                    }
+                    "--level" => {
+                        only_level = Some(args.get(i + 1).ok_or("--level needs a name")?.clone());
+                        i += 2;
+                    }
+                    "--weapons" => {
+                        weapons = true;
+                        i += 1;
+                    }
+                    "--no-soldier-sounds" => {
+                        port_soldier_sounds = false;
+                        i += 1;
+                    }
+                    other => return Err(format!("port-bf1943: unknown flag `{other}`")),
+                }
+            }
+            let inp = xenolith_port_bf1943::Bf1943PortInputs {
+                xbox_levels_dir: std::path::PathBuf::from(xb_dir),
+                pc_levels_dir: std::path::PathBuf::from(pc_dir),
+                out_levels_dir,
+                only_level,
+                weapons,
+                port_soldier_sounds,
+            };
+            let mut log = |m: &str| outln(m);
+            let sum = xenolith_port_bf1943::run_bf1943_port(&inp, &mut log).map_err(|e| e.to_string())?;
+            outln(&format!(
+                "XM7 port-bf1943 complete: {} level(s), {} soldier waves converted",
+                sum.levels_translated.len(),
+                sum.soldier_waves_converted
+            ));
+            Ok(())
+        }
+        #[cfg(all(feature = "frostbite", feature = "xma"))]
+        "port-bf1943-soldier-sounds" => {
+            let (Some(xb), Some(pc), Some(outp)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: xenolith port-bf1943-soldier-sounds <xbox_levels_common.fbrb> <pc_ww2_common.fbrb> <out.fbrb>".into(),
+                );
+            };
+            let xb_raw = fs::read(xb).map_err(|e| format!("read {xb}: {e}"))?;
+            let pc_raw = fs::read(pc).map_err(|e| format!("read {pc}: {e}"))?;
+            let xb_arc = x360_frostbite::fbrb::Bundle::parse(&xb_raw).map_err(|e| e.to_string())?;
+            let mut pc_arc = x360_frostbite::fbrb::Bundle::parse(&pc_raw).map_err(|e| e.to_string())?;
+            let rep = x360_frostbite::wavport::port_bf1943_soldier_sounds(&xb_arc, &mut pc_arc)?;
+            let out_bytes = pc_arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
+            fs::write(outp, &out_bytes).map_err(|e| format!("write {outp}: {e}"))?;
+            outln(&format!(
+                "CV12b BF1943 soldier sounds: {} waves converted ({} failed), {} dbxs copied, vietnam_rewired={} -> {outp}",
+                rep.waves_converted, rep.waves_failed, rep.dbxs_copied, rep.vietnam_rewired
+            ));
+            Ok(())
+        }
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "port-streaming-sounds" => {
             let mut wave_paths: Vec<String> = Vec::new();

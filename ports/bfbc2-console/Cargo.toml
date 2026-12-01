@@ -1,0 +1,16 @@
+[package]
+name = "xenolith-port-bfbc2-console"
+description = "Console Onslaught (BFBC2 Xbox 360 DLC) port pipeline, stage manifest, and native shader translation (XM6)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+x360-frostbite-shaders.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

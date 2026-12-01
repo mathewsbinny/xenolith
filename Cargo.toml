@@ -25,6 +25,8 @@ members = [
     "engines/frostbite-core",
     "engines/frostbite",
     "engines/frostbite-shaders",
+    "ports/bfbc2-console",
+    "ports/bf1943",
     "apps/xenolith",
 ]
 
@@ -45,6 +47,8 @@ x360-granny = { path = "middleware/granny" }
 frostbite-core = { path = "engines/frostbite-core" }
 x360-frostbite = { path = "engines/frostbite" }
 x360-frostbite-shaders = { path = "engines/frostbite-shaders" }
+xenolith-port-bfbc2-console = { path = "ports/bfbc2-console" }
+xenolith-port-bf1943 = { path = "ports/bf1943" }
 
 thiserror = "=2.0.21"
 rayon = "=1.12.0"

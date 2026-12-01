@@ -3940,6 +3940,8 @@ dependencies = [
  "x360-xenos-shader",
  "x360-xenos-texture",
  "x360-xma",
+ "xenolith-port-bf1943",
+ "xenolith-port-bfbc2-console",
 ]
 
 [[package]]
@@ -3950,6 +3952,25 @@ dependencies = [
  "serde",
  "serde_json",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "xenolith-port-bf1943"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "x360-frostbite",
+ "x360-frostbite-shaders",
+]
+
+[[package]]
+name = "xenolith-port-bfbc2-console"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+ "x360-frostbite-shaders",
 ]
 
 [[package]]
