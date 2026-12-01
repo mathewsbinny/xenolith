@@ -34,7 +34,8 @@ pub use self::dbx::{
     DbxSchemaRules, DbxUpgradeReport, DefaultField, build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
 };
 pub use self::dedup::{
-    DedupPartitionProof, deduplicate_common_entries, deduplicate_common_entries_guid_aware, verify_dedup_content,
+    DedupOptions, DedupPartitionProof, deduplicate_common_entries, deduplicate_common_entries_guid_aware,
+    deduplicate_common_entries_with_options, verify_dedup_content,
 };
 pub use self::havok::{
     HavokExeData, HavokHeaderInfo, HavokPortContext, HavokSanityFinding, HavokUpgradeReport,

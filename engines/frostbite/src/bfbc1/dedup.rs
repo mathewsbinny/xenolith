@@ -3,7 +3,44 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::dbx;
 use crate::fbrb::Bundle;
+
+/// Structural part/health-state signature of a `StaticModelEntityData` DBX partition
+/// (`StaticModelEntityData.Components` counts and paired `PartComponentData.HealthStates` counts).
+///
+/// Returns `None` for non-`StaticModelEntityData` partitions (such as vehicles, which are
+/// intentionally deduplicated against PC BFBC2's `sp_common`/`mp_common`).
+///
+/// DICE reused the same partition/instance GUIDs between BFBC1 (Destruction 1.0) and BFBC2
+/// (Destruction 2.0) on props like `WallWooden_t01v01_Br` (1 part -> 6 parts),
+/// `WallWooden_t01v02_Br` (1 -> 5), `RoadsideRail_t01v01` (0 -> 1), and `GateCheckpoint` (0 -> 2).
+/// Deduplicating those against BC2's `sp_common`/`mp_common` causes `StaticModelGroupMember`
+/// (`0x0071C5B6`/`0x0071C5C2`) to read past `FirstPartHealthStateIndices` and Havok
+/// (`0x00A9E881`) to index mismatched child shapes.
+fn dbx_static_model_part_signature(data: &[u8]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let tree = dbx::parse_tree(data).ok()?;
+    let mut sm_comps = Vec::new();
+    let mut part_hs = Vec::new();
+    for root in tree.roots() {
+        for inst in root.children() {
+            let Some(ty) = inst.attr("type") else {
+                continue;
+            };
+            if ty.contains("StaticModelEntityData") {
+                let count = inst.child("Components").map_or(0, |c| c.children().count());
+                sm_comps.push(count);
+            } else if ty.contains("PartComponentData") {
+                let count = inst.child("HealthStates").map_or(0, |c| c.children().count());
+                part_hs.push(count);
+            }
+        }
+    }
+    if sm_comps.is_empty() {
+        return None;
+    }
+    Some((sm_comps, part_hs))
+}
 /// Removes entries from a self-contained BFBC1 `level-00.fbrb` archive whose case-insensitive
 /// paths already exist in a shared `bfbc1_common` archive, returning `(deduped_archive, removed_count)`.
 #[must_use]
@@ -85,6 +122,34 @@ fn is_stem_protected(lower: &str, protected_stems: &BTreeSet<String>) -> bool {
     false
 }
 
+/// Options controlling GUID-aware deduplication of a BFBC1 level archive against PC `mp_common`/`sp_common`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DedupOptions {
+    /// When `true`, preserves BFBC1 weapon/projectile tuning DBX partitions (`WeaponFiringData`,
+    /// `FiringFunctionData`, `BulletEntityData`, `SoldierWeaponData`) whose contents differ from
+    /// PC `mp_common`/`sp_common`, keeping BFBC1's authentic fire rate, recoil, and damage feel.
+    pub preserve_weapon_tuning: bool,
+}
+
+fn is_weapon_tuning_dbx(data: &[u8]) -> bool {
+    let Ok(tree) = dbx::parse_tree(data) else {
+        return false;
+    };
+    for root in tree.roots() {
+        for inst in root.children() {
+            if let Some(ty) = inst.attr("type")
+                && (ty.contains("WeaponFiringData")
+                    || ty.contains("FiringFunctionData")
+                    || ty.contains("BulletEntityData")
+                    || ty.contains("SoldierWeaponData"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// GUID-aware deduplication of a BFBC1 level archive against PC BFBC2's `mp_common`.
 ///
 /// Removes entries whose path exists in `common_arc`, **except** when any DBX in `level_arc`
@@ -93,8 +158,20 @@ fn is_stem_protected(lower: &str, protected_stems: &BTreeSet<String>) -> bool {
 /// `<partition>_*`) are preserved from `level_arc`.
 #[must_use]
 pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bundle) -> (Bundle, usize) {
+    deduplicate_common_entries_with_options(level_arc, common_arc, DedupOptions::default())
+}
+
+/// GUID-aware deduplication with explicit [`DedupOptions`] (including optional BFBC1 weapon-tuning
+/// preservation).
+#[must_use]
+pub fn deduplicate_common_entries_with_options(
+    level_arc: &Bundle,
+    common_arc: &Bundle,
+    opts: DedupOptions,
+) -> (Bundle, usize) {
     let mut common_paths = BTreeSet::new();
     let mut common_dbx: BTreeMap<String, &[u8]> = BTreeMap::new();
+    let mut common_types: BTreeMap<String, &str> = BTreeMap::new();
     for entry in &common_arc.entries {
         if entry.data.is_empty() || entry.flags == 0 {
             continue;
@@ -103,6 +180,7 @@ pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bu
         if let Some(stem) = lower.strip_suffix(".dbx") {
             common_dbx.insert(stem.to_owned(), entry.data.as_slice());
         }
+        common_types.insert(lower.clone(), entry.type_name.as_str());
         common_paths.insert(lower);
     }
 
@@ -147,6 +225,41 @@ pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bu
                         protected_stems.insert(part);
                     }
                 }
+            }
+        }
+    }
+
+    // Protect any shared `StaticModelEntityData` DBX whose `Components` or `HealthStates`
+    // topology differs between BFBC1 and `common_arc` (excluding vehicles, which return `None`),
+    // AND any shared `.res` whose Frostbite resource type changed (e.g. `CompositeMeshSet` in
+    // BFBC1 vs `RigidMeshSet` in BFBC2 on `wallstandheight_t01v02` and `pilebricks_t01v01_br`).
+    for entry in &level_arc.entries {
+        let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
+        if let Some(stem) = lower.strip_suffix(".dbx") {
+            if !protected_stems.contains(stem)
+                && let Some(&com_bytes) = common_dbx.get(stem)
+            {
+                let sig_differs = matches!(
+                    (
+                        dbx_static_model_part_signature(&entry.data),
+                        dbx_static_model_part_signature(com_bytes),
+                    ),
+                    (Some(lvl_sig), Some(com_sig)) if lvl_sig != com_sig
+                );
+                let tuning_differs = opts.preserve_weapon_tuning
+                    && entry.data.as_slice() != com_bytes
+                    && is_weapon_tuning_dbx(&entry.data);
+                if sig_differs || tuning_differs {
+                    protected_stems.insert(stem.to_owned());
+                }
+            }
+        } else if let Some(stem) = lower.strip_suffix(".res")
+            && let Some(&com_ty) = common_types.get(&lower)
+            && !entry.type_name.eq_ignore_ascii_case(com_ty)
+        {
+            protected_stems.insert(stem.to_owned());
+            if let Some(base) = stem.strip_suffix("_mesh") {
+                protected_stems.insert(base.to_owned());
             }
         }
     }
@@ -231,6 +344,7 @@ pub fn verify_dedup_content(level_arc: &Bundle, common_arc: &Bundle) -> Vec<Dedu
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
     use crate::fbrb::BundleEntry;
@@ -269,5 +383,106 @@ mod tests {
         assert!(tank.is_some_and(|p| p.removed && p.missing_guids == 0));
         let rifle = proofs.iter().find(|p| p.path.ends_with("rifle.dbx"));
         assert!(rifle.is_some_and(|p| !p.removed && p.missing_guids == 1));
+    }
+
+    #[test]
+    fn dedup_preserves_static_model_when_part_count_differs() {
+        let make_sm_dbx = |comp_count: usize| -> Vec<u8> {
+            let mut f = dbx::DbxFile::default();
+            let items: Vec<dbx::Element> = (0..comp_count)
+                .map(|i| {
+                    dbx::Element::text(
+                        &mut f,
+                        "item",
+                        &[("ref", &format!("00000000-0000-0000-0000-{i:012}"))],
+                        "",
+                    )
+                })
+                .collect();
+            let comps = dbx::Element::container(&mut f, "array", &[("name", "Components")], items);
+            let inst = dbx::Element::container(
+                &mut f,
+                "instance",
+                &[
+                    ("guid", "10a59ebe-1156-45d7-98b9-a0bb220f8d98"),
+                    ("type", "GameSharedResources.StaticModelEntityData"),
+                ],
+                vec![comps],
+            );
+            let part = dbx::Element::container(&mut f, "partition", &[], vec![inst]);
+            f.roots.push(part);
+            dbx::write(&f).expect("write dbx")
+        };
+
+        let level_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Street_Objects/WallWooden_t01v01_Br/WallWooden_t01v01_Br.dbx",
+                "<non-resource>",
+                make_sm_dbx(1),
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/WallWooden_t01v01_Br/WallWooden_t01v01_Br_havok.res",
+                "HavokAsset",
+                vec![1, 2, 3, 4],
+            ),
+        ]);
+        let common_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Street_Objects/WallWooden_t01v01_Br/WallWooden_t01v01_Br.dbx",
+                "<non-resource>",
+                make_sm_dbx(6),
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/WallWooden_t01v01_Br/WallWooden_t01v01_Br_havok.res",
+                "HavokAsset",
+                vec![5, 6, 7, 8],
+            ),
+        ]);
+
+        let (deduped, removed) = deduplicate_common_entries_guid_aware(&level_arc, &common_arc);
+        assert_eq!(removed, 0, "mismatched Destruction 1.0 vs 2.0 prop must not be deduped");
+        assert_eq!(deduped.entries.len(), 2);
+    }
+
+    #[test]
+    fn dedup_preserves_mesh_when_resource_type_changes() {
+        let level_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh.res",
+                "CompositeMeshSet",
+                vec![1, 2, 3, 4],
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh_lod0_data.res",
+                "MeshData",
+                vec![5, 6, 7, 8],
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh.dbx",
+                "<non-resource>",
+                vec![9, 10, 11, 12],
+            ),
+        ]);
+        let common_arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh.res",
+                "RigidMeshSet",
+                vec![1, 2, 3, 4],
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh_lod0_data.res",
+                "MeshData",
+                vec![5, 6, 7, 8],
+            ),
+            BundleEntry::new(
+                "Objects/Street_Objects/wallstandheight_t01v02/wallstandheight_t01v02_Mesh.dbx",
+                "<non-resource>",
+                vec![9, 10, 11, 12],
+            ),
+        ]);
+
+        let (deduped, removed) = deduplicate_common_entries_guid_aware(&level_arc, &common_arc);
+        assert_eq!(removed, 0, "CompositeMeshSet vs RigidMeshSet prop must not be deduped");
+        assert_eq!(deduped.entries.len(), 3);
     }
 }

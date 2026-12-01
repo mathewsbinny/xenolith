@@ -19,7 +19,7 @@ use crate::{aimanim, apt, bfbc1, dbx, havok_port, meshconv, meshdata, shader_db,
 pub enum SourcePlatform {
     /// Microsoft Xbox 360 (Xenon / Xenos, big-endian).
     Xbox360,
-    /// Sony PlayStation 3 (Cell / RSX, big-endian — reserved for future converters).
+    /// Sony `PlayStation` 3 (Cell / RSX, big-endian — reserved for future converters).
     Ps3,
 }
 
@@ -348,6 +348,10 @@ fn convert_one(
         "OccluderMesh" if entry.data.len() >= 44 => {
             out.data = convert_occluder_mesh(&entry.data);
             (out, EntryStatus::Converted("OccluderMesh -> PC"))
+        }
+        "ImpulseResponse" if entry.data.starts_with(b"irf1") => {
+            // Frostbite 1.x `irf1` convolution reverb banks are big-endian on both Xbox 360 and PC.
+            (out, EntryStatus::Passthrough)
         }
         "RigidMeshSet" | "CompositeMeshSet" | "SkinnedMeshSet" | "TreeMeshSet" => {
             if let Some(kind) = meshdata::Kind::of(&entry.type_name) {
@@ -734,8 +738,7 @@ fn lookup_mesh_layout<'a>(
 #[must_use]
 pub fn is_bf1943_undergrowth_mesh(name: &str) -> bool {
     let low = name.to_ascii_lowercase().replace('\\', "/");
-    low.starts_with("objects/undergrowth/beach_grass_01_mesh")
-        || low.starts_with("objects/undergrowth/fern02_mesh")
+    low.starts_with("objects/undergrowth/beach_grass_01_mesh") || low.starts_with("objects/undergrowth/fern02_mesh")
 }
 
 /// Summary of a [`port_bf1943_undergrowth_meshes`] run (`SCR4b`).
@@ -943,10 +946,16 @@ mod tests {
 
     #[test]
     fn scr4b_undergrowth_mesh_filter_matches_beach_grass_and_fern02() {
-        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Beach_grass_01_Mesh.res"));
-        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Beach_grass_01_Mesh_lod0_data.res"));
+        assert!(is_bf1943_undergrowth_mesh(
+            "Objects/Undergrowth/Beach_grass_01_Mesh.res"
+        ));
+        assert!(is_bf1943_undergrowth_mesh(
+            "Objects/Undergrowth/Beach_grass_01_Mesh_lod0_data.res"
+        ));
         assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Fern02_Mesh.res"));
-        assert!(is_bf1943_undergrowth_mesh("Objects/Undergrowth/Fern02_Mesh_lod0_Soot.res"));
+        assert!(is_bf1943_undergrowth_mesh(
+            "Objects/Undergrowth/Fern02_Mesh_lod0_Soot.res"
+        ));
         assert!(!is_bf1943_undergrowth_mesh("Objects/Undergrowth/Palm_01_Mesh.res"));
     }
 }
