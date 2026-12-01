@@ -723,8 +723,14 @@ impl<'a> Out<'a, '_> {
 /// for each engine texture it binds (its register table), the donor's own record for that engine texture moved to
 /// this shader's register (the shadow map's point / clamp / flag-1 state, the reflection cube's).
 fn dx9_records(src: &[u8], donor_ps_regs: &[u8], donor_block: &[u8], own_regs: &[u8]) -> Vec<u8> {
-    let mut out = src.to_vec();
-    let have: HashSet<u8> = src.as_chunks::<8>().0.iter().map(|r| r[0]).collect();
+    let mut out = Vec::with_capacity(src.len());
+    let mut have = HashSet::new();
+    for r in src.chunks_exact(8) {
+        if r[0] < 16 {
+            out.extend_from_slice(r);
+            have.insert(r[0]);
+        }
+    }
     let donor_slot = |pid: u8| -> Option<u8> {
         let n = u32le(donor_ps_regs, 0) as usize;
         (0..n).find_map(|k| {

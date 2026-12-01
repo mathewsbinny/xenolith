@@ -58,6 +58,175 @@ fn scalar_literal(expr: &str) -> Option<String> {
     }
 }
 
+/// Splits a top-level comma-separated argument list (ignoring commas inside nested `(...)`).
+fn split_top_level_args(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Decomposes a vector RHS expression (`floatN(a, b, ...)` or `expr.swiz`) into per-channel scalar RHS strings
+/// matching `dest_comps` (e.g. `['x', 'y', 'z', 'w']`).
+fn decompose_vec_rhs(rhs: &str, dest_comps: &[char]) -> Option<Vec<String>> {
+    let t = rhs.trim();
+    let n = dest_comps.len();
+    for prefix in [format!("float{n}("), "float4(".to_owned()] {
+        if let Some(inner) = t.strip_prefix(&prefix).and_then(|s| s.strip_suffix(')')) {
+            let args = split_top_level_args(inner);
+            if args.len() == n {
+                return Some(args.into_iter().map(str::to_owned).collect());
+            }
+            if args.len() == 1 && n > 1 {
+                return Some(vec![args[0].to_owned(); n]);
+            }
+        }
+    }
+    // Simple `var.swiz` (e.g. `r0.xyzw` or `r3.xy`) with no operators.
+    if let Some((base, swiz)) = t.rsplit_once('.')
+        && !base.is_empty()
+        && base.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && swiz.len() == n
+        && swiz.chars().all(|c| matches!(c, 'x' | 'y' | 'z' | 'w'))
+    {
+        return Some(swiz.chars().map(|c| format!("{base}.{c}")).collect());
+    }
+    None
+}
+
+fn comp_idx(c: char) -> usize {
+    match c {
+        'x' => 0,
+        'y' => 1,
+        'z' => 2,
+        _ => 3,
+    }
+}
+
+/// Computes the exact set of `(t_idx, ch)` interpolator components read by `psrc`.
+///
+/// `x360_xenos_shader::hlsl` initializes pixel-shader registers at the top of `main` with
+/// `r<R> = <pname>.t<U>;` (unswizzled). Treating that bare copy as reading all 4 channels defeats
+/// dead-component elimination on every real shader. Instead, we trace each `r<R>` forward through
+/// `psrc` and only mark `(U, ch)` live when `r<R>` is read while channel `ch` still holds `<pname>.t<U>`.
+fn collect_ps_used_components(psrc: &str, pname: &str) -> Vec<(u32, char)> {
+    let init_re = re(&format!(
+        r"^\s*r(\d+)\s*=\s*{}\.t(\d+)\s*;\s*$",
+        regex::escape(pname)
+    ));
+    let direct_re = re(&format!(r"\b{}\.t(\d+)(\.[xyzw]+)?", regex::escape(pname)));
+    let lhs_reg_re = re(r"^\s*r(\d+)(?:\.([xyzw]+))?\s*=");
+    let rhs_reg_re = re(r"\br(\d+)(?:\.([xyzw]+))?\b");
+
+    let mut used: Vec<(u32, char)> = Vec::new();
+    let mut seen: HashSet<(u32, char)> = HashSet::new();
+    let mut mark = |ti: u32, ch: char| {
+        if seen.insert((ti, ch)) {
+            used.push((ti, ch));
+        }
+    };
+
+    // r_idx -> (t_idx, [x_alive, y_alive, z_alive, w_alive])
+    let mut alive: HashMap<u32, (u32, [bool; 4])> = HashMap::new();
+    let mut branch_depth = 0usize;
+    let mut in_main = false;
+
+    for line in psrc.lines() {
+        let trimmed = line.trim();
+        if !in_main {
+            if trimmed.contains("main(") || trimmed.contains("main (") {
+                in_main = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("else")
+            || trimmed.starts_with("for ")
+            || trimmed.starts_with("for(")
+            || trimmed.starts_with("while ")
+            || trimmed.starts_with("while(")
+        {
+            branch_depth += 1;
+        }
+
+        // 1. Register initialization `r<R> = <pname>.t<U>;`
+        if branch_depth == 0
+            && let Some(c) = init_re.captures(line)
+        {
+            let r_idx: u32 = c[1].parse().unwrap_or(0);
+            let t_idx: u32 = c[2].parse().unwrap_or(0);
+            alive.insert(r_idx, (t_idx, [true; 4]));
+            continue;
+        }
+
+        // 2. Any other direct `<pname>.t<U>` read (e.g. `ddx(i.t3.x)`).
+        for c in direct_re.captures_iter(line) {
+            let ti: u32 = c[1].parse().unwrap_or(0);
+            let comps = c.get(2).map_or("xyzw", |g| &g.as_str()[1..]);
+            for ch in comps.chars() {
+                mark(ti, ch);
+            }
+        }
+
+        // 3. Inspect reads on the RHS (or full line if not an assignment to `r<R>`).
+        let lhs_cap = lhs_reg_re.captures(line);
+        let read_part = if let Some(ref lc) = lhs_cap {
+            &line[lc.get(0).map_or(0, |m| m.end())..]
+        } else {
+            line
+        };
+        for rc in rhs_reg_re.captures_iter(read_part) {
+            let r_idx: u32 = rc[1].parse().unwrap_or(0);
+            if let Some(&(ti, mask)) = alive.get(&r_idx) {
+                let comps = rc.get(2).map_or("xyzw", |g| g.as_str());
+                for ch in comps.chars() {
+                    if mask[comp_idx(ch)] {
+                        mark(ti, ch);
+                    }
+                }
+            }
+        }
+
+        // 4. Unconditional overwrite kills the overwritten channels of `r<R>`.
+        if branch_depth == 0
+            && let Some(lc) = lhs_cap
+        {
+            let r_idx: u32 = lc[1].parse().unwrap_or(0);
+            if let Some(entry) = alive.get_mut(&r_idx) {
+                let comps = lc.get(2).map_or("xyzw", |g| g.as_str());
+                for ch in comps.chars() {
+                    entry.1[comp_idx(ch)] = false;
+                }
+                if !entry.1.iter().any(|&b| b) {
+                    alive.remove(&r_idx);
+                }
+            }
+        }
+
+        if trimmed.starts_with('}') && branch_depth > 0 {
+            branch_depth -= 1;
+        }
+    }
+
+    used
+}
+
 /// SM3 allows ten pixel-shader inputs (`v0`-`v9`, 40 scalar components).
 ///
 /// `SCR7a` packing pipeline when `V2P` has >10 `TEXCOORD` vectors:
@@ -88,26 +257,15 @@ pub fn pack_interpolators(vsrc: &str, psrc: &str) -> Res<(String, String)> {
         return Err("TranslateError: SM3 packing: no pixel shader signature".into());
     };
     let pname = sm[1].to_owned();
-    let used_re = re(&format!(r"\b{}\.t(\d+)(\.[xyzw]+)?", regex::escape(&pname)));
-    let mut used: Vec<(u32, char)> = Vec::new();
-    let mut seen = HashSet::new();
-    for c in used_re.captures_iter(psrc) {
-        let ti: u32 = c[1].parse().unwrap_or(0);
-        let comps = c.get(2).map_or("xyzw", |g| &g.as_str()[1..]);
-        for ch in comps.chars() {
-            if seen.insert((ti, ch)) {
-                used.push((ti, ch));
-            }
-        }
-    }
+    let used = collect_ps_used_components(psrc, &pname);
 
     // Track VS writes per (t_idx, comp):
     // - `write_count`: how many times written (only single-assignment components are safe to fold/dedupe)
     // - `last_rhs`: RHS expression if written as a single scalar assignment `o.tK.c = expr;`
     // - `last_line`: line index of that assignment (to verify no intervening register mutation)
     let single_re = re(r"^\s*o\.t(\d+)\.([xyzw])\s*=\s*([^;]+);");
-    let swiz_re = re(r"^\s*o\.t(\d+)\.([xyzw]{2,4})\s*=");
-    let whole_re = re(r"^\s*o\.t(\d+)\s*=");
+    let swiz_re = re(r"^\s*o\.t(\d+)\.([xyzw]{2,4})\s*=\s*([^;]+);");
+    let whole_re = re(r"^\s*o\.t(\d+)\s*=\s*([^;]+);");
     let reg_write_re = re(r"^\s*(r\d+)\b[^=]*=");
     let reg_ref_re = re(r"\b(r\d+)\b");
 
@@ -139,19 +297,39 @@ pub fn pack_interpolators(vsrc: &str, psrc: &str) -> Res<(String, String)> {
             }
         } else if let Some(c) = swiz_re.captures(line) {
             let ti: u32 = c[1].parse().unwrap_or(0);
-            for ch in c[2].chars() {
+            let comps: Vec<char> = c[2].chars().collect();
+            let decomp = if in_branch_depth == 0 {
+                decompose_vec_rhs(&c[3], &comps)
+            } else {
+                None
+            };
+            for (idx, &ch) in comps.iter().enumerate() {
                 let key = (ti, ch);
                 *write_count.entry(key).or_insert(0) += 1;
                 written.insert(key);
-                last_rhs.remove(&key);
+                if let Some(ref parts) = decomp {
+                    last_rhs.insert(key, (parts[idx].clone(), line_idx));
+                } else {
+                    last_rhs.remove(&key);
+                }
             }
         } else if let Some(c) = whole_re.captures(line) {
             let ti: u32 = c[1].parse().unwrap_or(0);
-            for ch in "xyzw".chars() {
+            let comps = ['x', 'y', 'z', 'w'];
+            let decomp = if in_branch_depth == 0 {
+                decompose_vec_rhs(&c[2], &comps)
+            } else {
+                None
+            };
+            for (idx, &ch) in comps.iter().enumerate() {
                 let key = (ti, ch);
                 *write_count.entry(key).or_insert(0) += 1;
                 written.insert(key);
-                last_rhs.remove(&key);
+                if let Some(ref parts) = decomp {
+                    last_rhs.insert(key, (parts[idx].clone(), line_idx));
+                } else {
+                    last_rhs.remove(&key);
+                }
             }
         }
         if trimmed.starts_with('}') && in_branch_depth > 0 {
@@ -374,5 +552,26 @@ mod tests {
         // Only 9 packed vectors (p0..p8) needed:
         assert!(nv.contains("float4 p8 : TEXCOORD8;"));
         assert!(!nv.contains("TEXCOORD9"));
+    }
+
+    #[test]
+    fn scr7b_traces_unswizzled_ps_reg_inits_for_per_channel_liveness() {
+        // 11 interpolators (44 components) initialized as bare `r<k> = i.t<k>;` (as hlsl.rs emits),
+        // where PS only reads `.xy` of t9 and t10 -> 40 live components fit in 10 TEXCOORDs.
+        let fields: String = (0..11).map(|k| format!("    float4 t{k} : TEXCOORD{k};\n")).collect();
+        let writes: String = (0..11).map(|k| format!("    o.t{k} = vin.t0;\n")).collect();
+        let v = format!(
+            "struct V2P {{\n    float4 pos : POSITION;\n{fields}}};\nV2P main(VIn vin) {{\n    V2P o = (V2P)0;\n{writes}    return o;\n}}"
+        );
+        let inits: String = (0..11).map(|k| format!("    r{k} = i.t{k};\n")).collect();
+        let mut body = String::new();
+        for k in 0..9 {
+            body.push_str(&format!("    r12 = r12 + r{k};\n"));
+        }
+        body.push_str("    r12.xy = r12.xy + r9.xy + r10.xy;\n");
+        let p = format!("struct V2P {{\n{fields}}};\nPSOut main(V2P i) {{\n{inits}{body}    return po;\n}}");
+        let (nv, _np) = pack_interpolators(&v, &p).unwrap();
+        assert!(nv.contains("float4 p9 : TEXCOORD9;"));
+        assert!(!nv.contains("TEXCOORD10"));
     }
 }

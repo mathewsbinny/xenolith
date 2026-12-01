@@ -577,4 +577,68 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn upgrades_sound_template_wires_as_binary_numbers() {
+        let raw = partition(|f| {
+            let ev_guid = "11111111-0000-0000-0000-000000000001";
+            let p_src = "22222222-0000-0000-0000-000000000001";
+            let p_dst = "22222222-0000-0000-0000-000000000002";
+            let p_aud_s = "33333333-0000-0000-0000-000000000001";
+            let p_aud_d = "33333333-0000-0000-0000-000000000002";
+            let p_unc = "44444444-0000-0000-0000-000000000001";
+
+            let ev_item = Element::container(f, "item", &[("ref", ev_guid)], Vec::new());
+            let pub_ev = Element::container(f, "array", &[("name", "PublicEvents")], vec![ev_item]);
+            let tmpl = inst(f, "00000000-0000-0000-0000-000000000001", "Audio.SoundTemplate", vec![pub_ev]);
+            let ev_name = text(f, "Name", "Start");
+            let ev = inst(f, ev_guid, "Audio.SoundGraphEvent", vec![ev_name]);
+            let port = |f: &mut DbxFile, g: &str, pt: &str| {
+                let pf = text(f, "PortType", pt);
+                inst(f, g, "Audio.SoundNodePort", vec![pf])
+            };
+            let ps = port(f, p_src, "SgptEvent");
+            let pd = port(f, p_dst, "SgptEvent");
+            let pas = port(f, p_aud_s, "SgptAudio");
+            let pad = port(f, p_aud_d, "SgptAudio");
+            let pu = port(f, p_unc, "SgptParam");
+            let c1s = ref_field(f, "SourcePort", p_src);
+            let c1d = ref_field(f, "TargetPort", p_dst);
+            let conn1 = inst(
+                f,
+                "55555555-0000-0000-0000-000000000001",
+                "Audio.SoundNodeConnection",
+                vec![c1s, c1d],
+            );
+            let c2s = ref_field(f, "SourcePort", p_aud_s);
+            let c2d = ref_field(f, "TargetPort", p_aud_d);
+            let conn2 = inst(
+                f,
+                "55555555-0000-0000-0000-000000000002",
+                "Audio.SoundNodeConnection",
+                vec![c2s, c2d],
+            );
+            vec![tmpl, ev, ps, pd, pas, pad, pu, conn1, conn2]
+        });
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let (out, _rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
+        let parsed = dbx::parse(&out).unwrap();
+        let tmpl = parsed.instances().next().unwrap();
+        // WireCount = 2 (0 = Start event, 1 = p_src/p_dst event wire), encoded as binary i32 NUMBERS:
+        assert_eq!(
+            parsed.child(tmpl, "WireCount").and_then(crate::dbxvalues::i32s),
+            Some(vec![2])
+        );
+        // AudioConnections has 1 entry (SourceId=2, TargetId=3):
+        let ac = parsed.child(tmpl, "AudioConnections").unwrap();
+        assert_eq!(ac.children().len(), 1);
+        assert_eq!(
+            parsed.child(&ac.children()[0], "SourceId").and_then(crate::dbxvalues::i32s),
+            Some(vec![2])
+        );
+        assert_eq!(
+            parsed.child(&ac.children()[0], "TargetId").and_then(crate::dbxvalues::i32s),
+            Some(vec![3])
+        );
+    }
 }

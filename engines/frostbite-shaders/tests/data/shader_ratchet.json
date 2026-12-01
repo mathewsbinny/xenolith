@@ -136,7 +136,7 @@
             "translated": 0,
             "planned": 0
           },
-          "donor_sampler_states": 44,
+          "donor_sampler_states": 0,
           "failed_entries": [
             "Objects/Beach_Objects/Vegetation/Fill_Tree/Fill_Tree_Mesh/Objects/Vegetation/Shaders/Beech/Frond",
             "Objects/Undergrowth/Beach_grass_01_Mesh/terrains/mp_004/undergrowth/shaders/mp04_grass",

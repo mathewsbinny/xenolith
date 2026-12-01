@@ -136,6 +136,8 @@ impl DbxSchemaRules {
             "GameSharedResources.RegroupOrderEntityData".into(),
             "CrouchOnArrival".into(),
         ));
+        dropped_fields.insert(("Audio.SoundTemplate".into(), "References".into()));
+        dropped_fields.insert(("Audio.SoundNodePort".into(), "Reference".into()));
 
         let default_fields = vec![DefaultField {
             instance_type: "GameSharedResources.AreaOrderEntityData".into(),
@@ -229,6 +231,7 @@ pub fn upgrade_dbx(file: &mut EditDbx, rules: &DbxSchemaRules) -> DbxUpgradeRepo
             clear_dangling_refs(file, root, &dropped_guids, &lowered_audio_values, &mut report);
         }
     }
+    upgrade_sound_template_wires(file, &mut report);
     report
 }
 
@@ -682,4 +685,262 @@ fn normalize_ref_string(s: &mut String) -> bool {
         return true;
     }
     false
+}
+
+/// Migrates Frostbite 1.0 `Audio.SoundTemplate` graphs (`Audio.ValueRef` references) to Frostbite 1.5's indexed
+/// wire table (`WireCount`, `WireIndex`, and `AudioConnections`).
+///
+/// Without `WireCount`, Frostbite 1.5's `SoundGraphInstance` (`0x00FDCB10`) allocates `0 * 8` bytes from the
+/// 4-byte small-block pool, and `SoundGraphInstance::triggerEvent` (`0x00FD7130`) writes `0x01, 0x01` at
+/// offsets `+5/+6`, corrupting the adjacent 4-byte pool slot (e.g. `0x010101E4` / `0x1B010104`).
+#[allow(clippy::too_many_lines)]
+fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
+    let mut templates = Vec::new();
+    let mut events_and_params = Vec::new();
+    let mut ports: BTreeMap<String, (NodeId, bool)> = BTreeMap::new(); // guid_lower -> (node, is_audio)
+    let mut connections: Vec<(String, String)> = Vec::new();
+
+    for root in f.roots().to_vec() {
+        for inst in kids(f, root) {
+            if f.tag(inst) != b"instance" {
+                continue;
+            }
+            let Some(ty) = attr(f, inst, "type") else {
+                continue;
+            };
+            match ty.as_str() {
+                "Audio.SoundTemplate" | "SoundTemplate" => {
+                    if child(f, inst, "WireCount").is_none_or(|c| f.kind(c) != NUMBERS) {
+                        templates.push(inst);
+                    }
+                }
+                "Audio.SoundGraphEvent"
+                | "SoundGraphEvent"
+                | "Audio.SoundGraphParameter"
+                | "SoundGraphParameter" => {
+                    if let Some(g) = attr(f, inst, "guid") {
+                        events_and_params.push((g.to_ascii_lowercase(), inst));
+                    }
+                }
+                "Audio.SoundNodePort" | "SoundNodePort" => {
+                    if let Some(g) = attr(f, inst, "guid") {
+                        let is_audio = child(f, inst, "PortType")
+                            .is_some_and(|p| f.text(p) == Some(b"SgptAudio".as_slice()));
+                        ports.insert(g.to_ascii_lowercase(), (inst, is_audio));
+                    }
+                }
+                "Audio.SoundNodeConnection" | "SoundNodeConnection" => {
+                    let src = child(f, inst, "SourcePort")
+                        .and_then(|c| attr(f, c, "ref"))
+                        .map(|r| r.to_ascii_lowercase());
+                    let dst = child(f, inst, "TargetPort")
+                        .and_then(|c| attr(f, c, "ref"))
+                        .map(|r| r.to_ascii_lowercase());
+                    if let (Some(src), Some(dst)) = (src, dst)
+                        && src != "null"
+                        && dst != "null"
+                    {
+                        connections.push((src, dst));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if templates.is_empty() {
+        return;
+    }
+
+    let i32_raw = |val: i32| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(6);
+        raw.push(1);
+        raw.push(4);
+        raw.extend_from_slice(&val.to_be_bytes());
+        raw
+    };
+
+    let inject_i32_field = |f: &mut EditDbx, parent: NodeId, name: &str, val: i32, report: &mut DbxUpgradeReport| {
+        let raw = i32_raw(val);
+        let node = f.new_node(
+            b"field",
+            NUMBERS,
+            &[(b"name", name.as_bytes())],
+            b"",
+            raw,
+        );
+        if let Some(existing) = child(f, parent, name) {
+            if let Ok(list) = f.children_mut(parent)
+                && let Some(slot) = list.iter_mut().find(|id| **id == existing)
+            {
+                *slot = node;
+                report.fields_injected += 1;
+            }
+        } else {
+            if let Ok(list) = f.children_mut(parent) {
+                list.push(node);
+            }
+            report.fields_injected += 1;
+        }
+    };
+
+    // 1. Assign sequential WireIndex to all SoundGraphEvent and SoundGraphParameter instances.
+    let mut next_wire: i32 = 0;
+    let mut assigned_ep: BTreeSet<String> = BTreeSet::new();
+    let ep_by_guid: BTreeMap<String, NodeId> = events_and_params.iter().cloned().collect();
+
+    // Prefer PublicEvents / PublicParameters ordering from the template(s), then any remaining.
+    for &tmpl in &templates {
+        for arr_name in ["PublicEvents", "PublicParameters"] {
+            if let Some(arr) = child(f, tmpl, arr_name) {
+                for item in kids(f, arr) {
+                    if let Some(r) = attr(f, item, "ref") {
+                        let gl = r.to_ascii_lowercase();
+                        if let Some(&ep_node) = ep_by_guid.get(&gl)
+                            && assigned_ep.insert(gl)
+                        {
+                            inject_i32_field(f, ep_node, "WireIndex", next_wire, report);
+                            next_wire += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (gl, ep_node) in &events_and_params {
+        if assigned_ep.insert(gl.clone()) {
+            inject_i32_field(f, *ep_node, "WireIndex", next_wire, report);
+            next_wire += 1;
+        }
+    }
+
+    // 2. Group connected non-audio SoundNodePorts into connected components via union-find.
+    let mut parent_uf: BTreeMap<String, String> = BTreeMap::new();
+    fn uf_find(parent: &mut BTreeMap<String, String>, x: &str) -> String {
+        let mut cur = x.to_owned();
+        while let Some(p) = parent.get(&cur) {
+            if p == &cur {
+                break;
+            }
+            cur = p.clone();
+        }
+        parent.insert(x.to_owned(), cur.clone());
+        cur
+    }
+
+    let mut audio_edges: Vec<(String, String)> = Vec::new();
+    let mut non_audio_connected: BTreeSet<String> = BTreeSet::new();
+    for (src, dst) in &connections {
+        let src_audio = ports.get(src).is_some_and(|&(_, a)| a);
+        let dst_audio = ports.get(dst).is_some_and(|&(_, a)| a);
+        if src_audio || dst_audio {
+            audio_edges.push((src.clone(), dst.clone()));
+        } else if ports.contains_key(src) && ports.contains_key(dst) {
+            parent_uf.entry(src.clone()).or_insert_with(|| src.clone());
+            parent_uf.entry(dst.clone()).or_insert_with(|| dst.clone());
+            let rs = uf_find(&mut parent_uf, src);
+            let rd = uf_find(&mut parent_uf, dst);
+            if rs != rd {
+                parent_uf.insert(rd, rs);
+            }
+            non_audio_connected.insert(src.clone());
+            non_audio_connected.insert(dst.clone());
+        }
+    }
+
+    let mut comp_wire: BTreeMap<String, i32> = BTreeMap::new();
+    for (guid, &(port_node, is_audio)) in &ports {
+        if is_audio {
+            continue;
+        }
+        let wire_idx = if non_audio_connected.contains(guid) {
+            let root = uf_find(&mut parent_uf, guid);
+            *comp_wire.entry(root).or_insert_with(|| {
+                let id = next_wire;
+                next_wire += 1;
+                id
+            })
+        } else {
+            -1
+        };
+        inject_i32_field(f, port_node, "WireIndex", wire_idx, report);
+    }
+
+    let wire_count = next_wire;
+
+    // 3. Assign unique IDs to connected SgptAudio ports and build AudioConnections.
+    let mut next_audio_id: i32 = wire_count;
+    let mut audio_port_ids: BTreeMap<String, i32> = BTreeMap::new();
+    let mut audio_conn_pairs: Vec<(i32, i32)> = Vec::new();
+    for (src, dst) in &audio_edges {
+        let src_id = *audio_port_ids.entry(src.clone()).or_insert_with(|| {
+            let id = next_audio_id;
+            next_audio_id += 1;
+            id
+        });
+        let dst_id = *audio_port_ids.entry(dst.clone()).or_insert_with(|| {
+            let id = next_audio_id;
+            next_audio_id += 1;
+            id
+        });
+        audio_conn_pairs.push((src_id, dst_id));
+    }
+    for (guid, &(port_node, is_audio)) in &ports {
+        if !is_audio {
+            continue;
+        }
+        let id = audio_port_ids.get(guid).copied().unwrap_or(-1);
+        inject_i32_field(f, port_node, "WireIndex", id, report);
+    }
+
+    // 4. Inject WireCount and AudioConnections on each Audio.SoundTemplate.
+    for &tmpl in &templates {
+        inject_i32_field(f, tmpl, "WireCount", wire_count, report);
+        let mut conn_nodes = Vec::with_capacity(audio_conn_pairs.len());
+        for &(src_id, dst_id) in &audio_conn_pairs {
+            let s_field = f.new_node(
+                b"field",
+                NUMBERS,
+                &[(b"name", b"SourceId")],
+                b"",
+                i32_raw(src_id),
+            );
+            let t_field = f.new_node(
+                b"field",
+                NUMBERS,
+                &[(b"name", b"TargetId")],
+                b"",
+                i32_raw(dst_id),
+            );
+            let cx = f.new_node(b"complex", CONTAINER, &[], b"", Vec::new());
+            if let Ok(list) = f.children_mut(cx) {
+                list.push(s_field);
+                list.push(t_field);
+            }
+            conn_nodes.push(cx);
+        }
+        let arr = f.new_node(
+            b"array",
+            CONTAINER,
+            &[(b"name", b"AudioConnections")],
+            b"",
+            Vec::new(),
+        );
+        if let Ok(list) = f.children_mut(arr) {
+            *list = conn_nodes;
+        }
+        if let Some(existing) = child(f, tmpl, "AudioConnections") {
+            if let Ok(list) = f.children_mut(tmpl)
+                && let Some(slot) = list.iter_mut().find(|id| **id == existing)
+            {
+                *slot = arr;
+                report.fields_injected += 1;
+            }
+        } else {
+            if let Ok(list) = f.children_mut(tmpl) {
+                list.push(arr);
+            }
+            report.fields_injected += 1;
+        }
+    }
 }

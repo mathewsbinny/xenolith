@@ -694,9 +694,6 @@ pub fn source_samplers(block: &[u8], dx9: bool) -> (std::collections::BTreeMap<i
             ) else {
                 return empty;
             };
-            if reg >= 16 {
-                return empty;
-            }
             mapping.insert(i64::from(reg), i64::from(reg));
             recs.extend_from_slice(&[reg, a, b, c, au, av, aw, 0]);
             continue;
