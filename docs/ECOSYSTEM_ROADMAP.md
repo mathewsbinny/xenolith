@@ -29,16 +29,16 @@ Dependencies flow strictly downward with **zero circular references** and strict
 ```mermaid
 flowchart TD
     subgraph XN["xenolith (Shared Format & Porting Foundation)"]
-        FC["engines/frostbite-core (planned, MIT)<br/>PC/BE+LE FbRB, DBX, Terrain, Water, Mesh, HPD, APT, ShaderDB"]
+        FC["engines/frostbite-core (MIT)<br/>PC/BE+LE FbRB, DBX, Terrain, Water, Mesh, HPD, APT, ShaderDB"]
         FB["engines/x360-frostbite (MIT; optional xma feature)<br/>Xbox 360 -> PC converters & FB 1.0 -> 1.5 upgraders"]
-        PL["platform/ & middleware/<br/>x360-containers, xenos-texture, xenos-shader, havok, granny (MIT)"]
+        PL["platform/ & middleware/<br/>x360-containers, xenos-texture, xenos-shader, xenolith-ledger, havok, granny (MIT)"]
         XMA["platform/x360-xma (LGPL-2.1-or-later)<br/>Pure-Rust XMA2 audio decoder"]
         EXE["apps/xenolith -> xenolith.exe<br/>GUI + headless CLI (LGPL process boundary for XMA2)"]
     end
 
     subgraph OPFOR["battlefield-opfor (Standalone 4-Era Client)"]
         CLI["opfor-cli (MIT)<br/>Staging, porting orchestration, UI/input parity"]
-        RT["OPFOR.exe, Setup.exe, OPFOREngine.exe, dinput8.dll (MIT)<br/>Zero xenolith compile-time deps"]
+        RT["OPFOR.exe, Setup.exe, OPFOREngine.exe (MIT)<br/>Zero xenolith compile-time deps"]
     end
 
     subgraph FTS["frostbite-tool-suite (Game-Agnostic FB 1.0–1.5 Editor)"]
@@ -68,7 +68,7 @@ flowchart TD
 
 | Audience | What They Need | Notes |
 |---|---|---|
-| **Battlefield OPFOR End User** | `battlefield-opfor` release (`OPFOR.exe`, `Setup.exe`, `OPFOREngine.exe`, `dinput8.dll`, `utility/opfor-cli.exe`, `utility/xenolith.exe`) + own legal game files | **No `bfbc2-tool-suite`**, no Python, no .NET/C# runtime required. |
+| **Battlefield OPFOR End User** | `battlefield-opfor` release (`OPFOR.exe`, `Setup.exe`, `OPFOREngine.exe`, `utility/opfor-cli.exe`, `utility/xenolith.exe`) + own legal game files | **No `bfbc2-tool-suite`**, no Python, no .NET/C# runtime required. |
 | **Battlefield OPFOR Source Builder** | `battlefield-opfor` + `xenolith` (for `utility/xenolith.exe` and MIT library crates) | Single pure-Rust toolchain (`cargo`). |
 | **Frostbite Tool Suite End User (Modder)** | Single standalone `frostbite-tool-suite` binary + own legal copy of the target game (BFBC2, OPFOR, BF1943, BFBC1, or MoH 2010 MP) | **No Python, no C#, no separate `xenolith` install** required for native PC map/mod editing. |
 

@@ -14,10 +14,78 @@ use rayon::prelude::*;
 use crate::fbrb::{Bundle, BundleEntry, FbrbError, PackError};
 use crate::{aimanim, apt, bfbc1, dbx, meshconv, meshdata, shader_db, sns, terrain, texture, wavport};
 
+/// Source console platform for bundle porting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourcePlatform {
+    /// Microsoft Xbox 360 (Xenon / Xenos, big-endian).
+    Xbox360,
+    /// Sony PlayStation 3 (Cell / RSX, big-endian — reserved for future converters).
+    Ps3,
+}
+
+impl SourcePlatform {
+    /// Parse a CLI/config platform tag (`"x360"`, `"xbox360"`, `"xenon"`, `"ps3"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "x360" | "xbox360" | "xenon" => Some(Self::Xbox360),
+            "ps3" | "cell" => Some(Self::Ps3),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase platform slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Xbox360 => "x360",
+            Self::Ps3 => "ps3",
+        }
+    }
+}
+
+/// Explicit Frostbite 1.x source game profile (replaces implicit `"bf1943"` defaults and boolean flags).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GameProfile {
+    /// Battlefield: Bad Company 1 (Frostbite 1.0 -> 1.5 upgrade path).
+    Bfbc1,
+    /// Battlefield 1943 (Frostbite 1.0/1.5 console).
+    Bf1943,
+    /// Battlefield: Bad Company 2 console (Frostbite 1.5).
+    Bfbc2,
+}
+
+impl GameProfile {
+    /// Parse a CLI/config game tag (`"bfbc1"`, `"bf1943"`, `"bfbc2"`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "bfbc1" | "bc1" => Some(Self::Bfbc1),
+            "bf1943" | "1943" => Some(Self::Bf1943),
+            "bfbc2" | "bc2" => Some(Self::Bfbc2),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase game slug.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Bfbc1 => "bfbc1",
+            Self::Bf1943 => "bf1943",
+            Self::Bfbc2 => "bfbc2",
+        }
+    }
+}
+
 /// Configuration options for [`port_archive`] and [`port_fbrb_bytes`].
 #[allow(clippy::struct_excessive_bools)]
 pub struct PortOptions<'a> {
-    /// Source game tag forwarded to [`wavport::convert`] (e.g. `"bf1943"` or `"bfbc1"`).
+    /// Explicit source console platform (`Xbox360` or `Ps3`).
+    pub platform: SourcePlatform,
+    /// Explicit source game profile (`Bfbc1`, `Bf1943`, or `Bfbc2`).
+    pub game: GameProfile,
+    /// Source game tag forwarded to [`wavport::convert`] (synced with [`Self::game`]).
     pub source_game: &'a str,
     /// Passed to [`terrain::heightfield`] (`false` for BF1943/BFBC1, `true` for BFBC2).
     pub bfbc2_heightfield: bool,
@@ -41,12 +109,19 @@ pub struct PortOptions<'a> {
     pub streaming_sounds: Option<&'a Bundle>,
 }
 
-impl Default for PortOptions<'_> {
-    fn default() -> Self {
+impl PortOptions<'_> {
+    /// Construct explicit porting options for a specific `(GameProfile, SourcePlatform)`.
+    ///
+    /// Prefer this over [`Default::default`] so game-specific and platform-specific behavior is
+    /// always declared explicitly at call sites.
+    #[must_use]
+    pub fn for_game(game: GameProfile, platform: SourcePlatform) -> Self {
         Self {
-            source_game: "bf1943",
-            bfbc2_heightfield: false,
-            bfbc1_upgrade: false,
+            platform,
+            game,
+            source_game: game.as_str(),
+            bfbc2_heightfield: matches!(game, GameProfile::Bfbc2),
+            bfbc1_upgrade: matches!(game, GameProfile::Bfbc1),
             compress_output: true,
             convert_apt: true,
             strip_shader_debug: false,
@@ -55,6 +130,12 @@ impl Default for PortOptions<'_> {
             bone_map: None,
             streaming_sounds: None,
         }
+    }
+}
+
+impl Default for PortOptions<'_> {
+    fn default() -> Self {
+        Self::for_game(GameProfile::Bf1943, SourcePlatform::Xbox360)
     }
 }
 

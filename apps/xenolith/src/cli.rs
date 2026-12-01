@@ -11,47 +11,45 @@ use std::path::Path;
 use crate::pipeline::{EngineProfile, inspect_file};
 
 const USAGE: &str = "\
-Xenolith — Xbox 360 -> PC Porting Toolkit
+Xenolith — Console -> PC Porting Toolkit
 
 Usage:
   xenolith                                     Launch desktop GUI
   xenolith inspect <file>                      Inspect asset/container metadata
-  xenolith port-fbrb [--bfbc1] [--streaming-sounds <sns.fbrb>] [--havok-exe <BFBC2Game.exe>] [--havok-template <tpl.res>] <in> <out>
-                                               Port Frostbite FbRB bundle -> PC
+  xenolith port-fbrb --game <bfbc1|bf1943|bfbc2> [--platform <x360|ps3>] [--streaming-sounds <sns.fbrb>] [--havok-exe <BFBC2Game.exe>] [--havok-template <tpl.res>] <in> <out>
+                                               Port Frostbite FbRB bundle -> PC (--bfbc1 alias for --game bfbc1)
   xenolith unpack-fbrb <in> <out_dir>          Unpack Frostbite FbRB bundle
   xenolith repack-sns <in> <out>               Repack SPS v1 .sns audio bank -> PC EA-XAS
   xenolith port-streaming-sounds --waves <lvl.fbrb> <in_sns.fbrb> <out_sns.fbrb>
-                                               Port BFBC1/BF1943 streaming_sounds-00.fbrb -> PC EA-XAS SPS v1
+                                               Port console streaming_sounds-00.fbrb -> PC EA-XAS SPS v1
   xenolith repack-shaderdb <in> <out>          Strip debug & recompute DXBC checksums
-  xenolith compile-xenos-shaders [--profile dx10|dx11|dx9] <in> <out_dir>
-                                               Translate & compile Xenos ShaderDB via fxc.exe
-  xenolith upgrade-dbx <in> <out>              Upgrade BFBC1 binary DBX -> Frostbite 1.5
   xenolith dbx-to-xml <in> <out>               Export binary DBX partition -> XML
   xenolith xml-to-dbx <in> <out>               Compile XML partition -> binary DBX
   xenolith inspect-apt <in.res>                List FSCommand, extern.*, and console prompt symbols
-  xenolith unwrap-bink <in.res> <out.bik>      Strip RES\\x02 wrapper from BFBC1 movie -> .bik
-  xenolith upgrade-hpd <in.hpd> <out.hpd>      Upgrade BFBC1 Kynogon HPD v1 navmesh -> FB 1.5 v2
   xenolith make-sector-offsets <lvl> <layer> <x> <z> <out.dbx>
                                                Build FB 1.5 PathdataSectorOffsets binary DBX
   xenolith register-level <startup.fbrb> <level> [donor]
                                                Clone donor LevelDescription + register in LevelListQuery
-  xenolith dedup-fbrb <lvl> <common> <out>     Remove shared common entries from BFBC1 level FbRB
   xenolith export-atlas-sprite <fbrb> <prefix> <id> <out.png>
                                                Crop a UI.UITextureAtlasInfo sprite to RGBA PNG
-  xenolith export-bf1943-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
+
+Shader inspection:
   xenolith shaderdb-stats <bundle|db> [dx]     Entries, programs, compilers and checks of PC shader databases
   xenolith shader-coverage [--stock list] [--meshes-of shared.fbrb] <bundle...>
-                                               Ported mesh sets by group and status per renderer (CA0's method)
   xenolith mesh-names <bundle...>              Mesh-set names (the stock list for shader-coverage)
-  xenolith shader-constants <bundle> <0|9|10|11> <part>  An entry's programs' constant tables (and Xenos reads)
+  xenolith shader-constants <bundle> <0|9|10|11> <part>
   xenolith shader-inventory <bundle...>        Every routed PC entry not fully translated (API, status, entry, mesh)
   xenolith xbox-entries <bundle...>            Entry names of a bundle's Xbox 360 shader databases
-  xenolith bfbc1-level-shaders <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>
-                                               Rebuild a ported BFBC1 level's Dx9/10/11 databases from its Xbox one
-  xenolith gunrack-shaders <xbox_mainmenu> <pc_mainmenu> <bfbc2_dir> <cache_dir> <out.fbrb>
-                                               Per-scene Dx9/10/11 databases for BFBC1's Gunrack weapons
-  xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
-                                               Translate a BF1943 level's installed databases on Dx9/10/11
+
+Game-scoped subcommands (legacy flat aliases still supported):
+  xenolith bfbc1 level-shaders <xbox.fbrb> <pc.fbrb> <bfbc2_dir> <cache_dir> <out.fbrb>
+  xenolith bfbc1 gunrack-shaders <xbox_mainmenu> <pc_mainmenu> <bfbc2_dir> <cache_dir> <out.fbrb>
+  xenolith bfbc1 upgrade-dbx <in> <out>        Upgrade BFBC1 binary DBX -> Frostbite 1.5
+  xenolith bfbc1 upgrade-hpd <in.hpd> <out.hpd> Upgrade BFBC1 Kynogon HPD v1 navmesh -> FB 1.5 v2
+  xenolith bfbc1 unwrap-bink <in.res> <out.bik> Strip RES\\x02 wrapper from BFBC1 movie -> .bik
+  xenolith bfbc1 dedup-fbrb <lvl> <common> <out> Remove shared common entries from BFBC1 level FbRB
+  xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
+  xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
 ";
 
 fn outln(msg: &str) {
@@ -179,8 +177,44 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         #[cfg(feature = "frostbite")]
+        "bfbc1" => {
+            let sub = args.get(1).map(String::as_str).ok_or_else(|| {
+                "usage: xenolith bfbc1 <level-shaders|gunrack-shaders|upgrade-dbx|upgrade-hpd|unwrap-bink|dedup-fbrb> ...".to_owned()
+            })?;
+            let mapped = match sub {
+                "level-shaders" => "bfbc1-level-shaders",
+                "gunrack-shaders" => "gunrack-shaders",
+                "upgrade-dbx" => "upgrade-dbx",
+                "upgrade-hpd" => "upgrade-hpd",
+                "unwrap-bink" => "unwrap-bink",
+                "dedup-fbrb" => "dedup-fbrb",
+                other => return Err(format!("unknown bfbc1 subcommand `{other}`")),
+            };
+            let mut forwarded = Vec::with_capacity(args.len().saturating_sub(1));
+            forwarded.push(mapped.to_owned());
+            forwarded.extend(args.iter().skip(2).cloned());
+            dispatch(&forwarded)
+        }
+        #[cfg(feature = "frostbite")]
+        "bf1943" => {
+            let sub = args.get(1).map(String::as_str).ok_or_else(|| {
+                "usage: xenolith bf1943 <level-shaders|export-menu> ...".to_owned()
+            })?;
+            let mapped = match sub {
+                "level-shaders" => "bf1943-level-shaders",
+                "export-menu" => "export-bf1943-menu",
+                other => return Err(format!("unknown bf1943 subcommand `{other}`")),
+            };
+            let mut forwarded = Vec::with_capacity(args.len().saturating_sub(1));
+            forwarded.push(mapped.to_owned());
+            forwarded.extend(args.iter().skip(2).cloned());
+            dispatch(&forwarded)
+        }
+        #[cfg(feature = "frostbite")]
         "port-fbrb" => {
-            let mut bfbc1 = false;
+            use x360_frostbite::bundle_port::{GameProfile, PortOptions, SourcePlatform};
+            let mut game = GameProfile::Bf1943;
+            let mut platform = SourcePlatform::Xbox360;
             let mut streaming_path: Option<String> = None;
             let mut havok_exe_path: Option<String> = None;
             let mut havok_tpl_path: Option<String> = None;
@@ -188,8 +222,22 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let mut i = 1usize;
             while let Some(arg) = args.get(i) {
                 if arg == "--bfbc1" {
-                    bfbc1 = true;
+                    game = GameProfile::Bfbc1;
                     i += 1;
+                } else if arg == "--game" {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value after --game (expected bfbc1|bf1943|bfbc2)".to_owned())?;
+                    game = GameProfile::parse(val)
+                        .ok_or_else(|| format!("unknown --game `{val}` (expected bfbc1|bf1943|bfbc2)"))?;
+                    i += 2;
+                } else if arg == "--platform" {
+                    let val = args
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value after --platform (expected x360|ps3)".to_owned())?;
+                    platform = SourcePlatform::parse(val)
+                        .ok_or_else(|| format!("unknown --platform `{val}` (expected x360|ps3)"))?;
+                    i += 2;
                 } else if arg == "--streaming-sounds" {
                     let val = args
                         .get(i + 1)
@@ -213,9 +261,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     i += 1;
                 }
             }
+            if platform != SourcePlatform::Xbox360 {
+                return Err(format!(
+                    "port-fbrb: platform `{}` is not yet supported (only `x360` is implemented)",
+                    platform.as_str()
+                ));
+            }
             let (Some(&inp), Some(&outp)) = (positional.first(), positional.get(1)) else {
                 return Err(
-                    "usage: xenolith port-fbrb [--bfbc1] [--streaming-sounds <sns.fbrb>] [--havok-exe <exe>] [--havok-template <tpl>] <in.fbrb> <out.fbrb>".into(),
+                    "usage: xenolith port-fbrb --game <bfbc1|bf1943|bfbc2> [--platform <x360|ps3>] [--streaming-sounds <sns.fbrb>] [--havok-exe <exe>] [--havok-template <tpl>] <in.fbrb> <out.fbrb>".into(),
                 );
             };
             let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
@@ -240,14 +294,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 .as_ref()
                 .zip(havok_tpl.as_deref())
                 .map(|(exe_data, tpl)| exe_data.as_context(tpl));
-            let opts = x360_frostbite::bundle_port::PortOptions {
-                source_game: if bfbc1 { "bfbc1" } else { "bf1943" },
-                bfbc1_upgrade: bfbc1,
-                havok_classes: havok_exe.as_ref().map(|h| &h.classes),
-                havok_port: havok_ctx.as_ref(),
-                streaming_sounds: streaming_arc.as_ref(),
-                ..Default::default()
-            };
+            let mut opts = PortOptions::for_game(game, platform);
+            opts.havok_classes = havok_exe.as_ref().map(|h| &h.classes);
+            opts.havok_port = havok_ctx.as_ref();
+            opts.streaming_sounds = streaming_arc.as_ref();
             let (pc, rep) = x360_frostbite::bundle_port::port_fbrb_bytes(&raw, &opts).map_err(|e| e.to_string())?;
             fs::write(outp, &pc).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
