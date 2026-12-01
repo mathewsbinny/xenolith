@@ -281,7 +281,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             };
             let havok_exe = if let Some(ep) = &havok_exe_path {
                 let eraw = fs::read(ep).map_err(|e| format!("read {ep}: {e}"))?;
-                Some(x360_frostbite::bfbc1::load_havok_port_data(&eraw).map_err(|e| e.to_string())?)
+                Some(x360_frostbite::havok_port::load_havok_port_data(&eraw).map_err(|e| e.to_string())?)
             } else {
                 None
             };

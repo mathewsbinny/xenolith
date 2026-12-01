@@ -9,6 +9,7 @@ pub mod audioframe;
 pub mod bfbc1;
 pub mod bundle_port;
 pub mod dbxvalues;
+pub mod havok_port;
 pub mod hkclasses;
 pub mod menu_export;
 pub mod menu_port;

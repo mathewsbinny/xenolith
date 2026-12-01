@@ -27,6 +27,7 @@ members = [
     "engines/frostbite-shaders",
     "ports/bfbc2-console",
     "ports/bf1943",
+    "ports/bfbc1",
     "apps/xenolith",
 ]
 

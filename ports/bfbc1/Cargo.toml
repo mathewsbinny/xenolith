@@ -1,0 +1,14 @@
+[package]
+name = "xenolith-port-bfbc1"
+description = "Battlefield: Bad Company 1 (Frostbite 1.0 -> 1.5) porting facade, DBX/HPD/heightfield upgrades, and bundle deduplication"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+x360-frostbite.workspace = true
+
+[lints]
+workspace = true

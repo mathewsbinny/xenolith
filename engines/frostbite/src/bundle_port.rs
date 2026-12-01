@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use rayon::prelude::*;
 
 use crate::fbrb::{Bundle, BundleEntry, FbrbError, PackError};
-use crate::{aimanim, apt, bfbc1, dbx, meshconv, meshdata, shader_db, sns, terrain, texture, wavport};
+use crate::{aimanim, apt, bfbc1, dbx, havok_port, meshconv, meshdata, shader_db, sns, terrain, texture, wavport};
 
 /// Source console platform for bundle porting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -100,7 +100,7 @@ pub struct PortOptions<'a> {
     /// Optional Havok `hkClass` reflection table for same-version `hkPackfile` endian conversion.
     pub havok_classes: Option<&'a x360_havok::convert::Classes>,
     /// Optional Havok `4.6.1 -> 5.5.0` structural porting context (BFBC1 / BF1943 physics).
-    pub havok_port: Option<&'a bfbc1::HavokPortContext<'a>>,
+    pub havok_port: Option<&'a havok_port::HavokPortContext<'a>>,
     /// Optional `ske01` bone-index remap (`old_index -> new_index`) threaded consistently
     /// through Granny2, `AimAnimation`, skinned `MeshData`, and DBX `BoneId` fields.
     pub bone_map: Option<&'a HashMap<u32, u32>>,

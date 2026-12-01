@@ -3965,6 +3965,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xenolith-port-bfbc1"
+version = "0.1.0"
+dependencies = [
+ "x360-frostbite",
+]
+
+[[package]]
 name = "xenolith-port-bfbc2-console"
 version = "0.1.0"
 dependencies = [
