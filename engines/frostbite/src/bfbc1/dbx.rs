@@ -102,6 +102,16 @@ impl DbxSchemaRules {
         ] {
             field_renames.insert((ty.into(), "GoldNuggets".into()), "Consumables".into());
         }
+        // BFBC1 vehicle schema fixes: `UpsideDownAngel` typo -> `UpsideDownAngle`,
+        // `PlayerEntryComponentData.InputActionMaps` -> `InputConceptDefinition`.
+        field_renames.insert(
+            ("GameSharedResources.VehicleEntityData".into(), "UpsideDownAngel".into()),
+            "UpsideDownAngle".into(),
+        );
+        field_renames.insert(
+            ("GameSharedResources.PlayerEntryComponentData".into(), "InputActionMaps".into()),
+            "InputConceptDefinition".into(),
+        );
 
         let mut wrap_as_array = BTreeMap::new();
         wrap_as_array.insert("Mesh1p".into(), "Meshes1p".into());
