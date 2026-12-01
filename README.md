@@ -15,22 +15,29 @@ Extracted from the console-to-PC conversion stack of `bfbc2-tool-suite` and orga
 ## Workspace Layout
 
 ```text
-platform/                   Engine-agnostic Xbox 360 hardware & OS layer
+platform/                   Engine-agnostic Xbox 360 hardware, OS & ledger layer
 ├── x360-containers/        STFS (LIVE / PIRS / CON) packages, XISO disc images & XEX2 executables
 ├── x360-xma/               Pure-Rust XMA2 audio decoder (LGPL-2.1-or-later)
 ├── x360-xenos-shader/      XDK shader container, microcode decoder, disasm, HLSL translator & CPU interpreter
-└── x360-xenos-texture/     Engine-agnostic Xenos 32x32 block tiling, mip packing, endian swap & decode
+├── x360-xenos-texture/     Engine-agnostic Xenos 32x32 block tiling, mip packing, endian swap & decode
+└── xenolith-ledger/        Content-addressed atomic install ledger (`opfor-ledger/1`) & recovery store
 
 middleware/                 Engine-agnostic third-party middleware converters
 ├── havok/                  Havok packfile reader, reflection, endian swapper, MOPP & 4.6.1 -> 5.5.0 porting
 └── granny/                 RAD Granny 2 (.gr2) reader, BE -> LE conversion, curve & CRC editing
 
 engines/                    Engine-specific adapters built on platform/ and middleware/
-└── frostbite/              Frostbite 1 / 1.5 adapters (XenonTexture/ITexture + RES\x02/3D volumes, FbRB,
-                            binary DBX, EA APT BIGF, MeshData/MeshSet, terrain/water/soot incl. 256x256,
-                            EA-XAS/Wave/streaming_sounds SPS v1 banks, ShaderDatabase DXBC & Dx9/10/11 fxc bridge,
-                            BFBC1 1.0 -> 1.5 upgraders (DBX + null-array pruning, Kynogon HPD v1 -> v2 navmeshes,
-                            Bink unwrap), AnimTreeInfo v6, GUID-aware dedup, bundle_port, AimAnimation)
+├── frostbite-core/         Shared MIT Frostbite 1 / 1.5 formats (FbRB, binary/XML DBX, EA APT BIGF)
+├── frostbite/              Frostbite 1 / 1.5 adapters (XenonTexture/ITexture + RES\x02/3D volumes,
+│                           MeshData/MeshSet, terrain/water/soot incl. 256x256, EA-XAS/Wave/SPS v1 banks,
+│                           BFBC1 1.0 -> 1.5 upgraders, Kynogon HPD v1 -> v2, Bink unwrap, AnimTreeInfo v6,
+│                           GUID-aware dedup, bundle_port, AimAnimation)
+└── frostbite-shaders/      Xenos -> PC Dx9 / Dx10 / Dx11 ShaderDatabase translation & bundle merge
+
+ports/                      Game-specific Xbox 360 -> PC port pipelines
+├── bfbc2-console/          Console Onslaught port pipeline (`XM6` / `ONS-SIGN1` / `ONS-FAITHFUL`)
+├── bf1943/                 Battlefield 1943 / Pacific War level, shader & soldier sound port (`XM7`)
+└── bfbc1/                  Battlefield: Bad Company 1 MP/SP port pipeline
 
 apps/                       Desktop GUI & headless CLI applications built on the workspace
 └── xenolith/               Xenolith (`target/release/xenolith.exe`) — egui/egui_dock GUI + headless CLI subcommands
