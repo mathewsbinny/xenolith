@@ -254,11 +254,84 @@ pub fn fetched_samplers(sh: &xenos::Shader) -> BTreeSet<i64> {
 /// `.wy`): what a layer whose normal map is cut reads instead.
 pub const FLAT_NORMAL: &str = "float4(0.5, 0.5, 1.0, 0.5)";
 
-/// A normal map by its texture name (`..._N`, `..._n`, `..._nrm`, `..._normal`: BFBC1's and DICE's naming).
+/// Neutral constant substituted when a secondary micro-detail map is cut (`SCR9` tier 3).
+pub const NEUTRAL_DETAIL: &str = "float4(0.5, 0.5, 0.5, 0.5)";
+
+/// Neutral constant substituted when a secondary specular/gloss map is cut (`SCR9` tier 3).
+pub const NEUTRAL_SPECULAR: &str = "float4(0.25, 0.25, 0.25, 0.25)";
+
+/// Neutral constant substituted when a lowest-weight terrain blend layer's diffuse fetch is collapsed
+/// as a last resort (`SCR9` tier 4).
+pub const NEUTRAL_LAYER_DIFFUSE: &str = "float4(0.35, 0.35, 0.32, 1.0)";
+
+/// A normal or bump map by its texture name (`SCR9` tier 2 audit: `_n`, `_nrm`, `_normal`, `_norm`,
+/// `_nm`, `_bump`, `_ddn`, `_normalmap`, plus `_n_d` / `_nrm_` tokens).
 fn is_normal_map(name: &[u8]) -> bool {
     let l = name.to_ascii_lowercase();
     let leaf = l.rsplit(|&c| c == b'/').next().unwrap_or_default();
-    leaf.ends_with(b"_n") || leaf.ends_with(b"_nrm") || leaf.ends_with(b"_normal")
+    let stem = leaf.strip_suffix(b".res").unwrap_or(leaf);
+    stem.ends_with(b"_n")
+        || stem.ends_with(b"_nrm")
+        || stem.ends_with(b"_normal")
+        || stem.ends_with(b"_norm")
+        || stem.ends_with(b"_nm")
+        || stem.ends_with(b"_bump")
+        || stem.ends_with(b"_ddn")
+        || stem.ends_with(b"_normalmap")
+        || stem.ends_with(b"_n_d")
+        || stem.windows(5).any(|w| w == b"_nrm_")
+        || stem.windows(8).any(|w| w == b"_normal_")
+}
+
+/// Secondary micro-detail or specular/gloss texture (`SCR9` tier 3).
+fn is_detail_or_specular_map(name: &[u8]) -> Option<&'static str> {
+    let l = name.to_ascii_lowercase();
+    let leaf = l.rsplit(|&c| c == b'/').next().unwrap_or_default();
+    let stem = leaf.strip_suffix(b".res").unwrap_or(leaf);
+    if stem.ends_with(b"_s")
+        || stem.ends_with(b"_spec")
+        || stem.ends_with(b"_specular")
+        || stem.ends_with(b"_g")
+        || stem.ends_with(b"_gloss")
+        || stem.windows(6).any(|w| w == b"_spec_")
+    {
+        return Some(NEUTRAL_SPECULAR);
+    }
+    if stem.ends_with(b"_detail")
+        || stem.ends_with(b"_det")
+        || stem.ends_with(b"_micro")
+        || stem.ends_with(b"_ao")
+        || stem.windows(8).any(|w| w == b"_detail_")
+        || stem.windows(7).any(|w| w == b"_micro_")
+    {
+        return Some(NEUTRAL_DETAIL);
+    }
+    None
+}
+
+/// Essential terrain maps that tier 4 must never collapse (mask atlas, height, light, shadow, macro).
+fn is_protected_terrain_map(name: &[u8]) -> bool {
+    let l = name.to_ascii_lowercase();
+    const PROTECTED: &[&[u8]] = &[
+        b"mask",
+        b"splat",
+        b"blend",
+        b"weight",
+        b"intencity",
+        b"intensity",
+        b"colormap",
+        b"color_map",
+        b"macro",
+        b"height",
+        b"light",
+        b"shadow",
+        b"cloud",
+        b"fog",
+        b"water",
+        b"road",
+        b"env",
+    ];
+    PROTECTED.iter().any(|p| l.windows(p.len()).any(|w| w == *p))
 }
 
 /// What [`sm3_registers`] decided for a Dx9 pixel shader.
@@ -266,25 +339,30 @@ fn is_normal_map(name: &[u8]) -> bool {
 pub struct Sm3Fit {
     /// Xenos sampler register -> SM3 register (every constant-table sampler, fetched ones first below 16).
     pub map: BTreeMap<i64, i64>,
-    /// Normal-map textures cut the way DICE's Dx9 patches have them (one normal map): texture variable -> the flat
-    /// value its fetches read instead.
+    /// Lossless sampler aliases (`SCR9` tier 1): duplicate Xenos fetch register -> canonical Xenos register
+    /// binding the exact same texture asset and compatible sampler state.
+    pub alias: BTreeMap<i64, i64>,
+    /// Cut textures: texture variable -> neutral/flat constant expression its fetches read instead.
     pub cut: HashMap<String, String>,
-    /// The Xenos registers of the cut textures (their bindings dropped).
+    /// The Xenos registers of aliased or cut textures (their duplicate/cut bindings dropped).
     pub cut_regs: BTreeSet<i64>,
 }
 
-/// SM3's sampler registers for a pixel shader. Only the samplers its code fetches count (fxc binds only those); they
-/// keep their Xenos register where below 16, the others move to free registers below 16. Past 16 fetched samplers
-/// (CT1 X4510: a 6-7 layer BF1943 / BFBC1 terrain patch blends up to 11 layer textures and 6 normal maps; Xenos has
-/// 32 fetch slots, `ps_3_0` 16) the patch is cut as DICE's own Dx9 patches are: one normal map (DICE's PC patch
-/// programs bind at most 9 textures and 1 normal map, SC1 audit of `mp_012gr`; the SC1b-2 audit found DICE's Dx10 and
-/// Dx9 patches of `mp_012gr` name the same textures, so the one normal map is DICE's rule, kept on every renderer):
-/// the first normal map (lowest register) kept, the others read [`FLAT_NORMAL`]. Unfetched constant-table samplers
-/// take the registers left (declarations only: fxc drops them). `Err` when even the cut needs more than 16.
+/// SM3's sampler registers for a pixel shader (`SCR2` + `SCR9a/b/c`).
+///
+/// Applies the 4-tier reduction ladder in order, stopping the instant live fetched samplers `<= 16`:
+/// 1. **Lossless deduplication:** alias samplers binding the exact same texture asset + compatible
+///    sampler state onto one canonical `sN` register.
+/// 2. **Audited normal-map cut:** keep the first normal map (lowest register), substitute [`FLAT_NORMAL`]
+///    for secondary normal/bump maps.
+/// 3. **Secondary detail / specular cuts:** substitute neutral constants for micro-detail/specular maps.
+/// 4. **Lowest-weight terrain layer fallback (last resort):** collapse the highest-register non-protected
+///    layer diffuse fetch to [`NEUTRAL_LAYER_DIFFUSE`], keeping mask atlas, primary layers, and
+///    height/light/shadow maps intact.
 ///
 /// # Errors
-/// More than 16 samplers fetched after the cut.
-pub fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Res<Sm3Fit> {
+/// More than 16 samplers fetched even after all 4 reduction tiers.
+pub fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)], samp_recs: &[u8]) -> Res<Sm3Fit> {
     let declared: BTreeMap<i64, String> = ps
         .constants()
         .iter()
@@ -292,23 +370,68 @@ pub fn sm3_registers(ps: &xenos::Shader, texl: &[(u8, u8, Vec<u8>)]) -> Res<Sm3F
         .map(|c| (i64::from(c.reg), c.name.clone()))
         .collect();
     let fetched = fetched_samplers(ps);
-    sm3_plan(&declared, &fetched, texl)
+    sm3_plan_with_states(&declared, &fetched, texl, samp_recs)
 }
 
-/// Core SM3 sampler-register planner (`SCR2`): maps every live fetched sampler (`fetched`, from
-/// `tfetch` instructions) to a register in `0..16`, applying DICE's one-normal-map cut if more
-/// than 16 samplers are actually fetched, and places unfetched constant-table declarations in
-/// leftover slots so `fxc` never hits `X4509`.
+/// Core SM3 sampler-register planner (`SCR2` / `SCR9a-c`) without sampler-state records.
 ///
 /// # Errors
-/// More than 16 samplers fetched even after DICE's one-normal-map cut.
+/// More than 16 samplers fetched even after the reduction ladder.
 pub fn sm3_plan(
     declared: &BTreeMap<i64, String>,
     live_fetched: &BTreeSet<i64>,
     texl: &[(u8, u8, Vec<u8>)],
 ) -> Res<Sm3Fit> {
+    sm3_plan_with_states(declared, live_fetched, texl, &[])
+}
+
+/// Core SM3 sampler-register planner with sampler-state records (`SCR9a/b/c`).
+///
+/// # Errors
+/// More than 16 samplers fetched even after all 4 reduction tiers.
+pub fn sm3_plan_with_states(
+    declared: &BTreeMap<i64, String>,
+    live_fetched: &BTreeSet<i64>,
+    texl: &[(u8, u8, Vec<u8>)],
+    samp_recs: &[u8],
+) -> Res<Sm3Fit> {
     let mut fetched = live_fetched.clone();
     let mut fit = Sm3Fit::default();
+
+    let state_by_reg: HashMap<i64, [u8; 7]> = samp_recs
+        .chunks_exact(8)
+        .filter_map(|c| Some((i64::from(c[0]), c.get(1..8)?.try_into().ok()?)))
+        .collect();
+    let tex_by_reg: HashMap<i64, &[u8]> = texl.iter().map(|t| (i64::from(t.0), t.2.as_slice())).collect();
+
+    // Tier 1: Lossless deduplication — alias samplers with identical texture path + compatible sampler state.
+    if fetched.len() > 16 {
+        let mut seen: HashMap<(Vec<u8>, Option<[u8; 7]>), i64> = HashMap::new();
+        let regs: Vec<i64> = fetched.iter().copied().collect();
+        for r in regs {
+            if fetched.len() <= 16 {
+                break;
+            }
+            let Some(&path) = tex_by_reg.get(&r) else {
+                continue;
+            };
+            if path.is_empty() {
+                continue;
+            }
+            let key = (path.to_ascii_lowercase(), state_by_reg.get(&r).copied());
+            if let Some(&canon) = seen.get(&key) {
+                if declared.contains_key(&canon) {
+                    fit.alias.insert(r, canon);
+                    fit.cut_regs.insert(r);
+                    fetched.remove(&r);
+                }
+            } else {
+                seen.insert(key, r);
+            }
+        }
+    }
+
+    // Tier 2: Audited normal/bump map cut — keep lowest-register normal map, cut secondary ones to FLAT_NORMAL.
     if fetched.len() > 16 {
         let mut normals: Vec<i64> = texl
             .iter()
@@ -317,7 +440,11 @@ pub fn sm3_plan(
             .collect();
         normals.sort_unstable();
         normals.dedup();
-        for r in normals.into_iter().skip(1) {
+        // Cut highest-register secondary normals first, stopping the instant fetched <= 16
+        for r in normals.into_iter().skip(1).rev() {
+            if fetched.len() <= 16 {
+                break;
+            }
             if let Some(n) = declared.get(&r) {
                 let tex = format!("texture_{}", n.strip_prefix("sampler_").unwrap_or(n));
                 fit.cut.insert(tex, FLAT_NORMAL.to_owned());
@@ -325,13 +452,64 @@ pub fn sm3_plan(
                 fetched.remove(&r);
             }
         }
-        if fetched.len() > 16 {
-            return Err(format!(
-                "CompileError: ps_3_0: {} samplers fetched after DICE's Dx9 layer cut (one normal map); ps_3_0 has 16",
-                fetched.len()
-            ));
+    }
+
+    // Tier 3: Secondary detail / specular map cuts — substitute neutral constants.
+    if fetched.len() > 16 {
+        let mut extras: Vec<(i64, &'static str)> = texl
+            .iter()
+            .filter(|t| fetched.contains(&i64::from(t.0)))
+            .filter_map(|t| is_detail_or_specular_map(&t.2).map(|c| (i64::from(t.0), c)))
+            .collect();
+        extras.sort_unstable_by_key(|&(r, _)| r);
+        extras.dedup_by_key(|(r, _)| *r);
+        for (r, neutral) in extras.into_iter().rev() {
+            if fetched.len() <= 16 {
+                break;
+            }
+            if let Some(n) = declared.get(&r) {
+                let tex = format!("texture_{}", n.strip_prefix("sampler_").unwrap_or(n));
+                fit.cut.insert(tex, neutral.to_owned());
+                fit.cut_regs.insert(r);
+                fetched.remove(&r);
+            }
         }
     }
+
+    // Tier 4 (last resort): Collapse lowest-weight (highest-register) non-protected terrain layer diffuse
+    // fetches to a neutral constant color, preserving mask atlas, primary layers, and height/light/shadow maps.
+    if fetched.len() > 16 {
+        let mut layers: Vec<i64> = texl
+            .iter()
+            .filter(|t| {
+                let r = i64::from(t.0);
+                fetched.contains(&r) && !is_normal_map(&t.2) && !is_protected_terrain_map(&t.2)
+            })
+            .map(|t| i64::from(t.0))
+            .collect();
+        layers.sort_unstable();
+        layers.dedup();
+        // Keep the first 2 primary layers intact; collapse highest-register tail layers first
+        for r in layers.into_iter().skip(2).rev() {
+            if fetched.len() <= 16 {
+                break;
+            }
+            if let Some(n) = declared.get(&r) {
+                let tex = format!("texture_{}", n.strip_prefix("sampler_").unwrap_or(n));
+                fit.cut.insert(tex, NEUTRAL_LAYER_DIFFUSE.to_owned());
+                fit.cut_regs.insert(r);
+                fetched.remove(&r);
+            }
+        }
+    }
+
+    if fetched.len() > 16 {
+        return Err(format!(
+            "CompileError: ps_3_0: {} samplers fetched after 4-tier SCR9 reduction ladder; ps_3_0 has 16",
+            fetched.len()
+        ));
+    }
+
     let mut free: Vec<i64> = (0..16).filter(|r| !fetched.contains(r)).collect();
     free.reverse();
     for &r in &fetched {
@@ -1169,8 +1347,9 @@ fn plan_program<'p>(
     ps_if.sampler_registers = samp_map.clone().into_iter().collect();
     let mut texl = texl;
     if sm3 && let Some(Ok(pst)) = trees.get(&(true, bps)) {
-        let fit = sm3_registers(pst, &texl)?;
+        let fit = sm3_registers(pst, &texl, &samp_recs)?;
         ps_if.sampler_registers = fit.map.clone().into_iter().collect();
+        ps_if.fetch_registers.extend(fit.alias.clone());
         ps_if.fetch_override.extend(fit.cut.clone());
         sm3_remap(&mut texl, &mut samp_recs, &fit);
     }
@@ -1550,9 +1729,10 @@ pub fn translate_dx9_patches<'a>(
             iface.sm3 = true;
             let mut texl = texl;
             if let Some(Ok(pst)) = trees.get(&(true, bps)) {
-                match sm3_registers(pst, &texl) {
+                match sm3_registers(pst, &texl, &samp_recs) {
                     Ok(fit) => {
                         iface.sampler_registers = fit.map.clone().into_iter().collect();
+                        iface.fetch_registers.extend(fit.alias.clone());
                         iface.fetch_override.extend(fit.cut.clone());
                         sm3_remap(&mut texl, &mut samp_recs, &fit);
                     }
@@ -1726,8 +1906,79 @@ mod sc1b_tests {
     fn normal_maps_by_name() {
         assert!(is_normal_map(b"Textures/Terrain/Mud/Mud_01_N"));
         assert!(is_normal_map(b"textures/terrain/rock/rock_02_n"));
+        assert!(is_normal_map(b"textures/terrain/rock/rock_02_bump"));
+        assert!(is_normal_map(b"textures/terrain/rock/rock_02_ddn.res"));
+        assert!(is_normal_map(b"textures/terrain/rock/rock_02_nm"));
         assert!(!is_normal_map(b"Textures/Terrain/Rock/Rock_06_C"));
         assert!(!is_normal_map(b"Terrains/MP_Harbour/Textures/Harbour_Intencity_RG"));
+    }
+
+    #[test]
+    fn scr9_four_tier_sampler_reduction_ladder_stops_at_16() {
+        // Tier 1: lossless dedup aliases duplicate texture + compatible state without cutting any normal map
+        let mut decl = BTreeMap::new();
+        let mut live = BTreeSet::new();
+        let mut texl = Vec::new();
+        let mut recs = Vec::new();
+        for r in 0..17u8 {
+            decl.insert(i64::from(r), format!("sampler_t{r}"));
+            live.insert(i64::from(r));
+            let path = if r == 16 {
+                b"Textures/Terrain/Mud/Mud_01_C".to_vec()
+            } else if r == 2 {
+                b"Textures/Terrain/Mud/Mud_01_C".to_vec()
+            } else {
+                format!("Textures/Terrain/Layer_{r}_C").into_bytes()
+            };
+            texl.push((r, 0, path));
+            recs.extend_from_slice(&[r, 1, 2, 3, 4, 5, 6, 7]);
+        }
+        let fit1 = sm3_plan_with_states(&decl, &live, &texl, &recs).expect("tier 1 dedup fits");
+        assert_eq!(fit1.alias.get(&16), Some(&2));
+        assert!(fit1.cut.is_empty(), "lossless dedup should not cut any texture");
+
+        // Tiers 2 -> 3 -> 4: 19 unique textures (1 mask + 1 primary normal + 1 secondary normal + 1 detail + 15 diffuse layers)
+        let mut decl2 = BTreeMap::new();
+        let mut live2 = BTreeSet::new();
+        let mut texl2 = Vec::new();
+        let names: Vec<Vec<u8>> = vec![
+            b"Terrains/X/Mask_Atlas".to_vec(),
+            b"Terrains/X/Height_Map".to_vec(),
+            b"Textures/Terrain/L0_C".to_vec(),
+            b"Textures/Terrain/L1_C".to_vec(),
+            b"Textures/Terrain/L0_N".to_vec(),
+            b"Textures/Terrain/L1_bump".to_vec(),
+            b"Textures/Terrain/Micro_detail".to_vec(),
+            b"Textures/Terrain/L2_C".to_vec(),
+            b"Textures/Terrain/L3_C".to_vec(),
+            b"Textures/Terrain/L4_C".to_vec(),
+            b"Textures/Terrain/L5_C".to_vec(),
+            b"Textures/Terrain/L6_C".to_vec(),
+            b"Textures/Terrain/L7_C".to_vec(),
+            b"Textures/Terrain/L8_C".to_vec(),
+            b"Textures/Terrain/L9_C".to_vec(),
+            b"Textures/Terrain/L10_C".to_vec(),
+            b"Textures/Terrain/L11_C".to_vec(),
+            b"Textures/Terrain/L12_C".to_vec(),
+            b"Textures/Terrain/L13_C".to_vec(),
+        ];
+        for (i, n) in names.into_iter().enumerate() {
+            let r = i as u8;
+            decl2.insert(i64::from(r), format!("sampler_t{r}"));
+            live2.insert(i64::from(r));
+            texl2.push((r, 0, n));
+        }
+        let fit2 = sm3_plan(&decl2, &live2, &texl2).expect("tiers 2-4 fit 19 -> 16");
+        // Secondary normal (r=5), detail (r=6), and highest-register diffuse layer (r=18) cut; mask/height/primary layers kept
+        assert_eq!(fit2.cut_regs.len(), 3);
+        assert!(fit2.cut_regs.contains(&5));
+        assert!(fit2.cut_regs.contains(&6));
+        assert!(fit2.cut_regs.contains(&18));
+        assert!(!fit2.cut_regs.contains(&0));
+        assert!(!fit2.cut_regs.contains(&1));
+        assert!(!fit2.cut_regs.contains(&2));
+        assert!(!fit2.cut_regs.contains(&3));
+        assert!(!fit2.cut_regs.contains(&4));
     }
 
     #[test]
