@@ -195,7 +195,7 @@ mod tests {
         assert_eq!(insts.len(), 1);
         assert_eq!(
             parsed.attr(insts[0], "type"),
-            Some("GameSharedResources.FollowOrderEntityData")
+            Some("GameSharedResources.AreaOrderEntityData")
         );
         let meshes1p = parsed.child(insts[0], "Meshes1p").unwrap();
         assert_eq!(parsed.tag(meshes1p), "array");
@@ -538,6 +538,42 @@ mod tests {
         assert_eq!(
             parsed.child(inst, "ZOffset").and_then(crate::dbxvalues::i32s),
             Some(vec![0])
+        );
+    }
+
+    #[test]
+    fn maps_level_description_gold_nuggets_to_consumables() {
+        let raw = partition(|f| {
+            let gn_items = vec![
+                Element::text(f, "item", &[], "gn_1FF8A270-1A2B-497B-9FAD-95255535EAAF"),
+                Element::text(f, "item", &[], "gn_8BDF8523-4BF6-4522-82D9-304B94934859"),
+                Element::text(f, "item", &[], "gn_6A83D292-2BC8-4B10-A08B-B51792DF326C"),
+            ];
+            let gn_arr = Element::container(f, "array", &[("name", "GoldNuggets")], gn_items);
+            let desc = Element::container(f, "complex", &[("name", "Description")], vec![gn_arr]);
+            vec![inst(
+                f,
+                "bbbbbbbb-0000-0000-0000-000000000001",
+                "GameSharedResources.LevelDescriptionAsset",
+                vec![desc],
+            )]
+        });
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
+        assert_eq!(rep.fields_renamed, 1);
+        let parsed = dbx::parse(&out).unwrap();
+        let ld = parsed.instances().next().unwrap();
+        let desc = parsed.child(ld, "Description").unwrap();
+        assert!(parsed.child(desc, "GoldNuggets").is_none());
+        let cons = parsed.child(desc, "Consumables").unwrap();
+        let ids: Vec<&str> = cons.children().iter().map(|c| parsed.text(c)).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "gn_1FF8A270-1A2B-497B-9FAD-95255535EAAF",
+                "gn_8BDF8523-4BF6-4522-82D9-304B94934859",
+                "gn_6A83D292-2BC8-4B10-A08B-B51792DF326C",
+            ]
         );
     }
 }

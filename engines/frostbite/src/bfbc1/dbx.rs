@@ -66,10 +66,18 @@ impl DbxSchemaRules {
         let mut type_renames = BTreeMap::new();
         type_renames.insert(
             "GameSharedResources.RegroupOrderEntityData".into(),
+            "GameSharedResources.AreaOrderEntityData".into(),
+        );
+        type_renames.insert(
             "GameSharedResources.FollowOrderEntityData".into(),
+            "GameSharedResources.AreaOrderEntityData".into(),
         );
         type_renames.insert("XenonTextureAsset".into(), "TextureAsset".into());
         type_renames.insert("XenonTexture".into(), "ITexture".into());
+        // Audited against all pristine Xbox BFBC1 bundles and PC BFBC2 build 795745 TypeInfo:
+        // shipped BFBC1 has 0 StaticEnlightenEntityData instances (uses SH lightmaps / StaticEnvmapEntityData),
+        // and PC build 795745 has no EnlightenEntityData class (only Render.EnlightenSystem with 0 fields).
+        // Kept for backward compatibility with synthetic tests; no-op on shipped BFBC1 assets.
         type_renames.insert("StaticEnlightenEntityData".into(), "EnlightenEntityData".into());
 
         let mut field_renames = BTreeMap::new();
@@ -78,6 +86,22 @@ impl DbxSchemaRules {
             "TerrainStreamingTreeResource".into(),
         );
         field_renames.insert(("*".into(), "XenonResource".into()), "Resource".into());
+        // BFBC1 RegroupOrderEntityData uses plural `Areas`; BFBC2 AreaOrderEntityData expects `Area`.
+        for ty in [
+            "GameSharedResources.AreaOrderEntityData",
+            "GameSharedResources.RegroupOrderEntityData",
+            "GameSharedResources.FollowOrderEntityData",
+        ] {
+            field_renames.insert((ty.into(), "Areas".into()), "Area".into());
+        }
+        // B9: BFBC1's 30 gold-bar stat IDs (`gn_*`) live in `LevelDescription.GoldNuggets`;
+        // PC Frostbite 1.5 reads `LevelDescription.Consumables` (`String[]`) for goldbars / mapCompletion.
+        for ty in [
+            "GameSharedResources.LevelDescriptionAsset",
+            "LevelDescriptionAsset",
+        ] {
+            field_renames.insert((ty.into(), "GoldNuggets".into()), "Consumables".into());
+        }
 
         let mut wrap_as_array = BTreeMap::new();
         wrap_as_array.insert("Mesh1p".into(), "Meshes1p".into());
@@ -86,6 +110,30 @@ impl DbxSchemaRules {
         let mut dropped_fields = BTreeSet::new();
         dropped_fields.insert(("*".into(), "XenonOnly".into()));
         dropped_fields.insert(("*".into(), "Ps3Only".into()));
+        dropped_fields.insert((
+            "GameSharedResources.AreaOrderEntityData".into(),
+            "FightWhileRegrouping".into(),
+        ));
+        dropped_fields.insert((
+            "GameSharedResources.AreaOrderEntityData".into(),
+            "CrouchOnArrival".into(),
+        ));
+        dropped_fields.insert((
+            "GameSharedResources.RegroupOrderEntityData".into(),
+            "FightWhileRegrouping".into(),
+        ));
+        dropped_fields.insert((
+            "GameSharedResources.RegroupOrderEntityData".into(),
+            "CrouchOnArrival".into(),
+        ));
+
+        let default_fields = vec![DefaultField {
+            instance_type: "GameSharedResources.AreaOrderEntityData".into(),
+            name: "AreaType".into(),
+            kind: dbx::TEXT,
+            text: "AreaMoveTo".into(),
+            raw: Vec::new(),
+        }];
 
         Self {
             dropped_instance_types,
@@ -93,7 +141,7 @@ impl DbxSchemaRules {
             field_renames,
             wrap_as_array,
             dropped_fields,
-            default_fields: Vec::new(),
+            default_fields,
             bone_id_map: BTreeMap::new(),
             rename_eia_enums: true,
             normalize_console_refs: true,
@@ -293,6 +341,59 @@ fn upgrade_element(
         if remapped != vals {
             let _ = f.set_raw(n, dbxvalues::i32_raw(&remapped));
             report.bones_remapped += 1;
+        }
+    }
+
+    // 4b. Map BFBC1 RegroupOrderEntityData booleans to OrderEntityData enums before step 5 drops them:
+    //   CrouchOnArrival (true -> SOCrouching, false -> SONoChange) -> Stance
+    //   FightWhileRegrouping (true -> RLCombat, false -> RLReady) -> ReadinessOnStart
+    if is_instance && current_type.as_deref() == Some("GameSharedResources.AreaOrderEntityData") {
+        let read_bool = |f: &EditDbx, node: NodeId| -> Option<bool> {
+            if let Some(txt) = f.text(node) {
+                let st = s(txt);
+                if st.eq_ignore_ascii_case("true") {
+                    return Some(true);
+                }
+                if st.eq_ignore_ascii_case("false") {
+                    return Some(false);
+                }
+            }
+            // Binary DBX bool scalar raw is `[count(=1), val(0|1)]` (or `[val]`).
+            f.raw(node).last().map(|&b| b != 0)
+        };
+        let crouch = child(f, n, "CrouchOnArrival").and_then(|c| read_bool(f, c));
+        let fight = child(f, n, "FightWhileRegrouping").and_then(|c| read_bool(f, c));
+        if let Some(is_crouch) = crouch
+            && child(f, n, "Stance").is_none()
+        {
+            let stance = if is_crouch { "SOCrouching" } else { "SONoChange" };
+            let node = f.new_node(
+                b"field",
+                dbx::TEXT,
+                &[(b"name", b"Stance")],
+                stance.as_bytes(),
+                Vec::new(),
+            );
+            if let Ok(list) = f.children_mut(n) {
+                list.push(node);
+            }
+            report.fields_injected += 1;
+        }
+        if let Some(is_fight) = fight
+            && child(f, n, "ReadinessOnStart").is_none()
+        {
+            let readiness = if is_fight { "RLCombat" } else { "RLReady" };
+            let node = f.new_node(
+                b"field",
+                dbx::TEXT,
+                &[(b"name", b"ReadinessOnStart")],
+                readiness.as_bytes(),
+                Vec::new(),
+            );
+            if let Ok(list) = f.children_mut(n) {
+                list.push(node);
+            }
+            report.fields_injected += 1;
         }
     }
 
