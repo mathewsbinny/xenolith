@@ -591,7 +591,12 @@ mod tests {
 
             let ev_item = Element::container(f, "item", &[("ref", ev_guid)], Vec::new());
             let pub_ev = Element::container(f, "array", &[("name", "PublicEvents")], vec![ev_item]);
-            let tmpl = inst(f, "00000000-0000-0000-0000-000000000001", "Audio.SoundTemplate", vec![pub_ev]);
+            let tmpl = inst(
+                f,
+                "00000000-0000-0000-0000-000000000001",
+                "Audio.SoundTemplate",
+                vec![pub_ev],
+            );
             let ev_name = text(f, "Name", "Start");
             let ev = inst(f, ev_guid, "Audio.SoundGraphEvent", vec![ev_name]);
             let port = |f: &mut DbxFile, g: &str, pt: &str| {
@@ -630,16 +635,58 @@ mod tests {
             parsed.child(tmpl, "WireCount").and_then(crate::dbxvalues::i32s),
             Some(vec![2])
         );
-        // AudioConnections has 1 entry (SourceId=2, TargetId=3):
+        // AudioConnections has 1 entry (SourceId=3, TargetId=4: audio wire IDs start at WireCount + 1 in Frostbite 1.5):
         let ac = parsed.child(tmpl, "AudioConnections").unwrap();
         assert_eq!(ac.children().len(), 1);
         assert_eq!(
-            parsed.child(&ac.children()[0], "SourceId").and_then(crate::dbxvalues::i32s),
-            Some(vec![2])
+            parsed
+                .child(&ac.children()[0], "SourceId")
+                .and_then(crate::dbxvalues::i32s),
+            Some(vec![3])
         );
         assert_eq!(
-            parsed.child(&ac.children()[0], "TargetId").and_then(crate::dbxvalues::i32s),
-            Some(vec![3])
+            parsed
+                .child(&ac.children()[0], "TargetId")
+                .and_then(crate::dbxvalues::i32s),
+            Some(vec![4])
+        );
+    }
+
+    #[test]
+    fn upgrades_result_anim_tree_node_count_and_defaults() {
+        let raw = partition(|f| {
+            let ni0 = Element::numbers(f, "field", &[("name", "NodeIndex")], 4, &0_i32.to_be_bytes());
+            let n0 = inst(f, "00000000-0000-0000-0000-000000000010", "Animation.BaseNodeData", vec![ni0]);
+            let ni1 = Element::numbers(f, "field", &[("name", "NodeIndex")], 4, &3_i32.to_be_bytes());
+            let n1 = inst(f, "00000000-0000-0000-0000-000000000011", "Animation.BaseNodeData", vec![ni1]);
+            let i0 = Element::container(f, "item", &[("ref", "00000000-0000-0000-0000-000000000010")], vec![]);
+            let i1 = Element::container(f, "item", &[("ref", "00000000-0000-0000-0000-000000000011")], vec![]);
+            let nodes = Element::container(f, "array", &[("name", "Nodes")], vec![i0, i1]);
+            let bi = Element::numbers(f, "field", &[("name", "BlendInTime")], 4, &0.25_f32.to_be_bytes());
+            let rat = inst(
+                f,
+                "00000000-0000-0000-0000-000000000001",
+                "Animation.ResultAnimTreeData",
+                vec![nodes, bi],
+            );
+            vec![rat, n0, n1]
+        });
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
+        assert!(rep.fields_injected >= 3);
+        let parsed = dbx::parse(&out).unwrap();
+        let rat = parsed.instances().next().unwrap();
+        assert_eq!(
+            parsed.child(rat, "NodeCount").and_then(crate::dbxvalues::i32s),
+            Some(vec![4])
+        );
+        assert_eq!(
+            parsed.child(rat, "RagdollInfluenceMapIndex").and_then(crate::dbxvalues::i32s),
+            Some(vec![-2])
+        );
+        assert_eq!(
+            parsed.child(rat, "BlendOutTime").and_then(crate::dbxvalues::i32s),
+            Some(vec![0.25_f32.to_bits().cast_signed()])
         );
     }
 }

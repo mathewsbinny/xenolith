@@ -671,10 +671,12 @@ pub fn onslaught_level(
                 ..crate::translate::Job::default()
             };
             let rep = crate::translate::translate_db(&w, &mut db, st, &job, &tex)?;
-            let mut sum = Summary::default();
-            sum.entries = db.entries.len();
-            sum.programs = db.programs.len();
-            sum.objects = rep;
+            let sum = Summary {
+                entries: db.entries.len(),
+                programs: db.programs.len(),
+                objects: rep,
+                ..Summary::default()
+            };
             log(&format!("{db_name} {}", describe(dx, &sum)));
             for f in failures(&sum) {
                 log(&format!("  {f}"));

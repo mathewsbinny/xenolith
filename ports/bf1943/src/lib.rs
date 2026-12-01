@@ -103,9 +103,7 @@ pub struct Bf1943PortSummary {
 /// Looks up a BF1943 level spec by name (case-insensitive).
 #[must_use]
 pub fn find_level(name: &str) -> Option<&'static Bf1943LevelSpec> {
-    BF1943_LEVELS
-        .iter()
-        .find(|s| s.level.eq_ignore_ascii_case(name))
+    BF1943_LEVELS.iter().find(|s| s.level.eq_ignore_ascii_case(name))
 }
 
 /// Resolves an Xbox BF1943 level bundle path (`reduced-level-00.fbrb` with `level-00.fbrb` fallback).
@@ -126,10 +124,7 @@ pub fn resolve_xbox_level_bundle(xbox_levels_dir: &Path, spec: &Bf1943LevelSpec)
 /// # Errors
 /// Returns [`Bf1943Error`] if a requested level is unknown, a required bundle is missing, or
 /// translation/sound porting fails.
-pub fn run_bf1943_port(
-    inp: &Bf1943PortInputs,
-    log: &mut dyn FnMut(&str),
-) -> Result<Bf1943PortSummary, Bf1943Error> {
+pub fn run_bf1943_port(inp: &Bf1943PortInputs, log: &mut dyn FnMut(&str)) -> Result<Bf1943PortSummary, Bf1943Error> {
     let selected: Vec<&Bf1943LevelSpec> = if let Some(ref lv) = inp.only_level {
         vec![find_level(lv).ok_or_else(|| Bf1943Error::UnknownLevel(lv.clone()))?]
     } else {
@@ -146,8 +141,8 @@ pub fn run_bf1943_port(
         if xb_common.is_file() && pc_ww2.is_file() {
             let xb_raw = fs::read(&xb_common)
                 .map_err(|e| Bf1943Error::Pipeline(format!("read {}: {e}", xb_common.display())))?;
-            let pc_raw = fs::read(&pc_ww2)
-                .map_err(|e| Bf1943Error::Pipeline(format!("read {}: {e}", pc_ww2.display())))?;
+            let pc_raw =
+                fs::read(&pc_ww2).map_err(|e| Bf1943Error::Pipeline(format!("read {}: {e}", pc_ww2.display())))?;
             let xb_arc = Bundle::parse(&xb_raw).map_err(|e| Bf1943Error::Pipeline(e.to_string()))?;
             let mut pc_arc = Bundle::parse(&pc_raw).map_err(|e| Bf1943Error::Pipeline(e.to_string()))?;
             let rep: SoldierSoundReport =
@@ -195,8 +190,7 @@ pub fn run_bf1943_port(
             fs::create_dir_all(parent)
                 .map_err(|e| Bf1943Error::Pipeline(format!("mkdir {}: {e}", parent.display())))?;
         }
-        bundles::bf1943_level(&xb, &pc, &shared, &out, inp.weapons, &twins, log)
-            .map_err(Bf1943Error::Pipeline)?;
+        bundles::bf1943_level(&xb, &pc, &shared, &out, inp.weapons, &twins, log).map_err(Bf1943Error::Pipeline)?;
         summary.levels_translated.push(spec.level.to_owned());
     }
 
@@ -265,8 +259,17 @@ mod tests {
         assert_eq!(resolve_mg_input_concept(None, "fire"), "ConceptFire");
         assert_eq!(resolve_mg_input_concept(Some("ConceptUndefined"), "yaw"), "ConceptYaw");
         assert_eq!(resolve_mg_input_concept(Some(""), "pitch"), "ConceptPitch");
-        assert_eq!(sanitize_havok_w_lane([1.0, 2.0, 3.0, f32::NAN], true), [1.0, 2.0, 3.0, 1.0]);
-        assert_eq!(sanitize_havok_w_lane([0.0, 1.0, 0.0, f32::INFINITY], false), [0.0, 1.0, 0.0, 0.0]);
-        assert_eq!(sanitize_havok_w_lane([1.0, 0.0, 0.0, 1e-40], false), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(
+            sanitize_havok_w_lane([1.0, 2.0, 3.0, f32::NAN], true),
+            [1.0, 2.0, 3.0, 1.0]
+        );
+        assert_eq!(
+            sanitize_havok_w_lane([0.0, 1.0, 0.0, f32::INFINITY], false),
+            [0.0, 1.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            sanitize_havok_w_lane([1.0, 0.0, 0.0, 1e-40], false),
+            [1.0, 0.0, 0.0, 0.0]
+        );
     }
 }

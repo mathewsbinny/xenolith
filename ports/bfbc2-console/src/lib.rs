@@ -66,20 +66,76 @@ pub struct StageSpec {
 
 /// Canonical 14-stage console Onslaught pipeline (`OR13` -> `XM6`).
 pub const ONSLAUGHT_STAGES: &[StageSpec] = &[
-    StageSpec { index: 1, id: "extract", summary: "Extract Xbox 360 Onslaught DLC bundles" },
-    StageSpec { index: 2, id: "deps", summary: "Resolve console-only bundle dependencies" },
-    StageSpec { index: 3, id: "soldiers", summary: "Convert console Onslaught AI soldier partitions" },
-    StageSpec { index: 4, id: "vehicles", summary: "Convert console Onslaught vehicle partitions" },
-    StageSpec { index: 5, id: "markv", summary: "Port Mark V gunboat meshes, physics, and seats" },
-    StageSpec { index: 6, id: "squads", summary: "Wire Onslaught AI squad spawns and fireteams" },
-    StageSpec { index: 7, id: "shaders", summary: "Translate console-only & Mark V shaders (Dx9/10/11)" },
-    StageSpec { index: 8, id: "sectoroff", summary: "Compute and inject HPD SectorOffsets" },
-    StageSpec { index: 9, id: "cull", summary: "Rebuild level culltrees for Onslaught placements" },
-    StageSpec { index: 10, id: "mode", summary: "Wire Onslaught game-mode logic and objectives" },
-    StageSpec { index: 11, id: "loading", summary: "Stage Onslaught loading screens and descriptions" },
-    StageSpec { index: 12, id: "loadset", summary: "Build per-level loadset and streaming manifests" },
-    StageSpec { index: 13, id: "hud-icons-input", summary: "Graft Onslaught HUD, minimap icons, and input" },
-    StageSpec { index: 14, id: "audit-napisal", summary: "Apply Napisal fixes and run OR13 parity audit" },
+    StageSpec {
+        index: 1,
+        id: "extract",
+        summary: "Extract Xbox 360 Onslaught DLC bundles",
+    },
+    StageSpec {
+        index: 2,
+        id: "deps",
+        summary: "Resolve console-only bundle dependencies",
+    },
+    StageSpec {
+        index: 3,
+        id: "soldiers",
+        summary: "Convert console Onslaught AI soldier partitions",
+    },
+    StageSpec {
+        index: 4,
+        id: "vehicles",
+        summary: "Convert console Onslaught vehicle partitions",
+    },
+    StageSpec {
+        index: 5,
+        id: "markv",
+        summary: "Port Mark V gunboat meshes, physics, and seats",
+    },
+    StageSpec {
+        index: 6,
+        id: "squads",
+        summary: "Wire Onslaught AI squad spawns and fireteams",
+    },
+    StageSpec {
+        index: 7,
+        id: "shaders",
+        summary: "Translate console-only & Mark V shaders (Dx9/10/11)",
+    },
+    StageSpec {
+        index: 8,
+        id: "sectoroff",
+        summary: "Compute and inject HPD SectorOffsets",
+    },
+    StageSpec {
+        index: 9,
+        id: "cull",
+        summary: "Rebuild level culltrees for Onslaught placements",
+    },
+    StageSpec {
+        index: 10,
+        id: "mode",
+        summary: "Wire Onslaught game-mode logic and objectives",
+    },
+    StageSpec {
+        index: 11,
+        id: "loading",
+        summary: "Stage Onslaught loading screens and descriptions",
+    },
+    StageSpec {
+        index: 12,
+        id: "loadset",
+        summary: "Build per-level loadset and streaming manifests",
+    },
+    StageSpec {
+        index: 13,
+        id: "hud-icons-input",
+        summary: "Graft Onslaught HUD, minimap icons, and input",
+    },
+    StageSpec {
+        index: 14,
+        id: "audit-napisal",
+        summary: "Apply Napisal fixes and run OR13 parity audit",
+    },
 ];
 
 /// Errors returned by the console Onslaught port pipeline.
@@ -129,9 +185,7 @@ pub struct LevelShaderSummary {
 /// Looks up a console Onslaught level spec by name (case-insensitive).
 #[must_use]
 pub fn find_level(name: &str) -> Option<&'static OnslaughtLevelSpec> {
-    ONSLAUGHT_LEVELS
-        .iter()
-        .find(|s| s.level.eq_ignore_ascii_case(name))
+    ONSLAUGHT_LEVELS.iter().find(|s| s.level.eq_ignore_ascii_case(name))
 }
 
 /// Translates console-only and Mark V shaders for one or all four console Onslaught levels
@@ -167,10 +221,7 @@ pub fn translate_onslaught_levels(
                 return Err(OnslaughtError::MissingBundle(req.clone()));
             }
         }
-        let out_root = inp
-            .out_levels_dir
-            .as_deref()
-            .unwrap_or(&inp.pc_onslaught_levels_dir);
+        let out_root = inp.out_levels_dir.as_deref().unwrap_or(&inp.pc_onslaught_levels_dir);
         let out = out_root.join(spec.level).join("level-00.fbrb");
         if let Some(parent) = out.parent() {
             fs::create_dir_all(parent)
@@ -205,18 +256,48 @@ pub struct PcVertexElement {
     pub offset: u16,
     /// Frostbite/D3D vertex element format code (`2` = Float3, `1` = Float2, `4` = UByte4N/Color).
     pub format: u8,
-    /// Usage semantic (`1` = Position, `2` = Normal, `3` = Tangent, `4` = Binormal, `6` = TexCoord0).
+    /// Usage semantic (`1` = Position, `2` = Normal, `3` = Tangent, `4` = Binormal, `6` = `TexCoord0`).
     pub usage: u8,
 }
 
 /// Canonical PC rigid-mesh vertex layout (`stride = 36` bytes) for `0x98BD6E` road-sign parts (`ONS-SIGN1`).
 pub const ROAD_SIGN_0X98BD6E_PC_LAYOUT: &[PcVertexElement] = &[
-    PcVertexElement { stream: 0, offset: 0, format: 2, usage: 1 },  // Position (Float3, 12B)
-    PcVertexElement { stream: 0, offset: 12, format: 4, usage: 2 }, // Normal (UByte4N, 4B)
-    PcVertexElement { stream: 0, offset: 16, format: 4, usage: 3 }, // Tangent (UByte4N, 4B)
-    PcVertexElement { stream: 0, offset: 20, format: 4, usage: 4 }, // Binormal (UByte4N, 4B)
-    PcVertexElement { stream: 0, offset: 24, format: 1, usage: 6 }, // TexCoord0 (Float2, 8B)
-    PcVertexElement { stream: 0, offset: 32, format: 4, usage: 5 }, // Color/AO (UByte4N, 4B)
+    PcVertexElement {
+        stream: 0,
+        offset: 0,
+        format: 2,
+        usage: 1,
+    }, // Position (Float3, 12B)
+    PcVertexElement {
+        stream: 0,
+        offset: 12,
+        format: 4,
+        usage: 2,
+    }, // Normal (UByte4N, 4B)
+    PcVertexElement {
+        stream: 0,
+        offset: 16,
+        format: 4,
+        usage: 3,
+    }, // Tangent (UByte4N, 4B)
+    PcVertexElement {
+        stream: 0,
+        offset: 20,
+        format: 4,
+        usage: 4,
+    }, // Binormal (UByte4N, 4B)
+    PcVertexElement {
+        stream: 0,
+        offset: 24,
+        format: 1,
+        usage: 6,
+    }, // TexCoord0 (Float2, 8B)
+    PcVertexElement {
+        stream: 0,
+        offset: 32,
+        format: 4,
+        usage: 5,
+    }, // Color/AO (UByte4N, 4B)
 ];
 
 /// Returns `true` if a mesh or shader part name belongs to the Isla Inocentes `0x98BD6E` road signs (`ONS-SIGN1`).
@@ -243,6 +324,7 @@ pub fn build_road_sign_pc_vertex_decl() -> Vec<u8> {
 }
 
 /// `ONS-FAITHFUL` / `OPFOR-CONTENT`: policy governing faithful Xbox 360 Onslaught conversion.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnslaughtPortPolicy {
     /// Clean-room faithful Xbox Onslaught port without community-mod overrides (`ONS-FAITHFUL`).
@@ -311,8 +393,14 @@ mod tests {
         assert!(pol.preserve_night_lamps);
         assert!(pol.enable_explosives);
         assert!(pol.restore_road_sign_0x98bd6e);
-        assert!(is_onslaught_night_lamp_part("ons_mp_002", "objects/props/street_lamp_01_mesh"));
-        assert!(!is_onslaught_night_lamp_part("ons_mp_004", "objects/props/street_lamp_01_mesh"));
+        assert!(is_onslaught_night_lamp_part(
+            "ons_mp_002",
+            "objects/props/street_lamp_01_mesh"
+        ));
+        assert!(!is_onslaught_night_lamp_part(
+            "ons_mp_004",
+            "objects/props/street_lamp_01_mesh"
+        ));
         assert!(is_onslaught_explosive_prop("objects/props/fuel_barrel_01"));
         assert!(!requires_manual_stage2_merge("ons_mp_008"));
     }
@@ -336,7 +424,7 @@ mod tests {
         let decl = build_road_sign_pc_vertex_decl();
         assert_eq!(decl.len(), ROAD_SIGN_0X98BD6E_PC_LAYOUT.len() * 8);
         // Position at offset 0, usage 1
-        assert_eq!(&decl[0..4], &[0, 0, 0, 0]);
-        assert_eq!(decl[6], 1);
+        assert_eq!(decl.get(0..4), Some([0, 0, 0, 0].as_slice()));
+        assert_eq!(decl.get(6), Some(&1));
     }
 }

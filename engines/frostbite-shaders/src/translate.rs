@@ -399,8 +399,10 @@ pub fn sm3_plan_with_states(
     let mut fit = Sm3Fit::default();
 
     let state_by_reg: HashMap<i64, [u8; 7]> = samp_recs
-        .chunks_exact(8)
-        .filter_map(|c| Some((i64::from(c[0]), c.get(1..8)?.try_into().ok()?)))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| (i64::from(c[0]), [c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
         .collect();
     let tex_by_reg: HashMap<i64, &[u8]> = texl.iter().map(|t| (i64::from(t.0), t.2.as_slice())).collect();
 
@@ -771,10 +773,10 @@ fn build_work(
                 Err(e2) if e2.contains("X4505") => {
                     // SCR8a: force sequential per-layer branching so SM3 reuses temp registers across layers
                     let branched = dx9::force_branch_layers(&p);
-                    if branched != p {
-                        compile_work(dx, &v, &branched, named, etex, vse)
-                    } else {
+                    if branched == p {
                         Err(e2)
+                    } else {
+                        compile_work(dx, &v, &branched, named, etex, vse)
                     }
                 }
                 r => r,
@@ -903,7 +905,7 @@ impl<'a> Out<'a, '_> {
 fn dx9_records(src: &[u8], donor_ps_regs: &[u8], donor_block: &[u8], own_regs: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len());
     let mut have = HashSet::new();
-    for r in src.chunks_exact(8) {
+    for r in src.as_chunks::<8>().0 {
         if r[0] < 16 {
             out.extend_from_slice(r);
             have.insert(r[0]);
@@ -1914,6 +1916,7 @@ mod sc1b_tests {
     }
 
     #[test]
+    #[allow(clippy::expect_used)]
     fn scr9_four_tier_sampler_reduction_ladder_stops_at_16() {
         // Tier 1: lossless dedup aliases duplicate texture + compatible state without cutting any normal map
         let mut decl = BTreeMap::new();
@@ -1923,9 +1926,7 @@ mod sc1b_tests {
         for r in 0..17u8 {
             decl.insert(i64::from(r), format!("sampler_t{r}"));
             live.insert(i64::from(r));
-            let path = if r == 16 {
-                b"Textures/Terrain/Mud/Mud_01_C".to_vec()
-            } else if r == 2 {
+            let path = if r == 16 || r == 2 {
                 b"Textures/Terrain/Mud/Mud_01_C".to_vec()
             } else {
                 format!("Textures/Terrain/Layer_{r}_C").into_bytes()

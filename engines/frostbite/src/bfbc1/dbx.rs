@@ -60,6 +60,8 @@ impl DbxSchemaRules {
         // Absent from BFBC2Game.exe TypeInfo (verified across 12,382 BFBC1 DBX partitions):
         dropped_instance_types.insert("Audio.ValueRef".into());
         dropped_instance_types.insert("GameSharedResources.LevelReferencedAssetsData".into());
+        // Empty disabled editor camera in sp_03_crossroads.dbx; class removed in Frostbite 1.5:
+        dropped_instance_types.insert("GameSharedResources.CameraEntityData".into());
         // Value-type struct in Frostbite 1.5 (serialized as <instance> DataContainer in BFBC1 -> crashes 0x0049EA77):
         dropped_instance_types.insert("GameSharedResources.RichPresenceContextPair".into());
 
@@ -96,10 +98,7 @@ impl DbxSchemaRules {
         }
         // B9: BFBC1's 30 gold-bar stat IDs (`gn_*`) live in `LevelDescription.GoldNuggets`;
         // PC Frostbite 1.5 reads `LevelDescription.Consumables` (`String[]`) for goldbars / mapCompletion.
-        for ty in [
-            "GameSharedResources.LevelDescriptionAsset",
-            "LevelDescriptionAsset",
-        ] {
+        for ty in ["GameSharedResources.LevelDescriptionAsset", "LevelDescriptionAsset"] {
             field_renames.insert((ty.into(), "GoldNuggets".into()), "Consumables".into());
         }
         // BFBC1 vehicle schema fixes: `UpsideDownAngel` typo -> `UpsideDownAngle`,
@@ -109,7 +108,10 @@ impl DbxSchemaRules {
             "UpsideDownAngle".into(),
         );
         field_renames.insert(
-            ("GameSharedResources.PlayerEntryComponentData".into(), "InputActionMaps".into()),
+            (
+                "GameSharedResources.PlayerEntryComponentData".into(),
+                "InputActionMaps".into(),
+            ),
             "InputConceptDefinition".into(),
         );
 
@@ -232,6 +234,8 @@ pub fn upgrade_dbx(file: &mut EditDbx, rules: &DbxSchemaRules) -> DbxUpgradeRepo
         }
     }
     upgrade_sound_template_wires(file, &mut report);
+    upgrade_result_anim_trees(file, &mut report);
+    upgrade_soldier_animtree_params(file, &mut report);
     report
 }
 
@@ -714,18 +718,15 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
                         templates.push(inst);
                     }
                 }
-                "Audio.SoundGraphEvent"
-                | "SoundGraphEvent"
-                | "Audio.SoundGraphParameter"
-                | "SoundGraphParameter" => {
+                "Audio.SoundGraphEvent" | "SoundGraphEvent" | "Audio.SoundGraphParameter" | "SoundGraphParameter" => {
                     if let Some(g) = attr(f, inst, "guid") {
                         events_and_params.push((g.to_ascii_lowercase(), inst));
                     }
                 }
                 "Audio.SoundNodePort" | "SoundNodePort" => {
                     if let Some(g) = attr(f, inst, "guid") {
-                        let is_audio = child(f, inst, "PortType")
-                            .is_some_and(|p| f.text(p) == Some(b"SgptAudio".as_slice()));
+                        let is_audio =
+                            child(f, inst, "PortType").is_some_and(|p| f.text(p) == Some(b"SgptAudio".as_slice()));
                         ports.insert(g.to_ascii_lowercase(), (inst, is_audio));
                     }
                 }
@@ -762,13 +763,7 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
 
     let inject_i32_field = |f: &mut EditDbx, parent: NodeId, name: &str, val: i32, report: &mut DbxUpgradeReport| {
         let raw = i32_raw(val);
-        let node = f.new_node(
-            b"field",
-            NUMBERS,
-            &[(b"name", name.as_bytes())],
-            b"",
-            raw,
-        );
+        let node = f.new_node(b"field", NUMBERS, &[(b"name", name.as_bytes())], b"", raw);
         if let Some(existing) = child(f, parent, name) {
             if let Ok(list) = f.children_mut(parent)
                 && let Some(slot) = list.iter_mut().find(|id| **id == existing)
@@ -816,7 +811,7 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
 
     // 2. Group connected non-audio SoundNodePorts into connected components via union-find.
     let mut parent_uf: BTreeMap<String, String> = BTreeMap::new();
-    fn uf_find(parent: &mut BTreeMap<String, String>, x: &str) -> String {
+    let uf_find = |parent: &mut BTreeMap<String, String>, x: &str| -> String {
         let mut cur = x.to_owned();
         while let Some(p) = parent.get(&cur) {
             if p == &cur {
@@ -826,7 +821,7 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
         }
         parent.insert(x.to_owned(), cur.clone());
         cur
-    }
+    };
 
     let mut audio_edges: Vec<(String, String)> = Vec::new();
     let mut non_audio_connected: BTreeSet<String> = BTreeSet::new();
@@ -869,7 +864,8 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
     let wire_count = next_wire;
 
     // 3. Assign unique IDs to connected SgptAudio ports and build AudioConnections.
-    let mut next_audio_id: i32 = wire_count;
+    // Frostbite 1.5 starts audio wire IDs at `WireCount + 1` (verified across 17/17 shipped BFBC2 SoundTemplates).
+    let mut next_audio_id: i32 = wire_count + 1;
     let mut audio_port_ids: BTreeMap<String, i32> = BTreeMap::new();
     let mut audio_conn_pairs: Vec<(i32, i32)> = Vec::new();
     for (src, dst) in &audio_edges {
@@ -898,20 +894,8 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
         inject_i32_field(f, tmpl, "WireCount", wire_count, report);
         let mut conn_nodes = Vec::with_capacity(audio_conn_pairs.len());
         for &(src_id, dst_id) in &audio_conn_pairs {
-            let s_field = f.new_node(
-                b"field",
-                NUMBERS,
-                &[(b"name", b"SourceId")],
-                b"",
-                i32_raw(src_id),
-            );
-            let t_field = f.new_node(
-                b"field",
-                NUMBERS,
-                &[(b"name", b"TargetId")],
-                b"",
-                i32_raw(dst_id),
-            );
+            let s_field = f.new_node(b"field", NUMBERS, &[(b"name", b"SourceId")], b"", i32_raw(src_id));
+            let t_field = f.new_node(b"field", NUMBERS, &[(b"name", b"TargetId")], b"", i32_raw(dst_id));
             let cx = f.new_node(b"complex", CONTAINER, &[], b"", Vec::new());
             if let Ok(list) = f.children_mut(cx) {
                 list.push(s_field);
@@ -919,13 +903,7 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
             }
             conn_nodes.push(cx);
         }
-        let arr = f.new_node(
-            b"array",
-            CONTAINER,
-            &[(b"name", b"AudioConnections")],
-            b"",
-            Vec::new(),
-        );
+        let arr = f.new_node(b"array", CONTAINER, &[(b"name", b"AudioConnections")], b"", Vec::new());
         if let Ok(list) = f.children_mut(arr) {
             *list = conn_nodes;
         }
@@ -942,5 +920,265 @@ fn upgrade_sound_template_wires(f: &mut EditDbx, report: &mut DbxUpgradeReport) 
             }
             report.fields_injected += 1;
         }
+    }
+}
+
+/// Migrates Frostbite 1.0 `Animation.ResultAnimTreeData` instances to Frostbite 1.5 by injecting
+/// the three fields BFBC2 added to `ResultAnimTreeData`:
+/// - `NodeCount` (`i32`): number of nodes in the anim tree (`max(Nodes.len(), max(NodeIndex) + 1)`).
+///   Without this, BFBC2 deserializes `NodeCount = 0`, allocating a 0-entry runtime node table and
+///   causing out-of-bounds reads (`0x00F393F0` -> `0x00F49602`), NULL nodes (`0x00F5D7BD`), and
+///   loop recursion (`0x00F5A440`).
+/// - `RagdollInfluenceMapIndex` (`i32`): `-2` (matching shipped BFBC2 `ResultAnimTreeData`).
+/// - `BlendOutTime` (`f32`): copied from `BlendInTime` when present, otherwise `0.3f`.
+fn upgrade_result_anim_trees(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
+    let mut trees = Vec::new();
+    let mut max_node_idx: i32 = -1;
+
+    for root in f.roots().to_vec() {
+        for inst in kids(f, root) {
+            if f.tag(inst) != b"instance" {
+                continue;
+            }
+            let Some(ty) = attr(f, inst, "type") else {
+                continue;
+            };
+            if matches!(ty.as_str(), "Animation.ResultAnimTreeData" | "ResultAnimTreeData") {
+                trees.push(inst);
+            }
+            if let Some(ni) = child(f, inst, "NodeIndex")
+                && let Some(vals) = edit_i32s(f, ni)
+                && let Some(&v) = vals.first()
+            {
+                max_node_idx = max_node_idx.max(v);
+            }
+        }
+    }
+
+    if trees.is_empty() {
+        return;
+    }
+
+    let i32_raw = |val: i32| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(6);
+        raw.push(1);
+        raw.push(4);
+        raw.extend_from_slice(&val.to_be_bytes());
+        raw
+    };
+
+    let inject_if_missing =
+        |f: &mut EditDbx, parent: NodeId, name: &str, raw: Vec<u8>, report: &mut DbxUpgradeReport| {
+            if child(f, parent, name).is_some() {
+                return;
+            }
+            let node = f.new_node(b"field", NUMBERS, &[(b"name", name.as_bytes())], b"", raw);
+            if let Ok(list) = f.children_mut(parent) {
+                list.push(node);
+            }
+            report.fields_injected += 1;
+        };
+
+    for tree in trees {
+        let nodes_len = child(f, tree, "Nodes").map_or(0, |arr| kids(f, arr).len());
+        let from_idx = usize::try_from(max_node_idx + 1).unwrap_or(0);
+        let node_count = i32::try_from(nodes_len.max(from_idx)).unwrap_or(i32::MAX);
+        if node_count > 0 {
+            inject_if_missing(f, tree, "NodeCount", i32_raw(node_count), report);
+        }
+        inject_if_missing(f, tree, "RagdollInfluenceMapIndex", i32_raw(-2), report);
+
+        let blend_out_raw = child(f, tree, "BlendInTime")
+            .filter(|&c| f.kind(c) == NUMBERS && !f.raw(c).is_empty())
+            .map_or_else(|| i32_raw(0.3_f32.to_bits().cast_signed()), |c| f.raw(c).to_vec());
+        inject_if_missing(f, tree, "BlendOutTime", blend_out_raw, report);
+    }
+}
+
+/// Injects BFBC2-required `SoldierAnimTree3P` animation parameters into BFBC1's 58-parameter
+/// `Animation.ParameterGroupData` so `BFBC2Game.exe`'s `ClientSoldierEntity` (`0x0079BCE0`,
+/// `0x007A9573`, `0x00808D15`) receives valid non-null parameter handles without needing runtime
+/// null guards.
+#[allow(clippy::too_many_lines)]
+fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
+    // 29 parameters present in BFBC2's SoldierAnimTree3P (mp_common/level-00.fbrb) that are
+    // absent from BFBC1's 58-parameter SoldierAnimTree3P. Group index matches
+    // `ParametersTypeGroups`: 0 = Bool, 1 = Int, 2 = Float.
+    const REQUIRED: &[(&str, usize, &str)] = &[
+        ("AICoverInOutAnimTrigger", 0, "Animation.BoolParameter"),
+        ("AIGoingForCover", 0, "Animation.BoolParameter"),
+        ("AIStateInCrouchCover", 0, "Animation.BoolParameter"),
+        ("AIStateInStandCover", 0, "Animation.BoolParameter"),
+        ("AIStateLeftCorner", 0, "Animation.BoolParameter"),
+        ("AIStateRightCorner", 0, "Animation.BoolParameter"),
+        ("AIStateUnderFire", 0, "Animation.BoolParameter"),
+        ("DeathAnimation", 0, "Animation.BoolParameter"),
+        ("MoveStopped", 0, "Animation.BoolParameter"),
+        ("Parachute", 0, "Animation.BoolParameter"),
+        ("ReadinessTransitionsDisabled", 0, "Animation.BoolParameter"),
+        ("Revived", 0, "Animation.BoolParameter"),
+        ("AICoverInOutIndex", 1, "Animation.IntParameter"),
+        ("DeathType", 1, "Animation.IntParameter"),
+        ("ImpactDirection", 1, "Animation.IntParameter"),
+        ("MoveStartPose", 1, "Animation.IntParameter"),
+        ("WeaponBaseSet", 1, "Animation.IntParameter"),
+        ("DeathAnimationTime", 2, "Animation.FloatParameter"),
+        ("LeaningEnableWeight", 2, "Animation.FloatParameter"),
+        ("MoveWeight", 2, "Animation.FloatParameter"),
+        ("RunDownFactor", 2, "Animation.FloatParameter"),
+        ("RunStraightFactor", 2, "Animation.FloatParameter"),
+        ("RunUpFactor", 2, "Animation.FloatParameter"),
+        ("SurfaceAngle", 2, "Animation.FloatParameter"),
+        ("TimeSinceStartMoving", 2, "Animation.FloatParameter"),
+        ("Weight_CoverInOut", 2, "Animation.FloatParameter"),
+        ("Weight_CutsceneFacial", 2, "Animation.FloatParameter"),
+        ("Weight_UnstoppableCoverAnim", 2, "Animation.FloatParameter"),
+        ("Weight_VoiceOverAnimation", 2, "Animation.FloatParameter"),
+    ];
+
+    let mut is_soldier_3p = false;
+    let mut target_root = None;
+    let mut pg_node = None;
+    let mut existing_names: BTreeSet<String> = BTreeSet::new();
+    let mut max_idx: [i32; 3] = [-1, -1, -1];
+
+    for root in f.roots().to_vec() {
+        for inst in kids(f, root) {
+            if f.tag(inst) != b"instance" {
+                continue;
+            }
+            let Some(ty) = attr(f, inst, "type") else {
+                continue;
+            };
+            match ty.as_str() {
+                "Animation.AnimTreeData"
+                | "AnimTreeData"
+                | "Animation.ResultAnimTreeData"
+                | "ResultAnimTreeData" => {
+                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c))
+                        && s(nm).to_ascii_lowercase().ends_with("soldieranimtree3p")
+                    {
+                        is_soldier_3p = true;
+                        target_root = Some(root);
+                    }
+                }
+                "Animation.ParameterGroupData" | "ParameterGroupData" => {
+                    pg_node = Some(inst);
+                }
+                "Animation.BoolParameter" | "BoolParameter" => {
+                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
+                        existing_names.insert(s(nm));
+                    }
+                    if let Some(di) = child(f, inst, "DataIndex")
+                        .and_then(|c| edit_i32s(f, c))
+                        .and_then(|v| v.first().copied())
+                    {
+                        max_idx[0] = max_idx[0].max(di);
+                    }
+                }
+                "Animation.IntParameter" | "IntParameter" => {
+                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
+                        existing_names.insert(s(nm));
+                    }
+                    if let Some(di) = child(f, inst, "DataIndex")
+                        .and_then(|c| edit_i32s(f, c))
+                        .and_then(|v| v.first().copied())
+                    {
+                        max_idx[1] = max_idx[1].max(di);
+                    }
+                }
+                "Animation.FloatParameter" | "FloatParameter" => {
+                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
+                        existing_names.insert(s(nm));
+                    }
+                    if let Some(di) = child(f, inst, "DataIndex")
+                        .and_then(|c| edit_i32s(f, c))
+                        .and_then(|v| v.first().copied())
+                    {
+                        max_idx[2] = max_idx[2].max(di);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !is_soldier_3p {
+        return;
+    }
+    let (Some(root), Some(pg)) = (target_root, pg_node) else {
+        return;
+    };
+    let Some(params_arr) = child(f, pg, "Parameters") else {
+        return;
+    };
+    let Some(groups_arr) = child(f, pg, "ParametersTypeGroups") else {
+        return;
+    };
+    let group_nodes = kids(f, groups_arr);
+    let [g0, g1, g2, ..] = group_nodes.as_slice() else {
+        return;
+    };
+    let group_param_arrs = [
+        child(f, *g0, "Parameters"),
+        child(f, *g1, "Parameters"),
+        child(f, *g2, "Parameters"),
+    ];
+
+    let i32_raw = |val: i32| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(6);
+        raw.push(1);
+        raw.push(4);
+        raw.extend_from_slice(&val.to_be_bytes());
+        raw
+    };
+
+    for (seq, &(name, grp, ty)) in REQUIRED.iter().enumerate() {
+        if existing_names.contains(name) {
+            continue;
+        }
+        let Some(slot) = max_idx.get_mut(grp) else {
+            continue;
+        };
+        *slot += 1;
+        let data_idx = *slot;
+        let guid = format!("bfbc1000-0000-4000-8000-00000000{:04x}", seq + 1);
+
+        let f_name = f.new_node(b"field", dbx::TEXT, &[(b"name", b"Name")], name.as_bytes(), Vec::new());
+        let f_idx = f.new_node(b"field", NUMBERS, &[(b"name", b"DataIndex")], b"", i32_raw(data_idx));
+        let f_init = if grp == 0 {
+            // BoolParameter InitialValue = false (kind 6, 2-byte scalar [0x01, 0x00])
+            f.new_node(b"field", 6, &[(b"name", b"InitialValue")], b"", vec![1, 0])
+        } else {
+            f.new_node(b"field", NUMBERS, &[(b"name", b"InitialValue")], b"", i32_raw(0))
+        };
+
+        let inst = f.new_node(
+            b"instance",
+            CONTAINER,
+            &[(b"guid", guid.as_bytes()), (b"type", ty.as_bytes())],
+            b"",
+            Vec::new(),
+        );
+        if let Ok(list) = f.children_mut(inst) {
+            list.push(f_name);
+            list.push(f_idx);
+            list.push(f_init);
+        }
+        if let Ok(list) = f.children_mut(root) {
+            list.push(inst);
+        }
+
+        let item_all = f.new_node(b"item", CONTAINER, &[(b"ref", guid.as_bytes())], b"", Vec::new());
+        if let Ok(list) = f.children_mut(params_arr) {
+            list.push(item_all);
+        }
+        if let Some(grp_arr) = group_param_arrs.get(grp).copied().flatten() {
+            let item_grp = f.new_node(b"item", CONTAINER, &[(b"ref", guid.as_bytes())], b"", Vec::new());
+            if let Ok(list) = f.children_mut(grp_arr) {
+                list.push(item_grp);
+            }
+        }
+        report.fields_injected += 1;
     }
 }

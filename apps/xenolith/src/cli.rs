@@ -197,9 +197,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "bf1943" => {
-            let sub = args.get(1).map(String::as_str).ok_or_else(|| {
-                "usage: xenolith bf1943 <level-shaders|export-menu> ...".to_owned()
-            })?;
+            let sub = args
+                .get(1)
+                .map(String::as_str)
+                .ok_or_else(|| "usage: xenolith bf1943 <level-shaders|export-menu> ...".to_owned())?;
             let mapped = match sub {
                 "level-shaders" => "bf1943-level-shaders",
                 "export-menu" => "export-bf1943-menu",
@@ -393,7 +394,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 if e.flags == 0 || !e.name.to_ascii_lowercase().ends_with(".dbx") {
                     continue;
                 }
-                if !e.data.windows(b"Audio.SoundTemplate".len()).any(|w| w == b"Audio.SoundTemplate") {
+                if !e
+                    .data
+                    .windows(b"Audio.SoundTemplate".len())
+                    .any(|w| w == b"Audio.SoundTemplate")
+                {
                     continue;
                 }
                 if let Ok((new_bytes, _rep)) = x360_frostbite::bfbc1::upgrade_dbx_bytes(&e.data, &rules)
@@ -424,9 +429,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             while let Some(a) = args.get(i) {
                 match a.as_str() {
                     "--out" => {
-                        out_levels_dir = Some(std::path::PathBuf::from(
-                            args.get(i + 1).ok_or("--out needs a path")?,
-                        ));
+                        out_levels_dir = Some(std::path::PathBuf::from(args.get(i + 1).ok_or("--out needs a path")?));
                         i += 2;
                     }
                     "--level" => {
@@ -449,9 +452,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 filters,
             };
             let mut log = |m: &str| outln(m);
-            let res = xenolith_port_bfbc2_console::translate_onslaught_levels(&inp, &mut log)
-                .map_err(|e| e.to_string())?;
-            outln(&format!("XM6 port-onslaught complete: {} level(s) translated", res.len()));
+            let res =
+                xenolith_port_bfbc2_console::translate_onslaught_levels(&inp, &mut log).map_err(|e| e.to_string())?;
+            outln(&format!(
+                "XM6 port-onslaught complete: {} level(s) translated",
+                res.len()
+            ));
             Ok(())
         }
         #[cfg(feature = "frostbite")]
@@ -469,9 +475,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             while let Some(a) = args.get(i) {
                 match a.as_str() {
                     "--out" => {
-                        out_levels_dir = Some(std::path::PathBuf::from(
-                            args.get(i + 1).ok_or("--out needs a path")?,
-                        ));
+                        out_levels_dir = Some(std::path::PathBuf::from(args.get(i + 1).ok_or("--out needs a path")?));
                         i += 2;
                     }
                     "--level" => {
@@ -519,14 +523,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 &fs::read(xb_common).map_err(|e| format!("read {xb_common}: {e}"))?,
             )
             .map_err(|e| e.to_string())?;
-            let xl = x360_frostbite::fbrb::Bundle::parse(
-                &fs::read(xb_level).map_err(|e| format!("read {xb_level}: {e}"))?,
-            )
-            .map_err(|e| e.to_string())?;
-            let mut pl = x360_frostbite::fbrb::Bundle::parse(
-                &fs::read(pc_level).map_err(|e| format!("read {pc_level}: {e}"))?,
-            )
-            .map_err(|e| e.to_string())?;
+            let xl =
+                x360_frostbite::fbrb::Bundle::parse(&fs::read(xb_level).map_err(|e| format!("read {xb_level}: {e}"))?)
+                    .map_err(|e| e.to_string())?;
+            let mut pl =
+                x360_frostbite::fbrb::Bundle::parse(&fs::read(pc_level).map_err(|e| format!("read {pc_level}: {e}"))?)
+                    .map_err(|e| e.to_string())?;
             let rep = x360_frostbite::bundle_port::port_bf1943_undergrowth_meshes(&xc, &xl, &mut pl);
             let out_bytes = pl.to_bytes_zipped(true).map_err(|e| e.to_string())?;
             fs::write(outp, &out_bytes).map_err(|e| format!("write {outp}: {e}"))?;

@@ -125,10 +125,7 @@ fn comp_idx(c: char) -> usize {
 /// dead-component elimination on every real shader. Instead, we trace each `r<R>` forward through
 /// `psrc` and only mark `(U, ch)` live when `r<R>` is read while channel `ch` still holds `<pname>.t<U>`.
 fn collect_ps_used_components(psrc: &str, pname: &str) -> Vec<(u32, char)> {
-    let init_re = re(&format!(
-        r"^\s*r(\d+)\s*=\s*{}\.t(\d+)\s*;\s*$",
-        regex::escape(pname)
-    ));
+    let init_re = re(&format!(r"^\s*r(\d+)\s*=\s*{}\.t(\d+)\s*;\s*$", regex::escape(pname)));
     let direct_re = re(&format!(r"\b{}\.t(\d+)(\.[xyzw]+)?", regex::escape(pname)));
     let lhs_reg_re = re(r"^\s*r(\d+)(?:\.([xyzw]+))?\s*=");
     let rhs_reg_re = re(r"\br(\d+)(?:\.([xyzw]+))?\b");
@@ -277,7 +274,11 @@ pub fn pack_interpolators(vsrc: &str, psrc: &str) -> Res<(String, String)> {
 
     for (line_idx, line) in vsrc.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("if ") || trimmed.starts_with("if(") || trimmed.starts_with("for ") || trimmed.starts_with("while ") {
+        if trimmed.starts_with("if ")
+            || trimmed.starts_with("if(")
+            || trimmed.starts_with("for ")
+            || trimmed.starts_with("while ")
+        {
             in_branch_depth += 1;
         }
         if let Some(c) = reg_write_re.captures(line) {
@@ -352,9 +353,7 @@ pub fn pack_interpolators(vsrc: &str, psrc: &str) -> Res<(String, String)> {
             continue;
         }
         let is_single_uncond = write_count.get(&key).copied() == Some(1) && last_rhs.contains_key(&key);
-        if is_single_uncond
-            && let Some((rhs, line_idx)) = last_rhs.get(&key)
-        {
+        if is_single_uncond && let Some((rhs, line_idx)) = last_rhs.get(&key) {
             if let Some(lit) = scalar_literal(rhs) {
                 if lit != "0.0" {
                     const_in_ps.insert(key, lit);

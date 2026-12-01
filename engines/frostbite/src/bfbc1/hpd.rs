@@ -44,8 +44,7 @@ fn hpd_f32_le(buf: &[u8], off: usize) -> Option<f32> {
 }
 
 fn hpd_vec3_le(buf: &[u8], off: usize) -> Result<[f32; 3], Bfbc1Error> {
-    let x = hpd_f32_le(buf, off)
-        .ok_or_else(|| Bfbc1Error::Hpd(format!("truncated vec3.x at {off:#x}")))?;
+    let x = hpd_f32_le(buf, off).ok_or_else(|| Bfbc1Error::Hpd(format!("truncated vec3.x at {off:#x}")))?;
     let y = hpd_f32_le(buf, off.saturating_add(4))
         .ok_or_else(|| Bfbc1Error::Hpd(format!("truncated vec3.y at {off:#x}")))?;
     let z = hpd_f32_le(buf, off.saturating_add(8))
@@ -130,14 +129,13 @@ fn read_polyline_table(
     let mut lines = Vec::with_capacity(count);
     for k in 0..count {
         let n_pts = hpd_u32_le(mesh, counts_off.saturating_add(k.saturating_mul(4)))
-            .ok_or_else(|| Bfbc1Error::Hpd(format!("{label} count[{k}] out of bounds")))?
-            as usize;
-        let pts_off = hpd_u32_le(mesh, ptrs_off.saturating_add(k.saturating_mul(4)))
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("{label} count[{k}] out of bounds")))? as usize;
+        let points_offset = hpd_u32_le(mesh, ptrs_off.saturating_add(k.saturating_mul(4)))
             .ok_or_else(|| Bfbc1Error::Hpd(format!("{label} ptr[{k}] out of bounds")))?
             as usize;
         let mut pts = Vec::with_capacity(n_pts);
         for p in 0..n_pts {
-            pts.push(hpd_vec3_le(mesh, pts_off.saturating_add(p.saturating_mul(12)))?);
+            pts.push(hpd_vec3_le(mesh, points_offset.saturating_add(p.saturating_mul(12)))?);
         }
         lines.push(pts);
     }
@@ -163,7 +161,9 @@ fn parse_inplace_area(
     // Table 0 (A records): always 0 in BFBC1
     let n_a = hpd_u32_le(mesh, ao + 0x18).unwrap_or(0);
     if n_a != 0 {
-        return Err(Bfbc1Error::Hpd(format!("unsupported InPlace A records ({n_a}) at {ao:#x}")));
+        return Err(Bfbc1Error::Hpd(format!(
+            "unsupported InPlace A records ({n_a}) at {ao:#x}"
+        )));
     }
 
     // Table 1 (B: internal portals)
@@ -195,8 +195,8 @@ fn parse_inplace_area(
         let p0 = hpd_vec3_le(mesh, seg_o)?;
         let p1 = hpd_vec3_le(mesh, seg_o.saturating_add(12))?;
         let info_o = c_info_off.saturating_add(k.saturating_mul(28));
-        let neighbour_sid = hpd_u32_le(mesh, info_o)
-            .ok_or_else(|| Bfbc1Error::Hpd(format!("border info[{k}] out of bounds")))?;
+        let neighbour_sid =
+            hpd_u32_le(mesh, info_o).ok_or_else(|| Bfbc1Error::Hpd(format!("border info[{k}] out of bounds")))?;
         let neighbour_tile_x = hpd_u32_le(mesh, info_o.saturating_add(4)).unwrap_or(0);
         let neighbour_tile_z = hpd_u32_le(mesh, info_o.saturating_add(8)).unwrap_or(0);
         let neighbour_layer = hpd_u32_le(mesh, info_o.saturating_add(12)).unwrap_or(0);
@@ -232,11 +232,9 @@ fn parse_inplace_area(
     let mut cells = Vec::with_capacity(n_f);
     for k in 0..n_f {
         let n_pts = hpd_u32_le(mesh, f_cnts_off.saturating_add(k.saturating_mul(4)))
-            .ok_or_else(|| Bfbc1Error::Hpd(format!("F cell count[{k}] out of bounds")))?
-            as usize;
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("F cell count[{k}] out of bounds")))? as usize;
         let pts_off = hpd_u32_le(mesh, f_ptrs_off.saturating_add(k.saturating_mul(4)))
-            .ok_or_else(|| Bfbc1Error::Hpd(format!("F cell ptr[{k}] out of bounds")))?
-            as usize;
+            .ok_or_else(|| Bfbc1Error::Hpd(format!("F cell ptr[{k}] out of bounds")))? as usize;
         let direction = hpd_vec3_le(mesh, f_dirs_off.saturating_add(k.saturating_mul(12)))?;
         let mut points = Vec::with_capacity(n_pts);
         for p in 0..n_pts {
@@ -284,12 +282,13 @@ fn serialize_runtime_area(area: &ParsedArea) -> Result<Vec<u8>, Bfbc1Error> {
     }
 
     // D & E: polyline tables
-    for (slot, lists) in [(3usize, &area.d_lines), (4usize, &area.outline)] {
+    let [_, _, _, ref mut d_off, ref mut e_off, _] = off;
+    for (slot_off, lists) in [(d_off, &area.d_lines), (e_off, &area.outline)] {
         if lists.is_empty() {
             continue;
         }
         let tab = RUNTIME_AREA_HDR_LEN + blob.len();
-        off[slot] = to_u32(tab, "polyline table offset")?;
+        *slot_off = to_u32(tab, "polyline table offset")?;
         let mut q = tab + (lists.len() + 1) * 4;
         for pts in lists {
             push_u32(&mut blob, to_u32(q, "polyline point offset")?);
@@ -345,6 +344,9 @@ fn serialize_runtime_area(area: &ParsedArea) -> Result<Vec<u8>, Bfbc1Error> {
     Ok(out)
 }
 
+type NeighbourTileKey = (u32, u32, u32);
+type NeighbourLinkGroups = BTreeMap<u32, BTreeMap<NeighbourTileKey, Vec<(usize, usize)>>>;
+
 /// Converts a Frostbite 1.0 (BFBC1) `"Kynogon InPlace Mesh"` sector payload into a
 /// Frostbite 1.5 (BFBC2 PC) `"KynogonRuntimeMesh\0\0"` payload (`CV8b`).
 ///
@@ -354,6 +356,7 @@ fn serialize_runtime_area(area: &ParsedArea) -> Result<Vec<u8>, Bfbc1Error> {
 ///
 /// # Errors
 /// Returns [`Bfbc1Error::Hpd`] if the input is truncated, malformed, or references an unknown area.
+#[allow(clippy::too_many_lines)]
 pub fn convert_inplace_mesh_to_runtime(
     mesh: &[u8],
     sector_id: u32,
@@ -363,7 +366,9 @@ pub fn convert_inplace_mesh_to_runtime(
         return Ok((mesh.to_vec(), false));
     }
     if !mesh.starts_with(INPLACE_MESH_MARKER) {
-        return Err(Bfbc1Error::Hpd("sector mesh is neither InPlace Mesh nor RuntimeMesh".into()));
+        return Err(Bfbc1Error::Hpd(
+            "sector mesh is neither InPlace Mesh nor RuntimeMesh".into(),
+        ));
     }
     if mesh.len() < INPLACE_MESH_HDR_LEN {
         return Err(Bfbc1Error::Hpd(format!(
@@ -450,8 +455,7 @@ pub fn convert_inplace_mesh_to_runtime(
     }
 
     // Build NeighbourLink groups: nsid -> (ntx, ntz, nlayer) -> Vec<(area_idx, rel_offset_in_area)>
-    let mut link_groups: BTreeMap<u32, BTreeMap<(u32, u32, u32), Vec<(usize, usize)>>> =
-        BTreeMap::new();
+    let mut link_groups: NeighbourLinkGroups = BTreeMap::new();
     for (ai, area) in areas.iter().enumerate() {
         let c_base = RUNTIME_AREA_HDR_LEN + area.portals.len() * 0x20;
         for (ci, bp) in area.border_portals.iter().enumerate() {
@@ -499,10 +503,7 @@ pub fn convert_inplace_mesh_to_runtime(
         tile_offs.push(out.len());
         push_u32(&mut out, to_u32(items.len(), "tile item count")?);
         let item_pos = out.len();
-        out.resize(
-            item_pos + items.len() * 12 + if items.is_empty() { 0 } else { 4 },
-            0,
-        );
+        out.resize(item_pos + items.len() * 12 + if items.is_empty() { 0 } else { 4 }, 0);
         for it in items {
             let slot = area_off
                 .get_mut(it.area)
@@ -638,6 +639,7 @@ fn collect_inplace_sid_map(
     sid_map
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upgrade_hpd_sector(
     data: &[u8],
     hdr_len: usize,
@@ -703,8 +705,7 @@ fn upgrade_hpd_sector(
     }
     // Convert trailing Kynogon InPlace Mesh -> Frostbite 1.5 KynogonRuntimeMesh (`CV8b`)
     if mesh_tail.starts_with(INPLACE_MESH_MARKER) {
-        let (converted, did_convert) =
-            convert_inplace_mesh_to_runtime(mesh_tail, tbl_sid, sid_map)?;
+        let (converted, did_convert) = convert_inplace_mesh_to_runtime(mesh_tail, tbl_sid, sid_map)?;
         new_payload.extend_from_slice(&converted);
         if did_convert {
             report.meshes_converted += 1;
@@ -736,6 +737,7 @@ fn upgrade_hpd_sector(
 ///
 /// # Errors
 /// Returns [`Bfbc1Error::Hpd`] if the input is truncated or does not match Kynogon HPD v1/v2.
+#[allow(clippy::too_many_lines)]
 pub fn upgrade_kynogon_hpd(data: &[u8]) -> Result<(Vec<u8>, HpdUpgradeReport), Bfbc1Error> {
     let (is_v2, hdr_len, sector_count, in_edge_len) = if data.starts_with(b"Kynogon HPD\0") {
         if data.len() < HPD_V2_HDR_LEN {
@@ -821,7 +823,10 @@ pub fn upgrade_kynogon_hpd(data: &[u8]) -> Result<(Vec<u8>, HpdUpgradeReport), B
     // Build HPD v2 header (0x9C bytes)
     let mut out = Vec::with_capacity(data.len());
     if is_v2 {
-        out.extend_from_slice(&data[..HPD_V2_HDR_LEN]);
+        let hdr = data
+            .get(..HPD_V2_HDR_LEN)
+            .ok_or_else(|| Bfbc1Error::Hpd("HPD v2 header out of bounds".into()))?;
+        out.extend_from_slice(hdr);
     } else {
         out.extend_from_slice(b"Kynogon HPD\0"); // 0x00..0x0C
         out.extend_from_slice(&2u32.to_le_bytes()); // 0x0C: version = 2
@@ -959,9 +964,7 @@ pub fn inspect_hpd_mesh_layouts(data: &[u8]) -> Result<Vec<KynogonSectorMeshLayo
             .saturating_add(nodes.saturating_mul(HPD_NODE_LEN))
             .saturating_add(edges.saturating_mul(edge_len));
         let tail = sec.get(mesh_off..).unwrap_or_default();
-        let format = if tail.starts_with(INPLACE_MESH_MARKER)
-            || tail.windows(20).any(|w| w == INPLACE_MESH_MARKER)
-        {
+        let format = if tail.starts_with(INPLACE_MESH_MARKER) || tail.windows(20).any(|w| w == INPLACE_MESH_MARKER) {
             KynogonMeshFormat::InPlaceMesh
         } else if tail.starts_with(b"KynogonRuntimeMesh")
             || tail.windows(18).any(|w| w == b"KynogonRuntimeMesh")
@@ -1000,7 +1003,7 @@ mod tests {
         }
         push_u32(&mut m, 1); // 0x34: tiles_x = 1
         push_u32(&mut m, 1); // 0x38: tiles_z = 1
-        push_f32(&mut m, -0.7071); // 0x3C: slope_cos
+        push_f32(&mut m, -std::f32::consts::FRAC_1_SQRT_2); // 0x3C: slope_cos
         push_f32(&mut m, 2.5); // 0x40: radius
         debug_assert_eq!(m.len(), INPLACE_MESH_HDR_LEN);
 
@@ -1036,33 +1039,28 @@ mod tests {
 
         let d_cnts = m.len();
         push_u32(&mut m, 2);
-        let d_pts = m.len();
+        let d_points = m.len();
         push_vec3(&mut m, [0.0, 1.0, 0.0]);
         push_vec3(&mut m, [0.5, 1.0, 0.5]);
         let d_ptrs = m.len();
-        push_u32(&mut m, d_pts as u32);
+        push_u32(&mut m, d_points as u32);
 
         let e_cnts = m.len();
         push_u32(&mut m, 2);
-        let e_pts = m.len();
+        let e_points = m.len();
         push_vec3(&mut m, [1.0, 1.0, 1.0]);
         push_vec3(&mut m, [0.0, 1.0, 0.0]);
         let e_ptrs = m.len();
-        push_u32(&mut m, e_pts as u32);
+        push_u32(&mut m, e_points as u32);
 
         let f_cnts = m.len();
         push_u32(&mut m, 4);
-        let f_pts = m.len();
-        for pt in [
-            [0.0, 1.0, 0.0],
-            [1.0, 1.0, 0.0],
-            [1.0, 1.0, 1.0],
-            [0.0, 1.0, 0.0],
-        ] {
+        let f_points = m.len();
+        for pt in [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 0.0]] {
             push_vec3(&mut m, pt);
         }
         let f_ptrs = m.len();
-        push_u32(&mut m, f_pts as u32);
+        push_u32(&mut m, f_points as u32);
         let f_dirs = m.len();
         push_vec3(&mut m, [1.0, 0.0, 0.0]);
 
@@ -1132,10 +1130,7 @@ mod tests {
         let layouts_v1 = inspect_hpd_mesh_layouts(&v1).unwrap();
         assert_eq!(layouts_v1.len(), 1);
         assert_eq!(layouts_v1[0].format, KynogonMeshFormat::InPlaceMesh);
-        assert_eq!(
-            layouts_v1[0].mesh_offset_in_sector,
-            8 + HPD_NODE_LEN + HPD_V1_EDGE_LEN
-        );
+        assert_eq!(layouts_v1[0].mesh_offset_in_sector, 8 + HPD_NODE_LEN + HPD_V1_EDGE_LEN);
 
         let (v2, report) = upgrade_kynogon_hpd(&v1).unwrap();
         assert_eq!(report.sectors, 1);
@@ -1143,10 +1138,7 @@ mod tests {
         let layouts_v2 = inspect_hpd_mesh_layouts(&v2).unwrap();
         assert_eq!(layouts_v2.len(), 1);
         assert_eq!(layouts_v2[0].format, KynogonMeshFormat::RuntimeMesh);
-        assert_eq!(
-            layouts_v2[0].mesh_offset_in_sector,
-            8 + HPD_NODE_LEN + HPD_V2_EDGE_LEN
-        );
+        assert_eq!(layouts_v2[0].mesh_offset_in_sector, 8 + HPD_NODE_LEN + HPD_V2_EDGE_LEN);
 
         // Verify RuntimeMesh header, resolution, trailer, and idempotency
         let pay_base = HPD_V2_HDR_LEN + HPD_SECTOR_ENTRY_LEN;

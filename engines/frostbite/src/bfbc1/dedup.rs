@@ -164,6 +164,7 @@ pub fn deduplicate_common_entries_guid_aware(level_arc: &Bundle, common_arc: &Bu
 /// GUID-aware deduplication with explicit [`DedupOptions`] (including optional BFBC1 weapon-tuning
 /// preservation).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn deduplicate_common_entries_with_options(
     level_arc: &Bundle,
     common_arc: &Bundle,

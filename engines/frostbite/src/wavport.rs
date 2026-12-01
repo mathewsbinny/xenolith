@@ -327,9 +327,7 @@ pub struct SoldierSoundReport {
 #[must_use]
 pub fn is_bf1943_soldier_sound_entry(name: &str) -> bool {
     let low = name.to_ascii_lowercase().replace('\\', "/");
-    BF1943_SOLDIER_SOUND_PREFIXES
-        .iter()
-        .any(|p| low.starts_with(p))
+    BF1943_SOLDIER_SOUND_PREFIXES.iter().any(|p| low.starts_with(p))
 }
 
 /// Rewires `DefaultSoldierSound_Vietnam.dbx` XML so all soldier foley, sprint, freefall, and
@@ -416,7 +414,10 @@ pub fn port_bf1943_soldier_sounds(
                 pc_ww2_common.entries.push(entry);
             }
             rep.waves_converted += 1;
-        } else if key.ends_with(".dbx") {
+        } else if std::path::Path::new(&key)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
+        {
             let entry = crate::fbrb::BundleEntry::new(e.name.clone(), e.type_name.clone(), e.data.clone());
             if let Some(&idx) = existing.get(&key) {
                 if let Some(slot) = pc_ww2_common.entries.get_mut(idx) {
@@ -462,7 +463,9 @@ mod cv12b_tests {
         let (out, hits) = rewire_soldier_sound_xml(xml);
         assert_eq!(hits, 4);
         assert!(out.contains("sound/character/fx/freefall/a182dfcb-8d1e-48d3-a41c-77dc0045fd2f"));
-        assert!(out.contains("sound/maoism/bullet_impacts/bullet_impact_soldier_body/4e448a56-a8d1-4135-a223-5bbc4d64e582"));
+        assert!(
+            out.contains("sound/maoism/bullet_impacts/bullet_impact_soldier_body/4e448a56-a8d1-4135-a223-5bbc4d64e582")
+        );
         assert!(out.contains("sound/character/clothing/clothes_move/55232cad-302f-45f4-a794-ad8aec26fc45"));
         assert!(out.contains("sound/character/clothing/clothes_sprint_common/49bfd43e-6f41-40d8-afa4-7601f26b5726"));
         assert!(!out.contains("vietnam"));
@@ -470,9 +473,17 @@ mod cv12b_tests {
 
     #[test]
     fn bf1943_soldier_sound_entry_filter_matches_expected_chains() {
-        assert!(is_bf1943_soldier_sound_entry("Objects/Soldiers/Common/DefaultSoldierSound.dbx"));
-        assert!(is_bf1943_soldier_sound_entry("Sound/Character/Clothing/Clothes_Movement_01_Wave.res"));
-        assert!(is_bf1943_soldier_sound_entry("Sound/Character/FX/Sprint_Recovery_Breathing.dbx"));
-        assert!(!is_bf1943_soldier_sound_entry("Sound/Weapons/Handheld/Vietnam/NAM_rif_M16A1.dbx"));
+        assert!(is_bf1943_soldier_sound_entry(
+            "Objects/Soldiers/Common/DefaultSoldierSound.dbx"
+        ));
+        assert!(is_bf1943_soldier_sound_entry(
+            "Sound/Character/Clothing/Clothes_Movement_01_Wave.res"
+        ));
+        assert!(is_bf1943_soldier_sound_entry(
+            "Sound/Character/FX/Sprint_Recovery_Breathing.dbx"
+        ));
+        assert!(!is_bf1943_soldier_sound_entry(
+            "Sound/Weapons/Handheld/Vietnam/NAM_rif_M16A1.dbx"
+        ));
     }
 }
