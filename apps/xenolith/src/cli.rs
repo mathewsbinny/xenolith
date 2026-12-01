@@ -564,6 +564,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     i += 2;
                     continue;
                 }
+                if a == "--stock-fbrb" {
+                    let f = args.get(i + 1).ok_or("--stock-fbrb needs a bundle path")?;
+                    twins.extend(x360_frostbite_shaders::bundles::stock_entry_names(Path::new(f))?);
+                    i += 2;
+                    continue;
+                }
                 if a != "--weapons" {
                     shared.push(std::path::PathBuf::from(a));
                 }
@@ -576,6 +582,57 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 &shared,
                 Path::new(out),
                 weapons,
+                &twins,
+                &mut log,
+            )?;
+            outln(&format!("wrote {out}"));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "onslaught-level-shaders" => {
+            let (Some(xbox), Some(pc), Some(out)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: xenolith onslaught-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--filter prefix] [--stock list]".into(),
+                );
+            };
+            let mut twins = std::collections::HashSet::new();
+            let mut filters: Vec<String> = Vec::new();
+            let mut shared: Vec<std::path::PathBuf> = Vec::new();
+            let mut i = 4;
+            while let Some(a) = args.get(i) {
+                if a == "--stock" {
+                    let f = args.get(i + 1).ok_or("--stock needs a file")?;
+                    let t = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
+                    twins.extend(
+                        t.lines()
+                            .map(|l| l.trim().to_ascii_lowercase().into_bytes())
+                            .filter(|l| !l.is_empty()),
+                    );
+                    i += 2;
+                    continue;
+                }
+                if a == "--stock-fbrb" {
+                    let f = args.get(i + 1).ok_or("--stock-fbrb needs a bundle path")?;
+                    twins.extend(x360_frostbite_shaders::bundles::stock_entry_names(Path::new(f))?);
+                    i += 2;
+                    continue;
+                }
+                if a == "--filter" {
+                    let f = args.get(i + 1).ok_or("--filter needs a prefix")?;
+                    filters.push(f.clone());
+                    i += 2;
+                    continue;
+                }
+                shared.push(std::path::PathBuf::from(a));
+                i += 1;
+            }
+            let mut log = |m: &str| outln(m);
+            x360_frostbite_shaders::bundles::onslaught_level(
+                Path::new(xbox),
+                Path::new(pc),
+                &shared,
+                Path::new(out),
+                &filters,
                 &twins,
                 &mut log,
             )?;

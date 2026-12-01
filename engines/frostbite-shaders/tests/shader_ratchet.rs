@@ -458,3 +458,52 @@ fn bf1943_wake_island_s_donor_ratchet() {
         outcome.improvements.join("\n")
     );
 }
+
+/// Tier 2 real-data ratchet for `SCR10` (Mark V) + `SC1b-3`/`ONS-SH1` (`ons_mp_002`).
+///
+/// Asserts 100% native translation (0 failures, 0 donor sampler states) for both `Levels/MP_002/Shaders`
+/// (9/9 Mark V) and `Levels/ONS_MP_002/Shaders` (70/70 console additions) across Dx9, Dx10, and Dx11.
+#[test]
+#[ignore = "Tier 2 real-data ratchet: reads local Xbox Onslaught + PC BFBC2/OPFOR bundles"]
+fn onslaught_ons_mp_002_ratchet() {
+    let projects = PathBuf::from(r"C:\Programming\Projects");
+    let xbox = projects.join(r"_data\extracted\opfor-xbox-dlc\ons_all\levels\ons_mp_002\level-00.fbrb");
+    let pc = projects.join(r"battlefield-opfor\modules\onslaught\levels\ons_mp_002\level-00.fbrb");
+    let stock = PathBuf::from(r"C:\Games\Battlefield Bad Company 2\Dist\win32\levels\mp_002\level-00.fbrb");
+    let mp_common = PathBuf::from(r"C:\Games\Battlefield Bad Company 2\Dist\win32\levels\mp_common\level-00.fbrb");
+    assert!(xbox.is_file(), "missing {}", xbox.display());
+    assert!(pc.is_file(), "missing {}", pc.display());
+    assert!(stock.is_file(), "missing {}", stock.display());
+
+    let twins = bundles::stock_entry_names(&stock).expect("stock_entry_names succeeded");
+    let out_bundle = env::temp_dir().join("xenolith_ons_mp_002_ratchet.fbrb");
+    let mut logs = Vec::new();
+    bundles::onslaught_level(&xbox, &pc, &[mp_common], &out_bundle, &[], &twins, &mut |line| {
+        logs.push(line.to_owned());
+    })
+    .expect("onslaught_level succeeded");
+    let _ = fs::remove_file(&out_bundle);
+
+    for dx in [9u32, 10, 11] {
+        let mp_line = logs
+            .iter()
+            .find(|l| l.starts_with(&format!("Levels/MP_002/Shaders/Dx{dx}_Single.res")))
+            .unwrap_or_else(|| panic!("missing MP_002 Dx{dx} log line: {logs:?}"));
+        assert!(
+            mp_line.contains("objects 9/9") && mp_line.contains("donor sampler states 0"),
+            "unexpected MP_002 Dx{dx} line: {mp_line}"
+        );
+        let ons_line = logs
+            .iter()
+            .find(|l| l.starts_with(&format!("Levels/ONS_MP_002/Shaders/Dx{dx}_Single.res")))
+            .unwrap_or_else(|| panic!("missing ONS_MP_002 Dx{dx} log line: {logs:?}"));
+        assert!(
+            ons_line.contains("objects 70/70") && ons_line.contains("donor sampler states 0"),
+            "unexpected ONS_MP_002 Dx{dx} line: {ons_line}"
+        );
+    }
+    assert!(
+        !logs.iter().any(|l| l.contains("kept on donor:")),
+        "unexpected Onslaught donor fallbacks: {logs:?}"
+    );
+}

@@ -551,6 +551,139 @@ pub fn bf1943_level(
     write(out, &pa)
 }
 
+/// Reads every lowercase shader database entry name from a stock PC level bundle so
+/// [`onslaught_level`] can skip native stock PC entries and translate only the console additions.
+///
+/// # Errors
+/// Bundle read or shader database parse error.
+pub fn stock_entry_names(stock_fbrb: &Path) -> Res<HashSet<Vec<u8>>> {
+    let arc = read(stock_fbrb)?;
+    let mut names = HashSet::new();
+    for dx in [9u32, 10, 11] {
+        for e in arc
+            .entries
+            .iter()
+            .filter(|e| e.type_name == format!("Dx{dx}ShaderDatabase") && !is_big_endian(&e.data))
+        {
+            let db = shaderdb::parse(&e.data, dx, false)
+                .map_err(|err| format!("stock {} dx{dx}: {err}", stock_fbrb.display()))?;
+            for entry in &db.entries {
+                names.insert(entry.name.to_ascii_lowercase());
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Translates Xbox 360 Onslaught / Mark V (`SCR10` / `SC1b-3` / `ONS-SH1`) shader programs onto a PC
+/// Onslaught `level-00.fbrb` bundle across Dx9, Dx10, and Dx11.
+///
+/// When `filters` is non-empty (e.g. `["Objects/Vehicles/Sea/MarkV/"]` for `SCR10`), only entries whose
+/// lowercase name starts with one of the filter prefixes are translated; stock PC BFBC2 entries remain
+/// untouched. When `filters` is empty, all non-stock entries matching the Xbox database are translated.
+///
+/// # Errors
+/// Missing Xbox or PC shader database, or bundle read/write error.
+pub fn onslaught_level(
+    xbox: &Path,
+    pc: &Path,
+    shared: &[PathBuf],
+    out: &Path,
+    filters: &[String],
+    twins: &HashSet<Vec<u8>>,
+    log: &mut dyn FnMut(&str),
+) -> Res<()> {
+    let xa = read(xbox)?;
+    let xenon = xa
+        .entries
+        .iter()
+        .find(|e| {
+            is_shader_db(e) && e.name.to_ascii_lowercase().ends_with("/shaders/single.res") && is_big_endian(&e.data)
+        })
+        .map(|e| e.data.clone())
+        .ok_or("no Xbox shaders/single.res in the Onslaught level")?;
+    let mut pa = read(pc)?;
+    let mut tex = TexIndex::default();
+    tex.add(&pa);
+    for p in shared {
+        if let Ok(a) = read(p) {
+            tex.add(&a);
+        }
+    }
+    tex.add(&xa);
+    drop(xa);
+
+    let w = shaderdb::parse(&xenon, 0, true).map_err(|e| format!("xbox shaderdb: {e}"))?;
+    let job_filters: Vec<String> = if filters.is_empty() {
+        vec!["objects/".into(), "characters/".into(), "terrains/".into()]
+    } else {
+        filters.iter().map(|f| f.to_ascii_lowercase()).collect()
+    };
+
+    for dx in [9u32, 10, 11] {
+        let indices: Vec<usize> = pa
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.type_name == format!("Dx{dx}ShaderDatabase") && !is_big_endian(&e.data))
+            .map(|(i, _)| i)
+            .collect();
+        if indices.is_empty() {
+            return Err(format!("no Dx{dx} database in {}", pc.display()));
+        }
+        for i in indices {
+            let db_name = pa.entries[i].name.clone();
+            let base = pa.entries[i].data.clone();
+            let store = shaderdb::merge::ArenaStore::new();
+            let st: &dyn shaderdb::merge::Store<'_> = &&store;
+            let mut db = shaderdb::parse(st.keep(&base), dx, false).map_err(|e| format!("pc dx{dx}: {e}"))?;
+            let only: HashSet<Vec<u8>> = db
+                .entries
+                .iter()
+                .filter(|e| {
+                    let low = e.name.to_ascii_lowercase();
+                    let matches_filter = job_filters.iter().any(|f| low.starts_with(f.as_bytes()));
+                    if !matches_filter {
+                        return false;
+                    }
+                    if !twins.is_empty() {
+                        if twins.contains(&low) {
+                            return false;
+                        }
+                        let mesh = crate::plan::mesh_of(&e.name).to_ascii_lowercase();
+                        if twins.contains(&mesh) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|e| e.name.to_vec())
+                .collect();
+            if only.is_empty() {
+                continue;
+            }
+            let job = crate::translate::Job {
+                dx,
+                filters: job_filters.clone(),
+                only: Some(only),
+                keep_donor: Vec::new(),
+                ..crate::translate::Job::default()
+            };
+            let rep = crate::translate::translate_db(&w, &mut db, st, &job, &tex)?;
+            let mut sum = Summary::default();
+            sum.entries = db.entries.len();
+            sum.programs = db.programs.len();
+            sum.objects = rep;
+            log(&format!("{db_name} {}", describe(dx, &sum)));
+            for f in failures(&sum) {
+                log(&format!("  {f}"));
+            }
+            pa.entries[i].data = shaderdb::write(&db);
+        }
+    }
+    write(out, &pa)
+}
+
 /// A database's coverage line for the proof: entries, programs, shaders by compiler, the checks.
 ///
 /// # Errors
