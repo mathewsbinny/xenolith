@@ -11,8 +11,8 @@
           "entries": 2339,
           "programs": 29875,
           "objects": {
-            "translated": 205,
-            "planned": 205
+            "translated": 217,
+            "planned": 217
           },
           "strips": {
             "translated": 8,
@@ -23,8 +23,8 @@
             "planned": 34
           },
           "systems": {
-            "translated": 54,
-            "planned": 72
+            "translated": 42,
+            "planned": 60
           },
           "matched": {
             "translated": 0,
@@ -62,8 +62,8 @@
           "entries": 2339,
           "programs": 18979,
           "objects": {
-            "translated": 205,
-            "planned": 205
+            "translated": 217,
+            "planned": 217
           },
           "strips": {
             "translated": 8,
@@ -74,8 +74,8 @@
             "planned": 34
           },
           "systems": {
-            "translated": 54,
-            "planned": 72
+            "translated": 42,
+            "planned": 60
           },
           "matched": {
             "translated": 0,
@@ -113,8 +113,8 @@
           "entries": 2339,
           "programs": 29783,
           "objects": {
-            "translated": 205,
-            "planned": 205
+            "translated": 217,
+            "planned": 217
           },
           "strips": {
             "translated": 8,
@@ -125,11 +125,11 @@
             "planned": 34
           },
           "systems": {
-            "translated": 54,
-            "planned": 72
+            "translated": 42,
+            "planned": 60
           },
           "matched": {
-            "translated": 45,
+            "translated": 46,
             "planned": 48
           },
           "weapons": {
@@ -138,7 +138,6 @@
           },
           "donor_sampler_states": 0,
           "failed_entries": [
-            "Objects/Beach_Objects/Vegetation/Fill_Tree/Fill_Tree_Mesh/Objects/Vegetation/Shaders/Beech/Frond",
             "Objects/Undergrowth/Beach_grass_01_Mesh/terrains/mp_004/undergrowth/shaders/mp04_grass",
             "Objects/Undergrowth/Fern02_Mesh/terrains/sp_01/undergrowth/shaders/smalleaf",
             "Shaders/Debug/Black",

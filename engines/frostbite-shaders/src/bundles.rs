@@ -22,9 +22,10 @@ pub const DONOR_LEVELS: [&str; 18] = [
     "mp_004", "mp_005", "mp_006", "mp_007", "mp_008", "mp_009gr",
 ];
 
-/// Materials kept on their BFBC2 donor (`KEEP_DONOR`): BF1943's rotors, propellers and glass, whose look depends
-/// on engine values BFBC2 does not send (XSH-SCOPE-1). BFBC1 keeps none (the deployed builder's `KEEP_DONOR = ()`).
-pub const BF1943_KEEP_DONOR: [&str; 3] = ["rotor", "propeller", "glass"];
+/// Retired `KEEP_DONOR` list (`SCR6b` / `SCR6c`, shader-100 ruling): BF1943's rotors, propellers,
+/// and glass all translate natively across Dx9, Dx10, and Dx11 with zero engine-contract failures,
+/// so no materials are forced onto BFBC2 donors.
+pub const BF1943_KEEP_DONOR: [&str; 0] = [];
 
 /// Reads a bundle.
 ///

@@ -1995,6 +1995,15 @@ pub fn offer_kinds(
                     other.push(i);
                 }
             }
+            // SCR5b: when all parts are single-bone (`one`) and the source only has a rigid (`kind == 0`)
+            // program for this pass (e.g. BF1943 `Fill_Tree/Frond` on Dx9), offer the rigid program as `kind`.
+            if other.is_empty() && one {
+                for &i in &groups[gi].1 {
+                    if kb(&keys, i, 0x30)? == ps && kb(&keys, i, 0x33)? == 0 {
+                        other.push(i);
+                    }
+                }
+            }
             if other.is_empty() || !one {
                 out.bad.push((
                     ours.clone(),
