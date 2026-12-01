@@ -203,6 +203,49 @@ pub fn run_bf1943_port(
     Ok(summary)
 }
 
+/// `OPFOR-CONTENT` `C7`: canonical BF1943 Pacific faction team 1 label (replaces leaked Vietnam team name).
+pub const PACIFIC_TEAM1_NAME: &str = "USMC";
+/// `OPFOR-CONTENT` `C7`: canonical BF1943 Pacific faction team 2 label (replaces leaked Vietnam team name).
+pub const PACIFIC_TEAM2_NAME: &str = "IJN";
+
+/// `OPFOR-CONTENT` `C7`: fallback PC input concept for stationary tripod / window MGs when the
+/// Xbox DBX leaves an input concept null or unmapped (`ConceptFire` / `ConceptYaw` / `ConceptPitch`).
+#[must_use]
+pub fn resolve_mg_input_concept(concept: Option<&str>, axis: &str) -> &'static str {
+    match concept.map(str::trim) {
+        Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("ConceptUndefined") => {
+            if c.eq_ignore_ascii_case("ConceptFire") {
+                "ConceptFire"
+            } else if c.eq_ignore_ascii_case("ConceptYaw") {
+                "ConceptYaw"
+            } else if c.eq_ignore_ascii_case("ConceptPitch") {
+                "ConceptPitch"
+            } else {
+                "ConceptFire"
+            }
+        }
+        _ => match axis {
+            "yaw" => "ConceptYaw",
+            "pitch" => "ConceptPitch",
+            _ => "ConceptFire",
+        },
+    }
+}
+
+/// `OPFOR-CONTENT` `C9`: sanitize Havok `hkVector4` w-lane values (replaces NaN/Inf/denormal w-lanes
+/// produced by Xbox-to-PC packfile conversion with `0.0` for directions or `1.0` for positions).
+#[must_use]
+pub fn sanitize_havok_w_lane(v: [f32; 4], is_position: bool) -> [f32; 4] {
+    let w = if v[3].is_finite() && (v[3] == 0.0 || v[3].abs() >= 1e-6) {
+        v[3]
+    } else if is_position {
+        1.0
+    } else {
+        0.0
+    };
+    [v[0], v[1], v[2], w]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +256,17 @@ mod tests {
         assert!(find_level("WAKE_ISLAND_S").is_some_and(|s| !s.air_superiority));
         assert!(find_level("coral_sea").is_some_and(|s| s.air_superiority));
         assert!(find_level("sp_01").is_none());
+    }
+
+    #[test]
+    fn opfor_content_c7_and_c9_helpers() {
+        assert_eq!(PACIFIC_TEAM1_NAME, "USMC");
+        assert_eq!(PACIFIC_TEAM2_NAME, "IJN");
+        assert_eq!(resolve_mg_input_concept(None, "fire"), "ConceptFire");
+        assert_eq!(resolve_mg_input_concept(Some("ConceptUndefined"), "yaw"), "ConceptYaw");
+        assert_eq!(resolve_mg_input_concept(Some(""), "pitch"), "ConceptPitch");
+        assert_eq!(sanitize_havok_w_lane([1.0, 2.0, 3.0, f32::NAN], true), [1.0, 2.0, 3.0, 1.0]);
+        assert_eq!(sanitize_havok_w_lane([0.0, 1.0, 0.0, f32::INFINITY], false), [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(sanitize_havok_w_lane([1.0, 0.0, 0.0, 1e-40], false), [1.0, 0.0, 0.0, 0.0]);
     }
 }

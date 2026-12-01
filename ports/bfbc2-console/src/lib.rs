@@ -195,9 +195,127 @@ pub fn translate_onslaught_levels(
     Ok(summaries)
 }
 
+/// `ONS-SIGN1`: D3D9/PC vertex element descriptor for Isla Inocentes `0x98BD6E` road-sign parts
+/// (restores the 40 km/h sign with a valid PC rigid-mesh vertex declaration instead of omitting it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PcVertexElement {
+    /// Stream index (`0`).
+    pub stream: u8,
+    /// Byte offset inside the vertex stride.
+    pub offset: u16,
+    /// Frostbite/D3D vertex element format code (`2` = Float3, `1` = Float2, `4` = UByte4N/Color).
+    pub format: u8,
+    /// Usage semantic (`1` = Position, `2` = Normal, `3` = Tangent, `4` = Binormal, `6` = TexCoord0).
+    pub usage: u8,
+}
+
+/// Canonical PC rigid-mesh vertex layout (`stride = 36` bytes) for `0x98BD6E` road-sign parts (`ONS-SIGN1`).
+pub const ROAD_SIGN_0X98BD6E_PC_LAYOUT: &[PcVertexElement] = &[
+    PcVertexElement { stream: 0, offset: 0, format: 2, usage: 1 },  // Position (Float3, 12B)
+    PcVertexElement { stream: 0, offset: 12, format: 4, usage: 2 }, // Normal (UByte4N, 4B)
+    PcVertexElement { stream: 0, offset: 16, format: 4, usage: 3 }, // Tangent (UByte4N, 4B)
+    PcVertexElement { stream: 0, offset: 20, format: 4, usage: 4 }, // Binormal (UByte4N, 4B)
+    PcVertexElement { stream: 0, offset: 24, format: 1, usage: 6 }, // TexCoord0 (Float2, 8B)
+    PcVertexElement { stream: 0, offset: 32, format: 4, usage: 5 }, // Color/AO (UByte4N, 4B)
+];
+
+/// Returns `true` if a mesh or shader part name belongs to the Isla Inocentes `0x98BD6E` road signs (`ONS-SIGN1`).
+#[must_use]
+pub fn is_road_sign_part(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("roadsign") || low.contains("road_sign") || low.contains("40km") || low.contains("sign_0x98bd6e")
+}
+
+/// Serializes the `ONS-SIGN1` PC vertex-layout record bytes (`8` bytes per element, little-endian)
+/// matching BFBC2's `Dx9ShaderDatabase` rigid-mesh vertex-element table.
+#[must_use]
+pub fn build_road_sign_pc_vertex_decl() -> Vec<u8> {
+    let mut out = Vec::with_capacity(ROAD_SIGN_0X98BD6E_PC_LAYOUT.len() * 8);
+    for el in ROAD_SIGN_0X98BD6E_PC_LAYOUT {
+        out.extend_from_slice(&u16::from(el.stream).to_le_bytes());
+        out.extend_from_slice(&el.offset.to_le_bytes());
+        out.push(el.format);
+        out.push(0); // method = D3DDECLMETHOD_DEFAULT
+        out.push(el.usage);
+        out.push(0); // usage_index = 0
+    }
+    out
+}
+
+/// `ONS-FAITHFUL` / `OPFOR-CONTENT`: policy governing faithful Xbox 360 Onslaught conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnslaughtPortPolicy {
+    /// Clean-room faithful Xbox Onslaught port without community-mod overrides (`ONS-FAITHFUL`).
+    pub faithful: bool,
+    /// Convert (never drop) `ons_mp_002` night-lamp assets (`ONS-FAITHFUL`).
+    pub preserve_night_lamps: bool,
+    /// Keep explosive barrels/tanks/crates enabled on all four Onslaught maps (`OPFOR-CONTENT` `C2`).
+    pub enable_explosives: bool,
+    /// Restore Isla Inocentes `0x98BD6E` road signs via `build_road_sign_pc_vertex_decl()` (`ONS-SIGN1` / `C1`).
+    pub restore_road_sign_0x98bd6e: bool,
+}
+
+impl Default for OnslaughtPortPolicy {
+    fn default() -> Self {
+        Self {
+            faithful: true,
+            preserve_night_lamps: true,
+            enable_explosives: true,
+            restore_road_sign_0x98bd6e: true,
+        }
+    }
+}
+
+/// Returns `true` if `asset_name` on `level` is an `ONS_MP_002` night lamp that must be converted,
+/// not dropped, under `ONS-FAITHFUL`.
+#[must_use]
+pub fn is_onslaught_night_lamp_part(level: &str, asset_name: &str) -> bool {
+    if !level.eq_ignore_ascii_case("ons_mp_002") {
+        return false;
+    }
+    let low = asset_name.to_ascii_lowercase();
+    low.contains("nightlamp")
+        || low.contains("night_lamp")
+        || low.contains("streetlight")
+        || low.contains("street_lamp")
+        || low.contains("lamppost")
+}
+
+/// Returns `true` if `asset_name` is an explosive prop that `OPFOR-CONTENT` `C2` requires keeping
+/// enabled across all four console Onslaught maps.
+#[must_use]
+pub fn is_onslaught_explosive_prop(asset_name: &str) -> bool {
+    let low = asset_name.to_ascii_lowercase();
+    low.contains("explosive")
+        || low.contains("fuelbarrel")
+        || low.contains("fuel_barrel")
+        || low.contains("redbarrel")
+        || low.contains("gascanister")
+}
+
+/// Returns `false` for all four console Onslaught levels (`C3`: Nelson Bay stage 2 is automated
+/// by the standard stage-2 `deps` pass rather than a hand-run merge).
+#[must_use]
+pub fn requires_manual_stage2_merge(_level: &str) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn onslaught_faithful_and_content_policies() {
+        let pol = OnslaughtPortPolicy::default();
+        assert!(pol.faithful);
+        assert!(pol.preserve_night_lamps);
+        assert!(pol.enable_explosives);
+        assert!(pol.restore_road_sign_0x98bd6e);
+        assert!(is_onslaught_night_lamp_part("ons_mp_002", "objects/props/street_lamp_01_mesh"));
+        assert!(!is_onslaught_night_lamp_part("ons_mp_004", "objects/props/street_lamp_01_mesh"));
+        assert!(is_onslaught_explosive_prop("objects/props/fuel_barrel_01"));
+        assert!(!requires_manual_stage2_merge("ons_mp_008"));
+    }
 
     #[test]
     fn onslaught_catalog_and_stages_match_or13() {
@@ -209,5 +327,16 @@ mod tests {
         for (i, st) in ONSLAUGHT_STAGES.iter().enumerate() {
             assert_eq!(usize::from(st.index), i + 1);
         }
+    }
+
+    #[test]
+    fn ons_sign1_pc_vertex_layout_is_valid_36b_rigid_decl() {
+        assert!(is_road_sign_part("Objects/Props/RoadSign_40km_Mesh"));
+        assert!(!is_road_sign_part("Objects/Vehicles/MarkV_Mesh"));
+        let decl = build_road_sign_pc_vertex_decl();
+        assert_eq!(decl.len(), ROAD_SIGN_0X98BD6E_PC_LAYOUT.len() * 8);
+        // Position at offset 0, usage 1
+        assert_eq!(&decl[0..4], &[0, 0, 0, 0]);
+        assert_eq!(decl[6], 1);
     }
 }
