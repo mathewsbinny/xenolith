@@ -556,11 +556,13 @@ fn compile_once(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
         Ok(c) => Ok(c),
         Err(e) if dx9 && e.0.contains("X4505") => {
             // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
-            // SC1b-1 / SC1b-2: then the lower optimisation levels, which schedule fetches less eagerly (each the same
-            // code, only its register allocation differs)
+            // SC1b-1 / SC1b-2 / SCR8b: then the lower optimisation levels, which schedule fetches less eagerly
+            // (each the same code, only its register allocation differs)
             d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3 | d3dc::PREFER_FLOW_CONTROL)
                 .or_else(|_| d3dc::compile(src, profile, d3dc::PREFER_FLOW_CONTROL))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL2 | d3dc::PREFER_FLOW_CONTROL))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL2))
+                .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL1 | d3dc::PREFER_FLOW_CONTROL))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL1))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL0))
                 .or_else(|_| d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL0 | d3dc::PREFER_FLOW_CONTROL))
@@ -587,7 +589,18 @@ fn build_work(
             let mut g = it.clone();
             g.ps.grad_from_base = true;
             let (v, p) = sources(w, &g, trees)?;
-            compile_work(dx, &v, &p, named, etex, vse)
+            match compile_work(dx, &v, &p, named, etex, vse) {
+                Err(e2) if e2.contains("X4505") => {
+                    // SCR8a: force sequential per-layer branching so SM3 reuses temp registers across layers
+                    let branched = dx9::force_branch_layers(&p);
+                    if branched != p {
+                        compile_work(dx, &v, &branched, named, etex, vse)
+                    } else {
+                        Err(e2)
+                    }
+                }
+                r => r,
+            }
         }
         r => r,
     }
