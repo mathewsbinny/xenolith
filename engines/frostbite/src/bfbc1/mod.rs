@@ -490,8 +490,9 @@ mod tests {
         sec.extend_from_slice(&1u32.to_le_bytes());
         sec.extend_from_slice(&0u32.to_le_bytes());
         sec.extend_from_slice(&[0u8; 8]);
-        // Trailing mesh marker
-        sec.extend_from_slice(b"Kynogon InPlace Mesh\x02\x00\x00\x00");
+        // Trailing mesh marker (already RuntimeMesh -> copied verbatim; InPlace Mesh conversion
+        // is covered by `bfbc1::hpd::tests::cv8a_and_cv8b_upgrade_inplace_mesh_to_runtime_mesh`)
+        sec.extend_from_slice(b"KynogonRuntimeMesh\0\0\x02\x00\x00\x00");
 
         let mut entry = [0u8; 48];
         entry[0..4].copy_from_slice(&42u32.to_le_bytes()); // sector id
@@ -514,7 +515,7 @@ mod tests {
         let new_sz = u32::from_le_bytes(v2[0x9C + 0x20..0x9C + 0x24].try_into().unwrap()) as usize;
         assert_eq!(new_sz, sec.len() - 16);
         let mesh_pos = 0x9C + 48 + 8 + 36 + 2 * 12;
-        assert_eq!(&v2[mesh_pos..mesh_pos + 20], b"Kynogon InPlace Mesh");
+        assert_eq!(&v2[mesh_pos..mesh_pos + 20], b"KynogonRuntimeMesh\0\0");
     }
 
     #[test]
