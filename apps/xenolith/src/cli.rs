@@ -1237,18 +1237,37 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "dedup-fbrb" => {
-            let (Some(lvl_path), Some(common_path), Some(outp)) = (args.get(1), args.get(2), args.get(3)) else {
-                return Err("usage: xenolith dedup-fbrb <level.fbrb> <common.fbrb> <out.fbrb>".into());
+            let mut positional = Vec::new();
+            let mut content_match_res = true;
+            for arg in args.iter().skip(1) {
+                match arg.as_str() {
+                    "--content-match-res" => content_match_res = true,
+                    "--path-only-res" => content_match_res = false,
+                    _ => positional.push(arg),
+                }
+            }
+            let (Some(lvl_path), Some(common_path), Some(outp)) =
+                (positional.first(), positional.get(1), positional.get(2))
+            else {
+                return Err(
+                    "usage: xenolith dedup-fbrb [--content-match-res|--path-only-res] <level.fbrb> <common.fbrb> <out.fbrb>"
+                        .into(),
+                );
             };
             let lvl_raw = fs::read(lvl_path).map_err(|e| format!("read {lvl_path}: {e}"))?;
             let com_raw = fs::read(common_path).map_err(|e| format!("read {common_path}: {e}"))?;
             let lvl_arc = x360_frostbite::fbrb::Bundle::parse(&lvl_raw).map_err(|e| e.to_string())?;
             let com_arc = x360_frostbite::fbrb::Bundle::parse(&com_raw).map_err(|e| e.to_string())?;
-            let (deduped, removed) = x360_frostbite::bfbc1::deduplicate_common_entries_guid_aware(&lvl_arc, &com_arc);
+            let opts = x360_frostbite::bfbc1::DedupOptions {
+                content_match_res,
+                ..Default::default()
+            };
+            let (deduped, removed) =
+                x360_frostbite::bfbc1::deduplicate_common_entries_with_options(&lvl_arc, &com_arc, opts);
             let bytes = deduped.to_bytes().map_err(|e| e.to_string())?;
             fs::write(outp, &bytes).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
-                "Deduplicated {removed} shared entries ({} kept) -> {outp} ({} bytes)",
+                "Deduplicated {removed} shared entries ({} kept, content_match_res={content_match_res}) -> {outp} ({} bytes)",
                 deduped.entries.len(),
                 bytes.len()
             ));

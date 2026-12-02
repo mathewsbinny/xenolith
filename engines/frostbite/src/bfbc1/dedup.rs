@@ -129,6 +129,11 @@ pub struct DedupOptions {
     /// `FiringFunctionData`, `BulletEntityData`, `SoldierWeaponData`) whose contents differ from
     /// PC `mp_common`/`sp_common`, keeping BFBC1's authentic fire rate, recoil, and damage feel.
     pub preserve_weapon_tuning: bool,
+    /// `BC1-DICE` (`AUD-D1`, `MESH-6`, `TEX-3`, `AUD-D3`): When `true`, only deduplicates `.res`
+    /// assets (meshes, textures, etc.) whose converted content bytes match `common_arc` identically;
+    /// any BFBC1 `.res` whose content differs from DICE's PC BFBC2 copy (such as `Harbour_Fence_4` /
+    /// `Harbour_Fence_5` LOD1 vertex layouts or distinct BFBC1 textures/meshes) is preserved from BFBC1.
+    pub content_match_res: bool,
 }
 
 fn is_weapon_tuning_dbx(data: &[u8]) -> bool {
@@ -173,6 +178,7 @@ pub fn deduplicate_common_entries_with_options(
     let mut common_paths = BTreeSet::new();
     let mut common_dbx: BTreeMap<String, &[u8]> = BTreeMap::new();
     let mut common_types: BTreeMap<String, &str> = BTreeMap::new();
+    let mut common_res: BTreeMap<String, &[u8]> = BTreeMap::new();
     for entry in &common_arc.entries {
         if entry.data.is_empty() || entry.flags == 0 {
             continue;
@@ -180,6 +186,8 @@ pub fn deduplicate_common_entries_with_options(
         let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
         if let Some(stem) = lower.strip_suffix(".dbx") {
             common_dbx.insert(stem.to_owned(), entry.data.as_slice());
+        } else if lower.ends_with(".res") {
+            common_res.insert(lower.clone(), entry.data.as_slice());
         }
         common_types.insert(lower.clone(), entry.type_name.as_str());
         common_paths.insert(lower);
@@ -254,13 +262,19 @@ pub fn deduplicate_common_entries_with_options(
                     protected_stems.insert(stem.to_owned());
                 }
             }
-        } else if let Some(stem) = lower.strip_suffix(".res")
-            && let Some(&com_ty) = common_types.get(&lower)
-            && !entry.type_name.eq_ignore_ascii_case(com_ty)
-        {
-            protected_stems.insert(stem.to_owned());
-            if let Some(base) = stem.strip_suffix("_mesh") {
-                protected_stems.insert(base.to_owned());
+        } else if let Some(stem) = lower.strip_suffix(".res") {
+            let type_differs = common_types
+                .get(&lower)
+                .is_some_and(|&com_ty| !entry.type_name.eq_ignore_ascii_case(com_ty));
+            let content_differs = opts.content_match_res
+                && common_res
+                    .get(&lower)
+                    .is_some_and(|&com_bytes| entry.data.as_slice() != com_bytes);
+            if type_differs || content_differs {
+                protected_stems.insert(stem.to_owned());
+                if let Some(base) = stem.strip_suffix("_mesh") {
+                    protected_stems.insert(base.to_owned());
+                }
             }
         }
     }
@@ -485,5 +499,45 @@ mod tests {
         let (deduped, removed) = deduplicate_common_entries_guid_aware(&level_arc, &common_arc);
         assert_eq!(removed, 0, "CompositeMeshSet vs RigidMeshSet prop must not be deduped");
         assert_eq!(deduped.entries.len(), 3);
+    }
+
+    #[test]
+    fn bc1_dice_content_match_res_preserves_distinct_bfbc1_meshes_and_textures() {
+        let level_arc = Bundle::new(vec![
+            // Identical texture -> deduplicated
+            BundleEntry::new("Textures/shared_rock_d.res", "ITexture", vec![1, 2, 3, 4]),
+            // Distinct BFBC1 fence LOD1 (AUD-D3: 32-byte vs 48-byte layout) -> preserved
+            BundleEntry::new(
+                "Objects/Harbour_Fence_4/Harbour_Fence_4_Mesh.res",
+                "RigidMeshSet",
+                vec![0x32, 0x00, 0xAA],
+            ),
+            BundleEntry::new(
+                "Objects/Harbour_Fence_4/Harbour_Fence_4_Mesh_lod1_data.res",
+                "MeshData",
+                vec![0x10, 0x20],
+            ),
+        ]);
+        let common_arc = Bundle::new(vec![
+            BundleEntry::new("Textures/shared_rock_d.res", "ITexture", vec![1, 2, 3, 4]),
+            BundleEntry::new(
+                "Objects/Harbour_Fence_4/Harbour_Fence_4_Mesh.res",
+                "RigidMeshSet",
+                vec![0x48, 0x00, 0xBB],
+            ),
+            BundleEntry::new(
+                "Objects/Harbour_Fence_4/Harbour_Fence_4_Mesh_lod1_data.res",
+                "MeshData",
+                vec![0x10, 0x20, 0x30],
+            ),
+        ]);
+        let opts = DedupOptions {
+            preserve_weapon_tuning: true,
+            content_match_res: true,
+        };
+        let (deduped, removed) = deduplicate_common_entries_with_options(&level_arc, &common_arc, opts);
+        assert_eq!(removed, 1, "only byte-identical shared_rock_d.res should be deduped");
+        assert_eq!(deduped.entries.len(), 2);
+        assert!(deduped.entries.iter().all(|e| e.name.contains("Harbour_Fence_4")));
     }
 }
