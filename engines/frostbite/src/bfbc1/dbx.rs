@@ -236,6 +236,7 @@ pub fn upgrade_dbx(file: &mut EditDbx, rules: &DbxSchemaRules) -> DbxUpgradeRepo
     upgrade_sound_template_wires(file, &mut report);
     upgrade_result_anim_trees(file, &mut report);
     upgrade_soldier_animtree_params(file, &mut report);
+    upgrade_player_entry_input_mapping(file, &mut report);
     report
 }
 
@@ -1180,5 +1181,76 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
             }
         }
         report.fields_injected += 1;
+    }
+}
+
+/// Injects Frostbite 1.5's required `InputMapping` (`GameSharedResources.InputActionMappingsData`)
+/// reference onto BFBC1 `PlayerEntryComponentData` instances that lack it.
+///
+/// In Frostbite 1.0 (BFBC1), `PlayerEntryComponentData` only had `InputActionMaps` (renamed to
+/// `InputConceptDefinition`). Frostbite 1.5 added `InputMapping` at offset `+0xC0`; leaving it
+/// NULL crashes `0x0062EDEF` (`0x007E5FE4 -> 0x0062ED80`) and breaks vehicle/soldier input.
+/// All four target `InputActionMappingsData` partitions exist with identical GUIDs in both
+/// `sp_common` and `mp_common`.
+fn upgrade_player_entry_input_mapping(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
+    const SOLDIER_MAP: &str = "input/inputmappings/bfbc2soldierinputmapping/ea5c6c02-95a6-44d3-9c9c-3338661d2075";
+    const VEHICLE_MAP: &str = "input/inputmappings/bfbc2vehicleinputmapping/b37cb2d9-4357-48b6-a31f-9eeff349ea62";
+    const AIR_MAP: &str = "input/inputmappings/bfbc2airinputmapping/a67cdf7a-94e4-435d-b072-85a622ddb7ed";
+    const GUNNER_MAP: &str = "input/inputmappings/bfbc2gunnerinputmapping/330b0df6-c990-44a2-8a91-61ee6aff294c";
+
+    for root in f.roots().to_vec() {
+        for inst in kids(f, root) {
+            if f.tag(inst) != b"instance" {
+                continue;
+            }
+            let Some(ty) = attr(f, inst, "type") else {
+                continue;
+            };
+            if !matches!(
+                ty.as_str(),
+                "GameSharedResources.PlayerEntryComponentData" | "PlayerEntryComponentData"
+            ) {
+                continue;
+            }
+            let existing = child(f, inst, "InputMapping");
+            if let Some(ex) = existing
+                && f.kind(ex) == dbx::TEXT
+            {
+                continue;
+            }
+            let concept_ref = child(f, inst, "InputConceptDefinition")
+                .and_then(|c| attr(f, c, "ref"))
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let mapping_ref = if concept_ref.contains("soldier") {
+                SOLDIER_MAP
+            } else if concept_ref.contains("heli") || concept_ref.contains("air") {
+                AIR_MAP
+            } else if concept_ref.contains("gunner")
+                || concept_ref.contains("turret")
+                || concept_ref.contains("stationary")
+            {
+                GUNNER_MAP
+            } else {
+                VEHICLE_MAP
+            };
+            let node = f.new_node(
+                b"field",
+                dbx::TEXT,
+                &[(b"ref", mapping_ref.as_bytes()), (b"name", b"InputMapping")],
+                b"",
+                Vec::new(),
+            );
+            if let Some(ex) = existing {
+                if let Ok(list) = f.children_mut(inst)
+                    && let Some(slot) = list.iter_mut().find(|id| **id == ex)
+                {
+                    *slot = node;
+                }
+            } else if let Ok(list) = f.children_mut(inst) {
+                list.push(node);
+            }
+            report.fields_injected += 1;
+        }
     }
 }

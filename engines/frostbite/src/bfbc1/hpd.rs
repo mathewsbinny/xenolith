@@ -275,8 +275,8 @@ fn serialize_runtime_area(area: &ParsedArea) -> Result<Vec<u8>, Bfbc1Error> {
         for c in &area.border_portals {
             push_vec3(&mut blob, c.p0);
             push_vec3(&mut blob, c.p1);
-            push_u32(&mut blob, 0);
-            push_u32(&mut blob, 0);
+            push_u32(&mut blob, NULL_OFFSET);
+            push_u32(&mut blob, NULL_OFFSET);
             push_vec3(&mut blob, c.direction);
         }
     }
@@ -459,6 +459,9 @@ pub fn convert_inplace_mesh_to_runtime(
     for (ai, area) in areas.iter().enumerate() {
         let c_base = RUNTIME_AREA_HDR_LEN + area.portals.len() * 0x20;
         for (ci, bp) in area.border_portals.iter().enumerate() {
+            if bp.neighbour_sid == NULL_OFFSET {
+                continue;
+            }
             let nsid = sid_map.get(&bp.neighbour_sid).copied().unwrap_or(bp.neighbour_sid);
             let key = (bp.neighbour_tile_x, bp.neighbour_tile_z, bp.neighbour_layer);
             link_groups
