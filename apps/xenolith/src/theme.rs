@@ -183,7 +183,20 @@ pub fn tokens() -> &'static Tokens {
     &TOKENS
 }
 
-/// Applies the Tool Suite Design Language theme to an `egui::Context`.
+/// Minimum and maximum interface zoom factor (`DL1` interface-size setting).
+#[allow(dead_code)]
+pub const ZOOM_MIN: f32 = 0.85;
+/// Maximum interface zoom factor (`DL1`).
+#[allow(dead_code)]
+pub const ZOOM_MAX: f32 = 1.50;
+
+/// Applies a clamped interface zoom factor (`Ctrl` + `+`/`-`, `DL1`).
+#[allow(dead_code)]
+pub fn apply_zoom(ctx: &egui::Context, zoom: f32) {
+    ctx.set_zoom_factor(zoom.clamp(ZOOM_MIN, ZOOM_MAX));
+}
+
+/// Applies the Tool Suite Design Language theme to an `egui::Context` (`DL1`).
 pub fn apply(ctx: &egui::Context, theme: ThemeId) {
     let p = tokens().palette(theme);
     let mut visuals = match theme {
@@ -192,38 +205,40 @@ pub fn apply(ctx: &egui::Context, theme: ThemeId) {
     };
     visuals.panel_fill = p.surface_1;
     visuals.window_fill = p.surface_1;
-    visuals.extreme_bg_color = p.ground;
+    // DL1: inputs sit on surface-2 (not ground), and text respects per-widget ink/ink-muted/ink-faint
+    visuals.extreme_bg_color = p.surface_2;
     visuals.faint_bg_color = p.surface_2;
-    visuals.override_text_color = Some(p.ink);
+    visuals.override_text_color = None;
     visuals.selection.bg_fill = p.accent_subtle;
     visuals.selection.stroke = Stroke::new(1.0, p.accent);
     visuals.hyperlink_color = p.accent_text;
     visuals.warn_fg_color = p.status_warn;
     visuals.error_fg_color = p.status_error;
-    visuals.window_stroke = Stroke::new(1.0, p.line_strong);
+    visuals.window_stroke = Stroke::new(1.0, p.line);
     visuals.widgets.noninteractive.bg_fill = p.surface_1;
     visuals.widgets.noninteractive.weak_bg_fill = p.surface_1;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.line);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
     visuals.widgets.inactive.bg_fill = p.surface_2;
     visuals.widgets.inactive.weak_bg_fill = p.surface_2;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
+    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.ink);
     visuals.widgets.hovered.bg_fill = p.surface_3;
     visuals.widgets.hovered.weak_bg_fill = p.surface_3;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, p.line_strong);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.ink);
-    visuals.widgets.active.bg_fill = p.accent;
-    visuals.widgets.active.weak_bg_fill = p.accent;
+    // DL1: pressed controls use surface-3 + ink (accent reserved for primary/selected state)
+    visuals.widgets.active.bg_fill = p.surface_3;
+    visuals.widgets.active.weak_bg_fill = p.surface_3;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0, p.focus);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.on_accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.ink);
     visuals.widgets.open.bg_fill = p.surface_3;
     visuals.widgets.open.bg_stroke = Stroke::new(1.0, p.line_strong);
-    visuals.window_corner_radius = CornerRadius::same(4);
+    visuals.window_corner_radius = CornerRadius::same(2);
     ctx.set_visuals(visuals);
 }
 
-/// Builds an `egui_dock::Style` aligned with the Tool Suite Design Language.
+/// Builds an `egui_dock::Style` aligned with the Tool Suite Design Language (`DL1`).
 #[must_use]
 pub fn dock_style(egui_style: &egui::Style, theme: ThemeId) -> egui_dock::Style {
     let p = tokens().palette(theme);
@@ -237,9 +252,9 @@ pub fn dock_style(egui_style: &egui::Style, theme: ThemeId) -> egui_dock::Style 
     style.tab.active.text_color = p.ink;
     style.tab.focused.bg_fill = p.surface_3;
     style.tab.focused.text_color = p.ink;
-    style.tab.inactive.bg_fill = p.surface_2;
+    style.tab.inactive.bg_fill = p.ground;
     style.tab.inactive.text_color = p.ink_muted;
-    style.tab.hovered.bg_fill = p.surface_3;
+    style.tab.hovered.bg_fill = p.surface_2;
     style.tab.hovered.text_color = p.ink;
     style.separator.color_idle = p.line;
     style.separator.color_hovered = p.accent;
