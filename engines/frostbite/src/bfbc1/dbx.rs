@@ -1056,10 +1056,7 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
                 continue;
             };
             match ty.as_str() {
-                "Animation.AnimTreeData"
-                | "AnimTreeData"
-                | "Animation.ResultAnimTreeData"
-                | "ResultAnimTreeData" => {
+                "Animation.AnimTreeData" | "AnimTreeData" | "Animation.ResultAnimTreeData" | "ResultAnimTreeData" => {
                     if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c))
                         && s(nm).to_ascii_lowercase().ends_with("soldieranimtree3p")
                     {

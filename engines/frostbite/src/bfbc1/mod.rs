@@ -656,9 +656,19 @@ mod tests {
     fn upgrades_result_anim_tree_node_count_and_defaults() {
         let raw = partition(|f| {
             let ni0 = Element::numbers(f, "field", &[("name", "NodeIndex")], 4, &0_i32.to_be_bytes());
-            let n0 = inst(f, "00000000-0000-0000-0000-000000000010", "Animation.BaseNodeData", vec![ni0]);
+            let n0 = inst(
+                f,
+                "00000000-0000-0000-0000-000000000010",
+                "Animation.BaseNodeData",
+                vec![ni0],
+            );
             let ni1 = Element::numbers(f, "field", &[("name", "NodeIndex")], 4, &3_i32.to_be_bytes());
-            let n1 = inst(f, "00000000-0000-0000-0000-000000000011", "Animation.BaseNodeData", vec![ni1]);
+            let n1 = inst(
+                f,
+                "00000000-0000-0000-0000-000000000011",
+                "Animation.BaseNodeData",
+                vec![ni1],
+            );
             let i0 = Element::container(f, "item", &[("ref", "00000000-0000-0000-0000-000000000010")], vec![]);
             let i1 = Element::container(f, "item", &[("ref", "00000000-0000-0000-0000-000000000011")], vec![]);
             let nodes = Element::container(f, "array", &[("name", "Nodes")], vec![i0, i1]);
@@ -681,7 +691,9 @@ mod tests {
             Some(vec![4])
         );
         assert_eq!(
-            parsed.child(rat, "RagdollInfluenceMapIndex").and_then(crate::dbxvalues::i32s),
+            parsed
+                .child(rat, "RagdollInfluenceMapIndex")
+                .and_then(crate::dbxvalues::i32s),
             Some(vec![-2])
         );
         assert_eq!(

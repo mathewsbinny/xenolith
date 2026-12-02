@@ -186,7 +186,10 @@ pub fn deduplicate_common_entries_with_options(
         let lower = entry.name.replace('\\', "/").to_ascii_lowercase();
         if let Some(stem) = lower.strip_suffix(".dbx") {
             common_dbx.insert(stem.to_owned(), entry.data.as_slice());
-        } else if lower.ends_with(".res") {
+        } else if std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("res"))
+        {
             common_res.insert(lower.clone(), entry.data.as_slice());
         }
         common_types.insert(lower.clone(), entry.type_name.as_str());
