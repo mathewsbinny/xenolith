@@ -62,6 +62,10 @@ impl DbxSchemaRules {
         dropped_instance_types.insert("GameSharedResources.LevelReferencedAssetsData".into());
         // Empty disabled editor camera in sp_03_crossroads.dbx; class removed in Frostbite 1.5:
         dropped_instance_types.insert("GameSharedResources.CameraEntityData".into());
+        // BFBC1 Xbox 360 WorldRenderSettings overwrites Frostbite 1.5's built-in PC DX11 defaults
+        // (zeroing PostProcess / DynamicPostProcess [WorldRenderer+0x70] and HudFx targets;
+        // stock BFBC2 levels omit WorldRenderSettings completely):
+        dropped_instance_types.insert("WorldRender.WorldRenderSettings".into());
         // Value-type struct in Frostbite 1.5 (serialized as <instance> DataContainer in BFBC1 -> crashes 0x0049EA77):
         dropped_instance_types.insert("GameSharedResources.RichPresenceContextPair".into());
 
