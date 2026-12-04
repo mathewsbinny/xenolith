@@ -9,7 +9,7 @@
       "dx": {
         "10": {
           "entries": 2339,
-          "programs": 29875,
+          "programs": 29844,
           "objects": {
             "translated": 217,
             "planned": 217
@@ -27,8 +27,8 @@
             "planned": 60
           },
           "matched": {
-            "translated": 0,
-            "planned": 2
+            "translated": 3,
+            "planned": 5
           },
           "weapons": {
             "translated": 0,
@@ -60,7 +60,7 @@
         },
         "11": {
           "entries": 2339,
-          "programs": 18979,
+          "programs": 18968,
           "objects": {
             "translated": 217,
             "planned": 217
@@ -78,8 +78,8 @@
             "planned": 60
           },
           "matched": {
-            "translated": 0,
-            "planned": 2
+            "translated": 3,
+            "planned": 5
           },
           "weapons": {
             "translated": 0,
@@ -111,7 +111,7 @@
         },
         "9": {
           "entries": 2339,
-          "programs": 29783,
+          "programs": 29752,
           "objects": {
             "translated": 217,
             "planned": 217
@@ -129,8 +129,8 @@
             "planned": 60
           },
           "matched": {
-            "translated": 46,
-            "planned": 48
+            "translated": 49,
+            "planned": 51
           },
           "weapons": {
             "translated": 0,
