@@ -157,6 +157,81 @@ pub fn coverage_with_twins(
     stock_hashes: &HashMap<String, String>,
     extra: &BTreeMap<String, String>,
 ) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
+    coverage_opts(arc, stock, stock_hashes, extra, &Opts::default())
+}
+
+/// What [`coverage_opts`] counts apart from the level's shaders (RX-BF43-4 / RX-BF43-5): none by default.
+#[derive(Debug, Clone, Default)]
+pub struct Opts {
+    /// The meshes the level draws as DICE's own, by hash or field proof (`bundles::dice_twins` against DICE's
+    /// bundles): `native`, as hash-identical stock twins are.
+    pub dice_twins: HashSet<String>,
+    /// Each mesh's materials as its mesh set (the one the level's stack resolves) names them, lower: an entry of
+    /// the mesh no set names is never looked up by a draw - `orphan`, left out of the count.
+    pub drawn: HashMap<String, HashSet<Vec<u8>>>,
+    /// The ruling's hand-held weapons with no BF1943 Xbox source ([`NO_XBOX_SOURCE`]): their DICE programs count
+    /// as `native-weapon` (BFBC2's weapon shader), left out of the 100 % count.
+    pub native_weapons: bool,
+}
+
+/// The user's ruling (RX-BF43-5): the WW2 hand-held weapon materials that have no BF1943 Xbox source draw on
+/// BFBC2's own weapon shaders (native), never translated - `(entry part, lower; why)`, on BF1943's weapon meshes
+/// ([`WW2_WEAPON_ROOTS`]). The Type 38, the M1897 and the Type 100 carry DICE's BFBC2 (Vietnam) materials; the scopes'
+/// and iron sights' `Glass` and the first-person M1 Garands' `Metal` are DICE's materials on BF1943's models, which
+/// BF1943's database has no entry for.
+pub const NO_XBOX_SOURCE: [(&str, &str); 6] = [
+    ("/jap_type38/", "Type 38: DICE's BFBC2 materials, no BF1943 Xbox entry"),
+    (
+        "/us_shg_m1897/",
+        "M1897: DICE's BFBC2 Remington 870 materials, no BF1943 Xbox entry",
+    ),
+    (
+        "/jap_type100_flamethrower/",
+        "Type 100 flamethrower: DICE's BFBC2 materials, no BF1943 Xbox entry",
+    ),
+    (
+        "/vietnam/common/glass",
+        "scope / iron-sight glass: DICE's Vietnam glass material, no BF1943 Xbox entry",
+    ),
+    (
+        "/laserdesignator/shaders/glass",
+        "binocular glass: DICE's material, no BF1943 Xbox entry",
+    ),
+    (
+        "/beach/m1garand/shaders/metal",
+        "first-person M1 Garand Metal: DICE's material, no BF1943 Xbox entry",
+    ),
+];
+
+/// The meshes [`NO_XBOX_SOURCE`] applies to (lower prefixes): BF1943's hand-held weapons and binoculars, not DICE's
+/// own Vietnam weapons and gadgets a level also draws.
+pub const WW2_WEAPON_ROOTS: [&str; 2] = [
+    "objects/weapons/handheld/beach/",
+    "objects/weapons/handheld/binoculars/",
+];
+
+/// The ruling's reason a weapon entry has no BF1943 Xbox source ([`NO_XBOX_SOURCE`]), if it is one.
+#[must_use]
+pub fn no_xbox_source(entry: &str) -> Option<&'static str> {
+    let l = entry.to_ascii_lowercase();
+    if !WW2_WEAPON_ROOTS.iter().any(|r| l.starts_with(r)) {
+        return None;
+    }
+    NO_XBOX_SOURCE.iter().find(|(k, _)| l.contains(k)).map(|(_, why)| *why)
+}
+
+/// [`coverage_with_twins`] with [`Opts`].
+///
+/// # Errors
+/// A database that does not read.
+#[allow(clippy::too_many_lines)]
+pub fn coverage_opts(
+    arc: &Bundle,
+    stock: &HashSet<String>,
+    stock_hashes: &HashMap<String, String>,
+    extra: &BTreeMap<String, String>,
+    opts: &Opts,
+) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut native_twins: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
@@ -179,7 +254,10 @@ pub fn coverage_with_twins(
         .into_iter()
         .collect();
     for m in mine {
-        if let Some(stock_sha) = stock_hashes.get(&m) {
+        if opts.dice_twins.contains(&m) {
+            twins += 1;
+            native_twins.insert(m.clone(), group(&m, &m, ""));
+        } else if let Some(stock_sha) = stock_hashes.get(&m) {
             if arc_hashes.get(&m).is_some_and(|h| h.eq_ignore_ascii_case(stock_sha)) {
                 twins += 1;
                 native_twins.insert(m.clone(), group(&m, &m, ""));
@@ -260,7 +338,7 @@ pub fn coverage_with_twins(
                         }
                     }
                 }
-                let st = match (d, o) {
+                let mut st = match (d, o) {
                     (0, 0) => "no-programs",
                     (_, 0) => "donor",
                     (0, _) => "translated",
@@ -268,8 +346,24 @@ pub fn coverage_with_twins(
                 };
                 let name = String::from_utf8_lossy(&en.name).into_owned();
                 let g = group(&name, &mesh, name.get(mesh.len()..).unwrap_or_default());
+                let material = name
+                    .get(mesh.len() + 1..)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase()
+                    .into_bytes();
+                let mut why = String::new();
+                if opts.drawn.get(&mesh).is_some_and(|m| !m.contains(&material)) {
+                    // no mesh set of the mesh names this material: no draw looks the entry up
+                    st = "orphan";
+                } else if st == "donor"
+                    && opts.native_weapons
+                    && let Some(w) = no_xbox_source(&name)
+                {
+                    st = "native-weapon";
+                    why = format!(" ({w})");
+                }
                 if st != "translated" && std::env::var_os("SC1_LIST").is_some() {
-                    eprintln!("Dx{dx} {st} {g} {name}");
+                    eprintln!("Dx{dx} {st} {g} {name}{why}");
                 }
                 *table.entry(g).or_default().entry(st).or_default() += 1;
             }
@@ -542,10 +636,41 @@ pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
-    use super::{coverage_with_twins, group, inventoried, inventory, mesh_hashes};
+    use super::{coverage_with_twins, group, inventoried, inventory, mesh_hashes, no_xbox_source};
     use crate::shaderdb::{self, Named, Shader, ShaderDb};
     use std::collections::{BTreeMap, HashMap, HashSet};
     use x360_frostbite::fbrb::{Bundle, BundleEntry};
+
+    #[test]
+    fn no_xbox_source_is_the_ruling_on_bf1943_weapons_alone() {
+        let b = "Objects/Weapons/Handheld/Beach/";
+        assert!(
+            no_xbox_source(&format!(
+                "{b}Jap_Type38/Type38_Mesh/Objects/Weapons/Handheld/Vietnam/Common/Glass"
+            ))
+            .is_some()
+        );
+        assert!(
+            no_xbox_source(&format!(
+                "{b}M1Garand_rgl/M1Garand_rgl_Mesh/Objects/Weapons/Handheld/Beach/M1Garand/Shaders/Metal"
+            ))
+            .is_some()
+        );
+        // BF1943's own material on its own model: translated, not native
+        assert!(
+            no_xbox_source(&format!(
+                "{b}M1Garand/M1Garand_Mesh3p/Objects/Weapons/Handheld/Beach/M1Garand/Shaders/M1Garand_Main"
+            ))
+            .is_none()
+        );
+        // DICE's own Vietnam gadget: not this ruling's
+        assert!(
+            no_xbox_source(
+                "Objects/Weapons/Handheld/Vietnam/NAM_gadget_Defib/NAM_gadget_Defib_Mesh/Objects/Weapons/Handheld/Vietnam/Common/Glass"
+            )
+            .is_none()
+        );
+    }
 
     #[test]
     fn groups_as_ca0() {

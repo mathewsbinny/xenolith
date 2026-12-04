@@ -52,6 +52,72 @@ pub struct DbxSchemaRules {
     pub normalize_console_refs: bool,
 }
 
+/// The binary DBX kind of a boolean field (a two-byte scalar: `[1, value]`).
+const DBX_BOOL: u8 = 6;
+
+/// The render settings class BFBC1 and BFBC2 share (RX-BC1-9).
+///
+/// BFBC1 keeps one per level partition (no reference names it) and one per minimap scene
+/// (`SceneSettings.RenderSettings`); 96 fields each. BFBC2 PC (`BFBC2Game.exe` build 795745):
+/// - the partition loader (`0x0049E4E0`) creates every instance through its class info's create slot (`+0x54`,
+///   `0x00500770`), which runs the class's creator (`0x00534FB0`) and so the constructor (`0x013DCD30`): a field the
+///   partition does not hold keeps the constructor's default, never zero;
+/// - the only data member of this type is `SceneSettings.RenderSettings` (`@80`), read by the minimap scene renderer
+///   (`0x00FA8390`, scene `+0x7C` -> settings `+0x50`; without one it constructs a default); the main view's settings
+///   are the code-made `WorldRender` settings object (`0x00566050`), set from the graphics options (`0x007DE030`), so
+///   a level partition's unreferenced instance is read by nothing.
+pub const WRS_TYPE: &str = "WorldRender.WorldRenderSettings";
+
+/// BFBC1 `WorldRenderSettings` fields BFBC2 PC's class has no member for (none of its 98 members,
+/// `spec/typeinfo.json`): the PC loader could not read them, so the upgrader drops them. Each is a decision recorded
+/// for the user (RX-BC1-9, `wrs.json`): `XenonFloatDepthBufferEnable` (the Xenos floating-point depth buffer, `true`
+/// in every BFBC1 instance), `PointLightViewDistance` (100 in every one), and the debug draws
+/// `DrawDebugHalfResEnvironment` / `DrawDebugStaticEnvmaps` (`false`).
+pub const WRS_BFBC1_ONLY_FIELDS: &[&str] = &[
+    "XenonFloatDepthBufferEnable",
+    "PointLightViewDistance",
+    "DrawDebugHalfResEnvironment",
+    "DrawDebugStaticEnvmaps",
+];
+
+/// A default value of a [`WRS_PC_DEFAULTS`] field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrsDefault {
+    /// A `Boolean` member.
+    Bool(bool),
+    /// A `Uint32` member.
+    U32(u32),
+}
+
+/// BFBC2 PC `WorldRenderSettings` members BFBC1's class lacks, written explicitly with the values the PC
+/// constructor (`0x013DCD30`) gives them (the same the loader would leave in them).
+pub const WRS_PC_DEFAULTS: &[(&str, WrsDefault)] = &[
+    ("MultisampleQuality", WrsDefault::U32(0)),
+    ("BilateralHalfResCompositeEnable", WrsDefault::Bool(true)),
+    ("LinearZ", WrsDefault::Bool(false)),
+    ("DrawDebugZBufferEnable", WrsDefault::Bool(false)),
+    ("DrawDebugHalfRes", WrsDefault::Bool(false)),
+    ("DrawPointLightInfo", WrsDefault::Bool(false)),
+];
+
+/// [`WRS_PC_DEFAULTS`] as default fields of [`WRS_TYPE`] instances, in the binary kinds DICE's partitions use
+/// (a boolean a `[1, value]` scalar of kind 6, a `Uint32` a numbers element of one 4-byte value).
+fn wrs_default_fields() -> impl Iterator<Item = DefaultField> {
+    WRS_PC_DEFAULTS.iter().map(|&(name, value)| {
+        let (kind, raw) = match value {
+            WrsDefault::Bool(b) => (DBX_BOOL, vec![1, u8::from(b)]),
+            WrsDefault::U32(v) => (NUMBERS, dbxvalues::i32_raw(&[v.cast_signed()])),
+        };
+        DefaultField {
+            instance_type: WRS_TYPE.into(),
+            name: name.into(),
+            kind,
+            text: String::new(),
+            raw,
+        }
+    })
+}
+
 impl DbxSchemaRules {
     /// Returns the empirical BFBC1 (Frostbite 1.0) -> BFBC2 (Frostbite 1.5) schema migration ruleset.
     #[must_use]
@@ -62,10 +128,8 @@ impl DbxSchemaRules {
         dropped_instance_types.insert("GameSharedResources.LevelReferencedAssetsData".into());
         // Empty disabled editor camera in sp_03_crossroads.dbx; class removed in Frostbite 1.5:
         dropped_instance_types.insert("GameSharedResources.CameraEntityData".into());
-        // BFBC1 Xbox 360 WorldRenderSettings overwrites Frostbite 1.5's built-in PC DX11 defaults
-        // (zeroing PostProcess / DynamicPostProcess [WorldRenderer+0x70] and HudFx targets;
-        // stock BFBC2 levels omit WorldRenderSettings completely):
-        dropped_instance_types.insert("WorldRender.WorldRenderSettings".into());
+        // `WorldRender.WorldRenderSettings` is kept and translated (RX-BC1-9): see [`WRS_BFBC1_ONLY_FIELDS`] and
+        // [`WRS_PC_DEFAULTS`].
         // Value-type struct in Frostbite 1.5 (serialized as <instance> DataContainer in BFBC1 -> crashes 0x0049EA77):
         dropped_instance_types.insert("GameSharedResources.RichPresenceContextPair".into());
 
@@ -144,14 +208,18 @@ impl DbxSchemaRules {
         ));
         dropped_fields.insert(("Audio.SoundTemplate".into(), "References".into()));
         dropped_fields.insert(("Audio.SoundNodePort".into(), "Reference".into()));
+        for name in WRS_BFBC1_ONLY_FIELDS {
+            dropped_fields.insert((WRS_TYPE.into(), (*name).into()));
+        }
 
-        let default_fields = vec![DefaultField {
+        let mut default_fields = vec![DefaultField {
             instance_type: "GameSharedResources.AreaOrderEntityData".into(),
             name: "AreaType".into(),
             kind: dbx::TEXT,
             text: "AreaMoveTo".into(),
             raw: Vec::new(),
         }];
+        default_fields.extend(wrs_default_fields());
 
         Self {
             dropped_instance_types,

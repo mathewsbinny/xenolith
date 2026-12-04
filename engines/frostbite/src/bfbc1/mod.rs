@@ -31,7 +31,8 @@ use thiserror::Error;
 use crate::dbx::DbxError;
 
 pub use self::dbx::{
-    DbxSchemaRules, DbxUpgradeReport, DefaultField, build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
+    DbxSchemaRules, DbxUpgradeReport, DefaultField, WRS_BFBC1_ONLY_FIELDS, WRS_PC_DEFAULTS, WRS_TYPE, WrsDefault,
+    build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
 };
 pub use self::dedup::{
     DedupOptions, DedupPartitionProof, deduplicate_common_entries, deduplicate_common_entries_guid_aware,
@@ -222,6 +223,127 @@ mod tests {
         let (out, report) = upgrade_dbx_bytes(&raw, &DbxSchemaRules::bfbc1_to_fb15()).unwrap();
         assert!(!report.changed());
         assert_eq!(out, raw);
+    }
+
+    fn boolean(f: &mut DbxFile, name: &str, v: bool) -> Element {
+        Element::scalar(f, "field", 6, &[("name", name)], [1, u8::from(v)])
+    }
+
+    fn uint(f: &mut DbxFile, name: &str, v: u32) -> Element {
+        Element::numbers(f, "field", &[("name", name)], 4, &v.to_be_bytes())
+    }
+
+    fn float(f: &mut DbxFile, name: &str, v: f32) -> Element {
+        Element::numbers(f, "field", &[("name", name)], 4, &v.to_be_bytes())
+    }
+
+    /// A BFBC1 minimap scene's settings and its `WorldRenderSettings` (a few of its 96 fields, with an Xbox value
+    /// that differs from the PC default each), plus a level partition's unreferenced one.
+    fn bfbc1_render_settings() -> Vec<u8> {
+        partition(|f| {
+            let wrs_kids = vec![
+                Element::numbers(
+                    f,
+                    "complex",
+                    &[("name", "ClearColor")],
+                    4,
+                    &[0.3f32, 0.3, 0.3, 0.0]
+                        .iter()
+                        .flat_map(|v| v.to_be_bytes())
+                        .collect::<Vec<_>>(),
+                ),
+                float(f, "MinScreenArea", 0.04),
+                uint(f, "ShadowmapSliceCount", 1),
+                uint(f, "MultisampleCount", 0),
+                uint(f, "GenericEntityMaxDynamicEntityCount", 2000),
+                boolean(f, "Enable", true),
+                boolean(f, "XenonFloatDepthBufferEnable", true),
+                float(f, "PointLightViewDistance", 100.0),
+                boolean(f, "DrawDebugHalfResEnvironment", false),
+                boolean(f, "DrawDebugStaticEnvmaps", false),
+                boolean(f, "ZBufferShadowTestEnable", true),
+            ];
+            let wrs = inst(f, "DBA8E502-1E34-11DD-9C21-B5724B66485C", WRS_TYPE, wrs_kids);
+            let settings_kids = vec![ref_field(f, "RenderSettings", "DBA8E502-1E34-11DD-9C21-B5724B66485C")];
+            let settings = inst(
+                f,
+                "DBA8E503-1E34-11DD-9C21-B5724B66485C",
+                "Scene.SceneSettings",
+                settings_kids,
+            );
+            let level_kids = vec![boolean(f, "FogEnable", false), uint(f, "MultisampleQuality", 4)];
+            let level = inst(f, "24B805AF-6578-4477-B3A2-E9CE0EAFFB66", WRS_TYPE, level_kids);
+            vec![settings, wrs, level]
+        })
+    }
+
+    #[test]
+    fn world_render_settings_are_translated_not_dropped() {
+        let (out, report) = upgrade_dbx_bytes(&bfbc1_render_settings(), &DbxSchemaRules::bfbc1_to_fb15()).unwrap();
+        assert_eq!(report.instances_dropped, 0);
+        assert_eq!(report.dangling_refs_cleared, 0);
+        assert_eq!(report.fields_dropped, WRS_BFBC1_ONLY_FIELDS.len());
+        // all six PC-only members on the scene's settings, five on the level's (it already holds MultisampleQuality)
+        assert_eq!(report.fields_injected, 2 * WRS_PC_DEFAULTS.len() - 1);
+
+        let parsed = dbx::parse(&out).unwrap();
+        let insts: Vec<&Element> = parsed.instances().collect();
+        assert_eq!(insts.len(), 3);
+        let settings = insts[0];
+        assert_eq!(
+            parsed.attr(parsed.child(settings, "RenderSettings").unwrap(), "ref"),
+            Some("DBA8E502-1E34-11DD-9C21-B5724B66485C")
+        );
+        let wrs = insts[1];
+        assert_eq!(parsed.attr(wrs, "type"), Some(WRS_TYPE));
+        // BFBC1's own values are kept
+        let f32s = |name: &str| crate::dbxvalues::f32s(parsed.child(wrs, name).unwrap()).unwrap();
+        let i32s = |name: &str| crate::dbxvalues::i32s(parsed.child(wrs, name).unwrap()).unwrap();
+        assert_eq!(f32s("ClearColor"), vec![0.3, 0.3, 0.3, 0.0]);
+        assert_eq!(f32s("MinScreenArea"), vec![0.04]);
+        assert_eq!(i32s("ShadowmapSliceCount"), vec![1]);
+        assert_eq!(i32s("MultisampleCount"), vec![0]);
+        assert_eq!(i32s("GenericEntityMaxDynamicEntityCount"), vec![2000]);
+        assert_eq!(parsed.child(wrs, "Enable").unwrap().raw(), &[1, 1]);
+        assert_eq!(parsed.child(wrs, "ZBufferShadowTestEnable").unwrap().raw(), &[1, 1]);
+        // the Xbox-only fields are gone
+        for name in WRS_BFBC1_ONLY_FIELDS {
+            assert!(parsed.child(wrs, name).is_none(), "{name} kept");
+        }
+        // the PC-only members carry the PC constructor's defaults, in the PC kinds
+        for &(name, value) in WRS_PC_DEFAULTS {
+            let e = parsed.child(wrs, name).unwrap();
+            match value {
+                WrsDefault::Bool(b) => {
+                    assert_eq!(e.kind, 6, "{name}");
+                    assert_eq!(e.raw(), &[1, u8::from(b)], "{name}");
+                }
+                WrsDefault::U32(v) => {
+                    assert_eq!(crate::dbxvalues::i32s(e), Some(vec![v.cast_signed()]), "{name}");
+                }
+            }
+        }
+        assert_eq!(
+            parsed.child(wrs, "BilateralHalfResCompositeEnable").unwrap().raw(),
+            &[1, 1]
+        );
+        // a value the partition already holds is never replaced by a default
+        let level = insts[2];
+        assert_eq!(
+            crate::dbxvalues::i32s(parsed.child(level, "MultisampleQuality").unwrap()),
+            Some(vec![4])
+        );
+        assert_eq!(parsed.child(level, "FogEnable").unwrap().raw(), &[1, 0]);
+    }
+
+    #[test]
+    fn world_render_settings_tables_are_disjoint_and_pc_shaped() {
+        let pc_only: BTreeSet<&str> = WRS_PC_DEFAULTS.iter().map(|(n, _)| *n).collect();
+        let xbox_only: BTreeSet<&str> = WRS_BFBC1_ONLY_FIELDS.iter().copied().collect();
+        assert_eq!(pc_only.len(), WRS_PC_DEFAULTS.len());
+        assert!(pc_only.is_disjoint(&xbox_only));
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        assert!(!rules.dropped_instance_types.contains(WRS_TYPE));
     }
 
     #[test]

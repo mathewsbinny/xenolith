@@ -625,6 +625,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let mut stock_hashes = std::collections::HashMap::new();
             let mut emit_hashes = false;
             let mut extra: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+            // RX-BF43-4 / -5: the shared bundles' meshes (their sets: which materials a draw looks up), DICE's own
+            // bundles (twins by hash or field proof), and the ruling's no-source weapons
+            let mut extra_ix: Vec<x360_frostbite_shaders::bundles::MeshIndex> = Vec::new();
+            let mut dice_ix: Vec<x360_frostbite_shaders::bundles::MeshIndex> = Vec::new();
+            let mut native_weapons = false;
             let mut files = Vec::new();
             let mut i = 1;
             while let Some(a) = args.get(i) {
@@ -640,7 +645,18 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     for (m, sha) in x360_frostbite_shaders::coverage::mesh_hashes(&arc) {
                         extra.entry(m).or_insert(sha);
                     }
+                    extra_ix.push(x360_frostbite_shaders::bundles::MeshIndex::of(&arc));
                     i += 2;
+                } else if a == "--dice" {
+                    // DICE's own PC bundle (mp_common): the meshes the level draws as DICE's copies count native
+                    let f = args.get(i + 1).ok_or("--dice needs a bundle")?;
+                    let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
+                    let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
+                    dice_ix.push(x360_frostbite_shaders::bundles::MeshIndex::of(&arc));
+                    i += 2;
+                } else if a == "--native-weapons" {
+                    native_weapons = true;
+                    i += 1;
                 } else if a == "--stock" {
                     let f = args.get(i + 1).ok_or("--stock needs a file")?;
                     let t = fs::read_to_string(f).map_err(|e| format!("read {f}: {e}"))?;
@@ -689,8 +705,29 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     }
                     continue;
                 }
+                let mut opts = x360_frostbite_shaders::coverage::Opts {
+                    native_weapons,
+                    ..Default::default()
+                };
+                if !extra_ix.is_empty() || !dice_ix.is_empty() {
+                    let mut mesh_stack = vec![x360_frostbite_shaders::bundles::MeshIndex::of(&arc)];
+                    mesh_stack.append(&mut extra_ix);
+                    let first_dice = mesh_stack.len();
+                    mesh_stack.append(&mut dice_ix);
+                    let dice: Vec<usize> = (first_dice..mesh_stack.len()).collect();
+                    for (m, _) in x360_frostbite_shaders::bundles::dice_twins(&mesh_stack, &dice) {
+                        opts.dice_twins.insert(String::from_utf8_lossy(&m).into_owned());
+                    }
+                    for ix in mesh_stack.iter().take(first_dice) {
+                        for (m, mats) in ix.drawn().into_iter().collect::<std::collections::BTreeMap<_, _>>() {
+                            opts.drawn.entry(m).or_insert(mats);
+                        }
+                    }
+                    dice_ix = mesh_stack.split_off(first_dice);
+                    extra_ix = mesh_stack.split_off(1);
+                }
                 let (own, twins, tables) =
-                    x360_frostbite_shaders::coverage::coverage_with_twins(&arc, &stock, &stock_hashes, &extra)?;
+                    x360_frostbite_shaders::coverage::coverage_opts(&arc, &stock, &stock_hashes, &extra, &opts)?;
                 outln(&format!("== {f}: own mesh sets {own} (DICE twins: {twins})"));
                 for (dx, routed, table) in tables {
                     let mut tot: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
@@ -814,7 +851,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "bf1943-level-shaders" => {
             let (Some(xbox), Some(pc), Some(out)) = (args.get(1), args.get(2), args.get(3)) else {
                 return Err(
-                    "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]".into(),
+                    "usage: xenolith bf1943-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--dice bundle] [--textures-from bundle] [--weapons] [--stock list]".into(),
                 );
             };
             // --weapons (`ww2_weapon_shaders = translated`): every WW2 hand-held weapon entry, rifle grenade and
@@ -824,6 +861,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             // is put on those twins
             let mut twins = std::collections::HashSet::new();
             let mut shared: Vec<std::path::PathBuf> = Vec::new();
+            let mut dice: Vec<std::path::PathBuf> = Vec::new();
+            let mut textures_from: Vec<std::path::PathBuf> = Vec::new();
             let mut i = 4;
             while let Some(a) = args.get(i) {
                 if a == "--stock" {
@@ -843,6 +882,26 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     i += 2;
                     continue;
                 }
+                // --dice <bundle>: a shared bundle that is DICE's own PC data (mp_common): the meshes the level
+                // draws as DICE's copies (by hash or field proof) keep DICE's shaders (RX-BF43-4)
+                if a == "--dice" {
+                    let f = std::path::PathBuf::from(args.get(i + 1).ok_or("--dice needs a bundle path")?);
+                    if !shared.contains(&f) {
+                        shared.push(f.clone());
+                    }
+                    dice.push(f);
+                    i += 2;
+                    continue;
+                }
+                // --textures-from <bundle>: a converted bundle of the user's own console data (port-fbrb's): the
+                // textures the level binds that its stack does not hold are copied from it into the level (RX-BF43-7)
+                if a == "--textures-from" {
+                    textures_from.push(std::path::PathBuf::from(
+                        args.get(i + 1).ok_or("--textures-from needs a bundle path")?,
+                    ));
+                    i += 2;
+                    continue;
+                }
                 if a != "--weapons" {
                     shared.push(std::path::PathBuf::from(a));
                 }
@@ -853,6 +912,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 Path::new(xbox),
                 Path::new(pc),
                 &shared,
+                &dice,
+                &textures_from,
                 Path::new(out),
                 weapons,
                 &twins,

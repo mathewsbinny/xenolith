@@ -178,6 +178,11 @@ pub fn run_bf1943_port(inp: &Bf1943PortInputs, log: &mut dyn FnMut(&str)) -> Res
     .collect();
 
     let twins: HashSet<Vec<u8>> = HashSet::new();
+    // DICE's own meshes the levels draw are found against DICE's mp_common (RX-BF43-4)
+    let dice: Vec<PathBuf> = [inp.pc_levels_dir.join("mp_common").join("level-00.fbrb")]
+        .into_iter()
+        .filter(|p| p.is_file())
+        .collect();
     for spec in selected {
         let xb = resolve_xbox_level_bundle(&inp.xbox_levels_dir, spec)
             .ok_or_else(|| Bf1943Error::MissingBundle(inp.xbox_levels_dir.join(spec.level).join(spec.xbox_bundle)))?;
@@ -190,7 +195,8 @@ pub fn run_bf1943_port(inp: &Bf1943PortInputs, log: &mut dyn FnMut(&str)) -> Res
             fs::create_dir_all(parent)
                 .map_err(|e| Bf1943Error::Pipeline(format!("mkdir {}: {e}", parent.display())))?;
         }
-        bundles::bf1943_level(&xb, &pc, &shared, &out, inp.weapons, &twins, log).map_err(Bf1943Error::Pipeline)?;
+        bundles::bf1943_level(&xb, &pc, &shared, &dice, &[], &out, inp.weapons, &twins, log)
+            .map_err(Bf1943Error::Pipeline)?;
         summary.levels_translated.push(spec.level.to_owned());
     }
 
