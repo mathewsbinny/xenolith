@@ -624,7 +624,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let mut stock = std::collections::HashSet::new();
             let mut stock_hashes = std::collections::HashMap::new();
             let mut emit_hashes = false;
-            let mut extra: Vec<String> = Vec::new();
+            let mut extra: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
             // RX-BF43-4 / -5: the shared bundles' meshes (their sets: which materials a draw looks up), DICE's own
             // bundles (twins by hash or field proof), and the ruling's no-source weapons
             let mut extra_ix: Vec<x360_frostbite_shaders::bundles::MeshIndex> = Vec::new();
@@ -641,7 +641,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     let f = args.get(i + 1).ok_or("--meshes-of needs a bundle")?;
                     let raw = fs::read(f).map_err(|e| format!("read {f}: {e}"))?;
                     let arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| format!("{f}: {e}"))?;
-                    extra.extend(x360_frostbite_shaders::coverage::mesh_names(&arc));
+                    // with their hashes, so a DICE twin among them is checked as the level's own (RX-TOOLS-1)
+                    for (m, sha) in x360_frostbite_shaders::coverage::mesh_hashes(&arc) {
+                        extra.entry(m).or_insert(sha);
+                    }
                     extra_ix.push(x360_frostbite_shaders::bundles::MeshIndex::of(&arc));
                     i += 2;
                 } else if a == "--dice" {
@@ -678,6 +681,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     for l in x360_frostbite_shaders::coverage::inventory(&arc)? {
                         outln(&l);
                     }
+                    // what was read, on stderr (the lines stay the TSV): unrouted UI-scene databases included
+                    let read = x360_frostbite_shaders::coverage::inventoried(&arc);
+                    let unrouted = read.iter().filter(|r| !r.2).count();
+                    eprintln!("{f}: {} databases inventoried ({unrouted} unrouted)", read.len());
                     continue;
                 }
                 if cmd == "xbox-entries" {

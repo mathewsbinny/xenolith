@@ -46,6 +46,11 @@ pub fn group(name: &str, mesh: &str, shader: &str) -> &'static str {
     {
         return "terrain";
     }
+    // a character before the name tests below (RX-TOOLS-1, AUD-BC1: Sweetwater's head meshes were filed under
+    // water by their name)
+    if m.starts_with("characters/") {
+        return "soldiers";
+    }
     if n.contains("water") || n.contains("ocean") || n.contains("caustic") {
         return "water";
     }
@@ -57,9 +62,6 @@ pub fn group(name: &str, mesh: &str, shader: &str) -> &'static str {
     }
     if n.contains("vegetation") || m.contains("tree") || n.contains("billboard") || n.contains("impostor") {
         return "vegetation";
-    }
-    if m.starts_with("characters/") {
-        return "soldiers";
     }
     if m.contains("weapons/handheld")
         || m.contains("weapons/common")
@@ -134,13 +136,17 @@ pub fn coverage_with(
     stock: &HashSet<String>,
     extra: &[String],
 ) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
-    coverage_with_twins(arc, stock, &HashMap::new(), extra)
+    let extra: BTreeMap<String, String> = extra.iter().map(|m| (m.clone(), String::new())).collect();
+    coverage_with_twins(arc, stock, &HashMap::new(), &extra)
 }
 
 /// [`coverage_with`] with SHA-1 twin verification (`CV4`): when `stock_hashes` maps a stock mesh-set name to its
 /// DICE PC SHA-1 hex digest, a mesh set in `arc` is counted as a hash-identical DICE twin (`native` in the renderer
 /// table, and included in the returned twin count) only when its bytes match `stock_hashes`. A same-named mesh whose
-/// bytes differ from stock stays in `own` so its shader status is audited.
+/// bytes differ from stock stays in `own` so its shader status is audited. `extra` ([`coverage_with`]'s shared
+/// mesh sets) maps each name to its SHA-1 ([`mesh_hashes`] of the shared bundle; empty: not known), so a shared mesh
+/// set is hash-checked as the bundle's own are (RX-TOOLS-1: `--meshes-of` never was, and BF1943's `ww2_common` DICE
+/// twins counted as 530 "missing").
 ///
 /// # Errors
 /// A database that does not read.
@@ -149,7 +155,7 @@ pub fn coverage_with_twins(
     arc: &Bundle,
     stock: &HashSet<String>,
     stock_hashes: &HashMap<String, String>,
-    extra: &[String],
+    extra: &BTreeMap<String, String>,
 ) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     coverage_opts(arc, stock, stock_hashes, extra, &Opts::default())
 }
@@ -223,23 +229,27 @@ pub fn coverage_opts(
     arc: &Bundle,
     stock: &HashSet<String>,
     stock_hashes: &HashMap<String, String>,
-    extra: &[String],
+    extra: &BTreeMap<String, String>,
     opts: &Opts,
 ) -> Result<(usize, usize, Vec<(u32, usize, Table)>), String> {
     let mut own: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut native_twins: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut twins = 0usize;
-    let arc_hashes = if stock_hashes.is_empty() {
+    let mut arc_hashes = if stock_hashes.is_empty() {
         BTreeMap::new()
     } else {
         mesh_hashes(arc)
     };
+    // the bundle's own bytes decide a name it holds too
+    for (m, sha) in extra.iter().filter(|(_, sha)| !sha.is_empty()) {
+        arc_hashes.entry(m.clone()).or_insert_with(|| sha.clone());
+    }
     let mine: Vec<String> = arc
         .entries
         .iter()
         .filter(|e| is_mesh_set(e))
         .map(|e| strip_res(&e.name))
-        .chain(extra.iter().cloned())
+        .chain(extra.keys().cloned())
         .collect::<std::collections::BTreeSet<String>>()
         .into_iter()
         .collect();
@@ -394,57 +404,76 @@ pub fn mesh_hashes(arc: &Bundle) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// `shader-inventory`: every entry of every PC database the bundle's `shaders.dbx` routes that is not fully ours
-/// (some program DICE-compiled), one tab-separated line each: API, status (`donor` / `mixed`), collection, entry,
-/// its mesh (`-` for none). Every shaded thing counts, not only meshes: terrain, water, sky, decals.
-///
-/// # Errors
-/// A database that does not read.
-pub fn inventory(arc: &Bundle) -> Result<Vec<String>, String> {
+/// The PC databases [`inventory`] reads, in its order: (renderer, entry index in the bundle, routed). A database is
+/// read for the renderer a `shaders.dbx` of the bundle routes it to; one no route names at all (a UI scene's: the
+/// Gunrack's, the 3D minimap's) for its type's renderer, as unrouted (RX-TOOLS-1: such databases were skipped).
+#[must_use]
+pub fn inventoried(arc: &Bundle) -> Vec<(u32, usize, bool)> {
     let routes = routes(arc);
     let mut out = Vec::new();
     for dx in [9u32, 10, 11] {
         let want = format!("ShaderRenderPath_Dx{dx}");
         let ext = format!("Dx{dx}ShaderDatabase");
-        for e in arc
-            .entries
-            .iter()
-            .filter(|e| e.type_name == ext && !is_big_endian(&e.data))
-        {
-            let coll = strip_res(&e.name);
-            if !routes.iter().any(|(n, p)| *p == want && *n == coll) {
+        for (k, e) in arc.entries.iter().enumerate() {
+            if e.type_name != ext || is_big_endian(&e.data) {
                 continue;
             }
-            let db = shaderdb::parse(&e.data, if dx == 9 { 9 } else { 10 }, false)
-                .map_err(|x| format!("{}: {x}", e.name))?;
-            let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
-            let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
-            let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
-            let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
-            for en in &db.entries {
-                let (mut d, mut o) = (0, 0);
-                for &i in groups.get(en.guid).copied().unwrap_or_default() {
-                    if let Ok([v, f, _, _]) = shaderdb::merge::program_refs(&db, usize::from(i)) {
-                        for is in [cv.get(v).copied().unwrap_or(false), cp.get(f).copied().unwrap_or(false)] {
-                            if is {
-                                d += 1;
-                            } else {
-                                o += 1;
-                            }
+            let coll = strip_res(&e.name);
+            let unrouted = !routes.iter().any(|(n, _)| *n == coll);
+            if unrouted || routes.iter().any(|(n, p)| *p == want && *n == coll) {
+                out.push((dx, k, !unrouted));
+            }
+        }
+    }
+    out
+}
+
+/// `shader-inventory`: every entry of every PC database of the bundle ([`inventoried`]) that is not fully ours
+/// (some program DICE-compiled), one tab-separated line each: API, status (`donor` / `mixed`), collection (an
+/// unrouted database's marked ` (unrouted)`), entry, its mesh (`-` for none). Every shaded thing counts, not only
+/// meshes: terrain, water, sky, decals.
+///
+/// # Errors
+/// A database that does not read.
+pub fn inventory(arc: &Bundle) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (dx, k, routed) in inventoried(arc) {
+        let Some(e) = arc.entries.get(k) else { continue };
+        let coll = strip_res(&e.name);
+        let label = if routed {
+            coll.clone()
+        } else {
+            format!("{coll} (unrouted)")
+        };
+        let db =
+            shaderdb::parse(&e.data, if dx == 9 { 9 } else { 10 }, false).map_err(|x| format!("{}: {x}", e.name))?;
+        let dice = |code: &[u8]| crate::compiler_of(code).as_deref() == Some(crate::DICE_COMPILER);
+        let cv: Vec<bool> = db.vs.iter().map(|s| dice(s.code)).collect();
+        let cp: Vec<bool> = db.ps.iter().map(|s| dice(s.code)).collect();
+        let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+        for en in &db.entries {
+            let (mut d, mut o) = (0, 0);
+            for &i in groups.get(en.guid).copied().unwrap_or_default() {
+                if let Ok([v, f, _, _]) = shaderdb::merge::program_refs(&db, usize::from(i)) {
+                    for is in [cv.get(v).copied().unwrap_or(false), cp.get(f).copied().unwrap_or(false)] {
+                        if is {
+                            d += 1;
+                        } else {
+                            o += 1;
                         }
                     }
                 }
-                if d == 0 {
-                    continue;
-                }
-                let mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
-                out.push(format!(
-                    "Dx{dx}\t{}\t{coll}\t{}\t{}",
-                    if o == 0 { "donor" } else { "mixed" },
-                    String::from_utf8_lossy(&en.name),
-                    if mesh.is_empty() { "-".to_owned() } else { mesh }
-                ));
             }
+            if d == 0 {
+                continue;
+            }
+            let mesh = String::from_utf8_lossy(&entry_mesh(&en.name)).into_owned();
+            out.push(format!(
+                "Dx{dx}\t{}\t{label}\t{}\t{}",
+                if o == 0 { "donor" } else { "mixed" },
+                String::from_utf8_lossy(&en.name),
+                if mesh.is_empty() { "-".to_owned() } else { mesh }
+            ));
         }
     }
     Ok(out)
@@ -607,8 +636,9 @@ pub fn entry_constants(arc: &Bundle, dx: u32, part: &str) -> Result<Vec<String>,
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "the tests' own fixtures")]
 mod tests {
-    use super::{coverage_with_twins, group, mesh_hashes, no_xbox_source};
-    use std::collections::{HashMap, HashSet};
+    use super::{coverage_with_twins, group, inventoried, inventory, mesh_hashes, no_xbox_source};
+    use crate::shaderdb::{self, Named, Shader, ShaderDb};
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use x360_frostbite::fbrb::{Bundle, BundleEntry};
 
     #[test]
@@ -654,6 +684,19 @@ mod tests {
         );
         assert_eq!(group("Characters/US/A_Mesh/S", "characters/us/a_mesh", ""), "soldiers");
         assert_eq!(group("Terrains/A/PatchMaskShaders/B", "terrains/a", ""), "terrain");
+        // RX-TOOLS-1: a character's name is not its group (Sweetwater's heads are soldiers, not water)
+        assert_eq!(
+            group(
+                "Characters/US/Sweetwater/Sweetwater_Head_Mesh/Skin",
+                "characters/us/sweetwater/sweetwater_head_mesh",
+                "/Skin"
+            ),
+            "soldiers"
+        );
+        assert_eq!(
+            group("Objects/Water/Ocean_Mesh/W", "objects/water/ocean_mesh", "/W"),
+            "water"
+        );
     }
 
     #[test]
@@ -676,11 +719,92 @@ mod tests {
                 b"ported-barrel".to_vec(),
             ),
         ]);
-        let (own, twins, tables) = coverage_with_twins(&mod_arc, &HashSet::new(), &stock_hashes, &[]).unwrap();
+        let (own, twins, tables) =
+            coverage_with_twins(&mod_arc, &HashSet::new(), &stock_hashes, &BTreeMap::new()).unwrap();
         assert_eq!(twins, 1, "only hash-identical Crate_Mesh is a DICE twin");
         assert_eq!(own, 1, "modified Barrel_Mesh remains in own for audit");
         let dx9 = &tables[0].2;
         assert_eq!(dx9["objects/architecture"].get("native"), Some(&1));
         assert_eq!(dx9["objects/architecture"].get("console-only"), Some(&1));
+    }
+
+    /// RX-TOOLS-1 (AUD-BF43's 530 "missing"): the shared bundle's mesh sets (`--meshes-of`) are hash-checked as the
+    /// bundle's own: a hash-identical DICE twin is native, a changed one stays own (here: no database, console-only).
+    #[test]
+    fn shared_mesh_sets_are_hash_checked() {
+        let stock = Bundle::new(vec![
+            BundleEntry::new("Objects/A/Twin_Mesh.res", "RigidMeshSet", b"dice".to_vec()),
+            BundleEntry::new("Objects/A/Changed_Mesh.res", "RigidMeshSet", b"dice".to_vec()),
+        ]);
+        let stock_hashes: HashMap<String, String> = mesh_hashes(&stock).into_iter().collect();
+        let shared = Bundle::new(vec![
+            BundleEntry::new("Objects/A/Twin_Mesh.res", "RigidMeshSet", b"dice".to_vec()),
+            BundleEntry::new("Objects/A/Changed_Mesh.res", "RigidMeshSet", b"ours".to_vec()),
+            BundleEntry::new("Objects/A/New_Mesh.res", "RigidMeshSet", b"new".to_vec()),
+        ]);
+        let extra = mesh_hashes(&shared);
+        let level = Bundle::new(vec![]);
+        let (own, twins, tables) = coverage_with_twins(&level, &HashSet::new(), &stock_hashes, &extra).unwrap();
+        assert_eq!((own, twins), (2, 1), "Twin is DICE's; Changed and New are own");
+        let dx11 = &tables[2].2;
+        assert_eq!(dx11["objects/architecture"].get("native"), Some(&1));
+        assert_eq!(dx11["objects/architecture"].get("console-only"), Some(&2));
+        // names alone (no hash known) are own, as before
+        let names: BTreeMap<String, String> = extra.keys().map(|k| (k.clone(), String::new())).collect();
+        let (own, twins, _) = coverage_with_twins(&level, &HashSet::new(), &stock_hashes, &names).unwrap();
+        assert_eq!((own, twins), (3, 0));
+    }
+
+    /// RX-TOOLS-1 (AUD-BC1): a database no `shaders.dbx` routes (the Gunrack's, the 3D minimap's) is inventoried by
+    /// its type's renderer, marked unrouted, instead of skipped.
+    #[test]
+    fn unrouted_scene_databases_are_inventoried() {
+        let code = b"DXBC....Microsoft (R) HLSL Shader Compiler 9.27.952.3022 end".to_vec();
+        let mut program = vec![0u8; shaderdb::PROGRAM_SIZE];
+        program[0x20..0x24].copy_from_slice(&0u32.to_le_bytes());
+        let key = vec![0u8; shaderdb::KEY_SIZE];
+        let shader = Shader {
+            guid: &[3; 16],
+            code: &code,
+            param: 0,
+            binding: 0,
+            regs: 0,
+            tail: &[],
+        };
+        let db = ShaderDb {
+            version: 120,
+            // one empty parameter block, binding table and register table for the shaders to name
+            params: vec![&[4, 0, 0, 0]],
+            bindings: vec![&[0; 4]],
+            regs: vec![&[0; 4]],
+            // a Dx10 / 11 vertex input: no signature bytes, no elements, no names
+            vs: vec![Shader {
+                tail: &[0; 12],
+                ..shader.clone()
+            }],
+            ps: vec![shader],
+            programs: vec![&program],
+            keys: vec![&key],
+            entries: vec![Named {
+                name: b"UI/Gunrack/M16_Mesh/Shaders/Metal".as_slice().into(),
+                guid: &[5; 16],
+            }],
+            groups: vec![(&[5; 16], vec![0])],
+            ..ShaderDb::default()
+        };
+        let arc = Bundle::new(vec![BundleEntry::new(
+            "UI/Gunrack/Shaders/Dx11_Single.res",
+            "Dx11ShaderDatabase",
+            shaderdb::write(&db),
+        )]);
+        assert_eq!(inventoried(&arc), vec![(11, 0, false)]);
+        let lines = inventory(&arc).unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with(
+                "Dx11\tdonor\tui/gunrack/shaders/dx11_single (unrouted)\tUI/Gunrack/M16_Mesh/Shaders/Metal\t"
+            ),
+            "{lines:?}"
+        );
     }
 }
