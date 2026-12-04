@@ -214,7 +214,7 @@ fn build_one(
 #[must_use]
 pub fn describe(dx: u32, s: &Summary) -> String {
     format!(
-        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | systems {}/{} | matched {}/{} | weapons {}/{} | cloned {} | parts {} | layouts made {} | donor sampler states {}",
+        "Dx{dx}: {} entries, {} programs | objects {}/{} | strips {}/{} | patches {}/{} | systems {}/{} | matched {}/{} | weapons {}/{} | cloned {} | system clones {} | parts {} | layouts made {} | donor sampler states {}",
         s.entries,
         s.programs,
         s.objects.translated,
@@ -230,6 +230,7 @@ pub fn describe(dx: u32, s: &Summary) -> String {
         s.weapons.translated,
         s.weapons.planned,
         s.cloned,
+        s.system_clones.len(),
         s.parts,
         s.layouts_made,
         s.objects.donor_samplers + s.strips.donor_samplers + s.patches.donor_samplers + s.systems.donor_samplers,
@@ -293,6 +294,12 @@ pub fn failures(s: &Summary) -> Vec<String> {
         for (e, why) in &r.failed {
             v.push(format!("{what} kept on donor: {e}: {}", one_line(why)));
         }
+    }
+    for (e, t) in &s.system_clones {
+        v.push(format!("system cloned from {t}: {e}"));
+    }
+    for e in &s.system_unmatched {
+        v.push(format!("system missing (no DICE entry drawn the same way): {e}"));
     }
     v
 }
