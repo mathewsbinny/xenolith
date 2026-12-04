@@ -368,7 +368,23 @@ type Pools = Vec<((u8, u8, u8), std::collections::VecDeque<usize>)>;
 /// [`Fatal::Short`]: a record is too short.
 pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
     let Some(bf) = bf else { return Ok(None) };
-    let (ec, ep) = (els(bf)?, els(pc)?);
+    Ok(pair_elements(&els(bf)?, &els(pc)?))
+}
+
+/// [`element_map`] over the two layouts' stream-0 elements only: a meshless engine entry's PC layout whose other
+/// streams are laid out in other formats than its Xbox twin's (BFBC2's `EmitterVTex` layout `d22a4c06`: stream 2
+/// SHORT2N where BFBC1's Xbox emitter layout and DICE's `Emitter` layout `c3c79a3c` have one FLOAT1). The other
+/// streams' fetches are wired by (stream, offset, usage) in the plan, not through this map.
+///
+/// # Errors
+/// [`Fatal::Short`]: a record is too short.
+pub fn element_map_stream0(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
+    let Some(bf) = bf else { return Ok(None) };
+    let s0 = |r: &[u8]| -> Res<Vec<Element>> { Ok(els(r)?.into_iter().filter(|e| e.3 == 0).collect()) };
+    Ok(pair_elements(&s0(bf)?, &s0(pc)?))
+}
+
+fn pair_elements(ec: &[Element], ep: &[Element]) -> Option<ElementMap> {
     let mut pools: Pools = Vec::new();
     let pool_of = |pools: &mut Pools| {
         for (i, &(f, u, _, s)) in ec.iter().enumerate() {
@@ -382,7 +398,7 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
     pool_of(&mut pools);
     let mut order: Vec<Option<usize>> = Vec::with_capacity(ep.len());
     let mut paired = true;
-    for &(f, u, _, s) in &ep {
+    for &(f, u, _, s) in ep {
         let Some(i) = pools
             .iter_mut()
             .find(|(x, _)| *x == (f, u, s))
@@ -406,11 +422,11 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
             })
             .collect();
         if pools.iter().any(|(_, v)| !v.is_empty()) {
-            return Ok(None);
+            return None;
         }
     }
     let mut out = ElementMap::new();
-    for (i, e) in order.into_iter().zip(&ep) {
+    for (i, e) in order.into_iter().zip(ep) {
         if let Some(i) = i
             && e.3 == 0
             && ec[i].3 == 0
@@ -418,7 +434,7 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
             out.insert(ec[i].2, *e);
         }
     }
-    Ok(Some(out))
+    Some(out)
 }
 
 /// A BF1943 vertex re-laid in DICE's layout (the third-person weapons OPFOR's port wrote in DICE's skinned layout:
@@ -1263,6 +1279,13 @@ impl Planner<'_, '_, '_, '_> {
                 let pb = part_bf.get(&lg).cloned();
                 match self.element_map(pb.as_deref(), pc)? {
                     Err(f) => fail!(out, f),
+                    // a meshless entry's PC layout whose other streams differ in format from its Xbox twin's (the
+                    // emitters' EmitterVTex layout, stream 2 SHORT2N for the Xbox FLOAT1: RX-BC1-3): stream 0 paired
+                    // by kind, the other streams wired by (stream, offset, usage) below. Before, the whole map failed,
+                    // the program read stream 0 only and lost every candidate, so DICE's VTex programs stayed.
+                    Ok(None) if meshless && let Some(m) = element_map_stream0(pb.as_deref(), pc)? => {
+                        (Some(pcel), Some(m), None)
+                    }
                     // BF1943's vertex re-laid in DICE's layout (RX-BF43-5: the third-person weapons): by usage, the
                     // binormal made as DICE's programs make it
                     Ok(None) if let Some(r) = pb.as_deref().map(|b| relaid_map(b, pc)).transpose()?.flatten() => {
@@ -2373,6 +2396,26 @@ mod tests {
         let pc3 = layout(&[(3, 1, 0, 0), (7, 9, 12, 0)], 20);
         assert_eq!(element_map(Some(&bf), &pc3).unwrap(), None);
         assert_eq!(element_map(None, &pc).unwrap(), None);
+    }
+
+    #[test]
+    fn the_emitter_vtex_layout_pairs_on_stream_0() {
+        // BFBC1's Xbox emitter layout (= DICE's `Emitter` c3c79a3c): 8 half4 on stream 0, float4 on 1, FLOAT1 on 2
+        let mut s0: Vec<Element> = (0..8).map(|i| (8, 0, 8 * i, 0)).collect();
+        s0.push((4, 0, 0, 1));
+        let mut xbox = s0.clone();
+        xbox.push((1, 0, 0, 2));
+        // DICE's `EmitterVTex` layout d22a4c06: the same but stream 2 SHORT2N
+        let mut vtex = s0;
+        vtex.push((19, 0, 0, 2));
+        let (xbox, vtex) = (layout(&xbox, 64), layout(&vtex, 64));
+        // the whole-layout pairing leaves the Xbox FLOAT1 without a place (the RX-BC1-3 root cause) ...
+        assert_eq!(element_map(Some(&xbox), &vtex).unwrap(), None);
+        // ... stream 0 alone pairs every element at its own offset
+        let m = element_map_stream0(Some(&xbox), &vtex).unwrap().unwrap();
+        assert_eq!(m.len(), 8);
+        assert!((0..8u8).all(|i| m[&(8 * i)] == (8, 0, 8 * i, 0)));
+        assert_eq!(element_map_stream0(None, &vtex).unwrap(), None);
     }
 
     #[test]
