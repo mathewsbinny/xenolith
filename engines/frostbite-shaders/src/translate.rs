@@ -208,14 +208,23 @@ type NamedMaps = (
 );
 
 /// The engine-named block constants of a program's blocks (`ENGINE_NAMED`; with `all`, a meshless engine entry's:
-/// every block constant, the engine's draw-time parameters such as an emitter's `g_*` ones).
-fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2], all: bool) -> NamedMaps {
+/// every block constant, the engine's draw-time parameters such as an emitter's `g_*` ones). `contract`: further
+/// names the PC engine writes by name for this entry (`engine_contract`), counted like `ENGINE_NAMED_SYSTEMS`: only
+/// where BF1943's block leaves the constant at 0.
+fn named_maps(
+    w: &ShaderDb<'_>,
+    vs_blocks: [usize; 2],
+    ps_blocks: [usize; 2],
+    all: bool,
+    contract: &HashSet<String>,
+) -> NamedMaps {
     let (mut nv, mut np, mut info) = (HashMap::new(), HashMap::new(), BTreeMap::new());
     for (blocks, named) in [(vs_blocks, &mut nv), (ps_blocks, &mut np)] {
         for b in blocks {
             for c in block_constants(w.params.get(b).copied().unwrap_or_default(), true) {
                 let n = latin(c.name);
-                let system = pc::ENGINE_NAMED_SYSTEMS.contains(&n.as_str()) && c.values.iter().all(|&v| v == 0.0);
+                let system = (pc::ENGINE_NAMED_SYSTEMS.contains(&n.as_str()) || contract.contains(&n))
+                    && c.values.iter().all(|&v| v == 0.0);
                 if all || pc::ENGINE_NAMED.contains(&n.as_str()) || system {
                     named.entry(i64::from(c.register)).or_insert_with(|| n.clone());
                     info.entry(n).or_insert((c.components, c.values));
@@ -224,6 +233,36 @@ fn named_maps(w: &ShaderDb<'_>, vs_blocks: [usize; 2], ps_blocks: [usize; 2], al
         }
     }
     (nv, np, info)
+}
+
+/// The engine contract of a BF1943 system entry under `Job::strict` (RX-BF43-2): the block constants BFBC2's PC
+/// engine writes by name for it. Evidence of two kinds: DICE's own PC programs of the same entry (the templates the
+/// plan put BF1943's programs on) name them in their blocks at 0 - the emitters' `g_*` (registered by 0x00BBA3A0),
+/// the ocean's, the half-res sky's - and the weather renderer's parameter table (`ENGINE_NAMED_WEATHER`) for the sky
+/// surface entries, whose volumetric-cloud constants no DICE PC program reads.
+fn engine_contract(db: &ShaderDb<'_>, entry: &[u8], programs: &[plan::Program]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for p in programs {
+        let Ok([v, f, b1, b2]) = refs(db, p.template) else {
+            continue;
+        };
+        let own = [
+            db.vs.get(v).map(|s| s.param as usize),
+            db.ps.get(f).map(|s| s.param as usize),
+        ];
+        for b in own.into_iter().flatten().chain([b1, b2]) {
+            // DICE's placeholders (left at 0 for the engine to fill); a constant DICE gives a value is material data
+            for c in block_constants(db.params.get(b).copied().unwrap_or_default(), false) {
+                if c.values.iter().all(|&x| x == 0.0) {
+                    out.insert(latin(c.name));
+                }
+            }
+        }
+    }
+    if entry.starts_with(b"Systems/Weather/Shaders/Surface/") {
+        out.extend(pc::ENGINE_NAMED_WEATHER.iter().map(|s| (*s).to_owned()));
+    }
+    out
 }
 
 fn engine_textures(w: &ShaderDb<'_>, b: usize) -> Vec<(String, u16)> {
@@ -731,9 +770,30 @@ fn compile(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
     got
 }
 
+/// SM3's guarded reciprocals (`hlsl::sm3_helpers`) with the divisor itself kept off 0: fxc evaluates both arms of
+/// the select, so `1.0 / a` of a constant-folded 0 still makes an infinite literal (X4579; BF1943's emitter vertex
+/// shaders, RX-BF43-2). The value is the same (the guarded arm is only taken for a non-zero `a`).
+fn sm3_guard_divisors(src: &str) -> Option<String> {
+    let out = src
+        .replace(
+            "(a == 0.0 ? 3.402823466e+38 : 1.0 / a)",
+            "(a == 0.0 ? 3.402823466e+38 : 1.0 / (a == 0.0 ? 1.0 : a))",
+        )
+        .replace(
+            "(a == 0.0 ? 3.402823466e+38 : rsqrt(a))",
+            "(a == 0.0 ? 3.402823466e+38 : rsqrt(a == 0.0 ? 1.0 : a))",
+        );
+    (out != src).then_some(out)
+}
+
 fn compile_once(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
     match d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3) {
         Ok(c) => Ok(c),
+        // only a shader that fails this way is compiled from the guarded form: every other keeps its bytes
+        Err(e) if dx9 && e.0.contains("X4579") => match sm3_guard_divisors(src) {
+            Some(g) => compile_once(&g, profile, dx9),
+            None => Err(format!("CompileError: {e}")),
+        },
         Err(e) if dx9 && e.0.contains("X4505") => {
             // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
             // SC1b-1 / SC1b-2 / SCR8b: then the lower optimisation levels, which schedule fetches less eagerly
@@ -1053,8 +1113,13 @@ pub fn translate_db<'a>(
     for (ei, e) in todo.iter().enumerate() {
         let mut list = Vec::new();
         let mut err: Option<String> = None;
+        let contract = if job.strict {
+            engine_contract(db, &e.name, &e.programs)
+        } else {
+            HashSet::new()
+        };
         for p in &e.programs {
-            match plan_program(w, db, dx, p, tex, &trees, &cutout_cache, job.strict) {
+            match plan_program(w, db, dx, p, tex, &trees, &cutout_cache, (job.strict, &contract)) {
                 Ok((mut work, named, etex, vs_engine, mut mk)) => {
                     work.strict = job.strict || p.meshless;
                     let k = work_key(&work, &mk) + if work.strict { "|strict" } else { "" };
@@ -1213,7 +1278,7 @@ fn plan_program<'p>(
     tex: &dyn Textures,
     trees: &HashMap<(bool, usize), Result<xenos::Shader, String>>,
     cutout_cache: &std::cell::RefCell<HashMap<usize, bool>>,
-    strict: bool,
+    (strict, contract): (bool, &HashSet<String>),
 ) -> Res<(
     Work,
     BTreeMap<String, (u8, [f32; 4])>,
@@ -1291,6 +1356,7 @@ fn plan_program<'p>(
         [wvs.param as usize, bb1],
         [wps.param as usize, bb2],
         p.meshless && !strict,
+        contract,
     );
     let engine: BTreeSet<String> = engine_textures(w, bb2)
         .into_iter()
@@ -1707,7 +1773,7 @@ pub fn translate_dx9_patches<'a>(
             let _ = samp_map;
             let wvs = w.vs.get(bvs).map_or(0, |s| s.param as usize);
             let wps = w.ps.get(bps).map_or(0, |s| s.param as usize);
-            let (named_vs, named_ps, named_info) = named_maps(w, [wvs, bb1], [wps, bb2], false);
+            let (named_vs, named_ps, named_info) = named_maps(w, [wvs, bb1], [wps, bb2], false, &HashSet::new());
             let engine: BTreeSet<String> = engine_textures(w, bb2)
                 .into_iter()
                 .map(|(n, _)| n)
@@ -2068,5 +2134,66 @@ mod tests {
         assert!(!per_instance(false, 1, &rates));
         assert!(per_instance(false, 2, &rates));
         assert!(!per_instance(true, 2, &rates));
+    }
+
+    /// An Xbox (big-endian) parameter block of named constants `(name, register, values)`.
+    fn xbox_block(consts: &[(&str, u8, [f32; 4])]) -> &'static [u8] {
+        let mut b = vec![0u8; 0x20];
+        for (n, reg, vals) in consts {
+            let mut rec = n.as_bytes().to_vec();
+            rec.resize(0x24, 0);
+            rec.extend([*reg, 4, 0, 0]);
+            for v in vals {
+                rec.extend(v.to_be_bytes());
+            }
+            b.extend(rec);
+        }
+        let size = u32::try_from(b.len()).unwrap_or_default();
+        let end = 0x20 + 0x38 * u32::try_from(consts.len()).unwrap_or_default();
+        b[..4].copy_from_slice(&size.to_be_bytes());
+        b[12..16].copy_from_slice(&0x20u32.to_be_bytes());
+        b[16..20].copy_from_slice(&end.to_be_bytes());
+        b[0x1c] = u8::try_from(consts.len()).unwrap_or_default();
+        Box::leak(b.into_boxed_slice())
+    }
+
+    /// RX-BF43-2: under the strict system check, a BF1943 block constant left at 0 counts as engine-written when the
+    /// entry's contract names it; one BF1943 gives a value, or the contract does not name, does not.
+    #[test]
+    fn rx_bf43_2_contract_names_are_engine_written_at_zero() {
+        let blk = xbox_block(&[
+            ("g_alphaLevels", 10, [0.0; 4]),
+            ("g_material", 11, [0.0; 4]),
+            ("g_valued", 12, [1.0, 0.0, 0.0, 0.0]),
+            ("fadeParams", 13, [0.0; 4]),
+        ]);
+        assert_eq!(block_constants(blk, true).len(), 4);
+        let w = ShaderDb {
+            params: vec![blk],
+            ..ShaderDb::default()
+        };
+        let contract: HashSet<String> = ["g_alphaLevels", "g_valued"].iter().map(|s| (*s).to_owned()).collect();
+        let (vs, ps, info) = named_maps(&w, [0, 9], [9, 9], false, &contract);
+        assert_eq!(vs.get(&10).map(String::as_str), Some("g_alphaLevels"));
+        assert_eq!(vs.get(&13).map(String::as_str), Some("fadeParams"));
+        assert!(!vs.contains_key(&11) && !vs.contains_key(&12));
+        assert!(ps.is_empty());
+        assert!(info.contains_key("g_alphaLevels"));
+        let (vs, ..) = named_maps(&w, [0, 9], [9, 9], false, &HashSet::new());
+        assert!(!vs.contains_key(&10));
+        // the weather renderer's table counts for the sky surface entries only
+        let db = ShaderDb::default();
+        let sky = engine_contract(&db, b"Systems/Weather/Shaders/Surface/EnvironmentMain", &[]);
+        assert!(sky.contains("g_alphaLevels") && sky.contains("g_zFadeParams"));
+        assert!(engine_contract(&db, b"Systems/Emitter/Shaders/Simple", &[]).is_empty());
+    }
+
+    /// RX-BF43-2: the X4579 retry rewrites both SM3 reciprocal helpers, and only once.
+    #[test]
+    fn rx_bf43_2_sm3_divisors_are_guarded_once() {
+        let h = hlsl::sm3_helpers();
+        let g = sm3_guard_divisors(&h).unwrap_or_default();
+        assert!(g.contains("1.0 / (a == 0.0 ? 1.0 : a)") && g.contains("rsqrt(a == 0.0 ? 1.0 : a)"));
+        assert!(sm3_guard_divisors(&g).is_none());
     }
 }

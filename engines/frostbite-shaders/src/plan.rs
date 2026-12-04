@@ -421,6 +421,53 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
     Ok(Some(out))
 }
 
+/// The other-stream elements `(stream, offset)` as `STREAM_KEY * stream + offset` that a console layout body and a PC
+/// layout both hold at the same place and usage in formats that do not pair (RX-BF43-2): the emitters'
+/// `EmitterShaderFragmentVTex` layout holds a half2 (`R16G16_SNORM`) at stream 2 where the `ShaderFragment` layout
+/// and BF1943's console layout hold the particle's vertex-shadow float (`R32_FLOAT`). DICE's own programs on that
+/// layout read no such input (their key light's shadow term is absent: the vertex-shadow factor taken as 0), so
+/// the console program reads 0 there too.
+///
+/// # Errors
+/// [`Fatal::Short`]: a record too short.
+pub fn format_differs(x: &[u8], pc: &[u8]) -> Res<HashSet<u32>> {
+    let pe = els(pc)?;
+    Ok(els(x)?
+        .into_iter()
+        .filter(|e| e.3 != 0)
+        .filter(|e| {
+            pe.iter()
+                .any(|p| p.3 == e.3 && p.2 == e.2 && p.1 == e.1 && p.0 != pc_format(e.0))
+        })
+        .map(|e| STREAM_KEY * u32::from(e.3) + u32::from(e.2))
+        .collect())
+}
+
+/// A layout record without the other-stream elements `drop` names (`STREAM_KEY * stream + offset`): the element
+/// count (byte 64) lowered, the elements after a dropped one moved up, zeros behind.
+#[must_use]
+pub fn without_elements(rec: &[u8], drop: &HashSet<u32>) -> Vec<u8> {
+    let Some((es, _)) = elements(rec) else {
+        return rec.to_vec();
+    };
+    let keep: Vec<Element> = es
+        .iter()
+        .copied()
+        .filter(|e| e.3 == 0 || !drop.contains(&(STREAM_KEY * u32::from(e.3) + u32::from(e.2))))
+        .collect();
+    let mut out = rec.to_vec();
+    for i in 0..es.len() {
+        let v = keep.get(i).map_or([0; 4], |e| [e.0, e.1, e.2, e.3]);
+        if let Some(d) = out.get_mut(4 * i..4 * i + 4) {
+            d.copy_from_slice(&v);
+        }
+    }
+    if let (Some(c), Ok(n)) = (out.get_mut(64), u8::try_from(keep.len())) {
+        *c = n;
+    }
+    out
+}
+
 /// A BF1943 vertex re-laid in DICE's layout (the third-person weapons OPFOR's port wrote in DICE's skinned layout:
 /// half3 position with the binormal sign as its w, usage 7, no binormal): what [`element_map`] cannot pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1253,6 +1300,8 @@ impl Planner<'_, '_, '_, '_> {
         let mut sorted_l = part_l.clone();
         sorted_l.sort();
         for (lg, inst) in sorted_l {
+            // a meshless entry's other-stream elements the PC layout holds in another format (RX-BF43-2): read as 0
+            let mut zeroed: HashSet<u32> = HashSet::new();
             let (pcel, at_offset, relaid) = if patch {
                 (None, None, None)
             } else {
@@ -1260,7 +1309,14 @@ impl Planner<'_, '_, '_, '_> {
                     fail!(out, Fail::KeyBytes(lg.clone()))
                 };
                 let pcel = vertex_elements(pc)?;
-                let pb = part_bf.get(&lg).cloned();
+                let mut pb = part_bf.get(&lg).cloned();
+                if meshless && let Some(r) = pb.as_deref() {
+                    let z = format_differs(r, pc)?;
+                    if !z.is_empty() {
+                        pb = Some(without_elements(r, &z));
+                        zeroed = z;
+                    }
+                }
                 match self.element_map(pb.as_deref(), pc)? {
                     Err(f) => fail!(out, f),
                     // BF1943's vertex re-laid in DICE's layout (RX-BF43-5: the third-person weapons): by usage, the
@@ -1361,6 +1417,11 @@ impl Planner<'_, '_, '_, '_> {
                         // the Xbox element read at (stream, offset) -> its usage, for a PC stream laid out in another
                         // format (DICE's float instance rows at 0 / 16 / 32 for the Xbox's halves at 0 / 8 / 16)
                         let x_usage: HashMap<u32, u8> = match part_bf.get(&lg) {
+                            Some(r) if !zeroed.is_empty() => els(&without_elements(r, &zeroed))?
+                                .into_iter()
+                                .filter(|e| e.3 != 0)
+                                .map(|e| (STREAM_KEY * u32::from(e.3) + u32::from(e.2), e.1))
+                                .collect(),
                             Some(r) => els(r)?
                                 .into_iter()
                                 .filter(|e| e.3 != 0)
@@ -1369,6 +1430,9 @@ impl Planner<'_, '_, '_, '_> {
                             None => HashMap::new(),
                         };
                         let pc_el = |bo: u32| -> Option<Element> {
+                            if zeroed.contains(&bo) {
+                                return None;
+                            }
                             if bo >= STREAM_KEY {
                                 // by usage within the stream (the same offset first), else by offset
                                 match x_usage.get(&bo) {
@@ -1393,7 +1457,7 @@ impl Planner<'_, '_, '_, '_> {
                                 let st = bo / STREAM_KEY;
                                 if bo >= STREAM_KEY
                                     && ins.contains(&ui)
-                                    && !other.values().any(|e| u32::from(e.3) == st)
+                                    && (zeroed.contains(&bo) || !other.values().any(|e| u32::from(e.3) == st))
                                 {
                                     absent += 1;
                                 }
@@ -2231,6 +2295,25 @@ mod tests {
         r[64] = u8::try_from(els.len()).unwrap();
         r[69] = stride;
         r
+    }
+
+    /// RX-BF43-2: the emitter's VTex layout holds a half2 at stream 2 where BF1943's layout holds a float: that
+    /// element is dropped from the console body (read as 0), the rest then pairs.
+    #[test]
+    fn rx_bf43_2_other_format_stream_elements_are_zeroed() {
+        let x = layout(&[(8, 0, 0, 0), (8, 0, 8, 0), (4, 0, 0, 1), (1, 0, 0, 2)], 16);
+        let vtex = layout(&[(8, 0, 0, 0), (8, 0, 8, 0), (4, 0, 0, 1), (0x13, 0, 0, 2)], 16);
+        assert_eq!(element_map(Some(&x), &vtex).unwrap(), None);
+        let z = format_differs(&x, &vtex).unwrap();
+        assert_eq!(z, HashSet::from([2 * STREAM_KEY]));
+        let cut = without_elements(&x, &z);
+        assert_eq!(
+            elements(&cut).unwrap().0,
+            vec![(8, 0, 0, 0), (8, 0, 8, 0), (4, 0, 0, 1)]
+        );
+        assert!(element_map(Some(&cut), &vtex).unwrap().is_some());
+        // the same formats: nothing zeroed
+        assert!(format_differs(&x, &x).unwrap().is_empty());
     }
 
     #[test]

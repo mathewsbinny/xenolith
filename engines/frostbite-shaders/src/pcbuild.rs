@@ -91,6 +91,50 @@ pub const ENGINE_NAMED_SYSTEMS: [&str; 14] = [
     "z",
 ];
 
+/// Block constants BFBC2's PC weather renderer writes by name (RX-BF43-2): the sky surface programs'
+/// (`Systems/Weather/Shaders/Surface/Environment*`) parameter table built at 0x00BE33C0 (each name resolved to a
+/// parameter handle, slot by slot) and written each frame through 0x005BB850 by 0x00BDDA10. DICE's own PC programs
+/// read only the panoramic sky's part of it; the volumetric clouds' (`g_uv01Offset` .. `g_minSamplesAndMore`,
+/// `g_zFadeParams`), which BF1943's console programs read, are registered and written all the same.
+pub const ENGINE_NAMED_WEATHER: [&str; 36] = [
+    "g_mainPassAndMore",
+    "g_sunColorAndGain",
+    "g_horizontalGainAndMore",
+    "g_muAndSigma",
+    "g_horizontalCoefficientsR",
+    "g_horizontalCoefficientsG",
+    "g_horizontalCoefficientsB",
+    "g_haloColorAndHaloBleedGain",
+    "g_haloBleedPowerAndMore",
+    "g_hazeColorAndHazeFadeMin",
+    "g_sunDirectionAndHazeFadeMax",
+    "g_uv01Offset",
+    "g_uv23Offset",
+    "g_uv01Tiling",
+    "g_uv23Tiling",
+    "g_invVolTextureSizeAndScale",
+    "g_ambientColorDenseAndGlowSize",
+    "g_ambientColorThin",
+    "g_shadingConstants",
+    "g_alphaLevels",
+    "g_gradient",
+    "g_minSamplesAndMore",
+    "g_panoramicUVRanges",
+    "g_tileFactor",
+    "g_additiveThreshhold",
+    "g_panoramicTransparency",
+    "g_panoramicRotation",
+    "g_viewDistance",
+    "g_zFadeParams",
+    "g_screenSizeInv",
+    "g_cloudMasks",
+    "g_depthFactors",
+    "g_fogMultiplierAndExponent",
+    "g_fogSegments",
+    "g_fogKs",
+    "g_fogMs",
+];
+
 /// `ENGINE_TEXTURES`: textures a block names by parameter (the terrain's height map and mask atlases).
 pub const ENGINE_TEXTURES: [&str; 4] = [
     "heightmap",
