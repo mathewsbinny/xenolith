@@ -423,7 +423,7 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
 
 /// The other-stream elements `(stream, offset)` as `STREAM_KEY * stream + offset` that a console layout body and a PC
 /// layout both hold at the same place and usage in formats that do not pair (RX-BF43-2): the emitters'
-/// `EmitterShaderFragmentVTex` layout holds a half2 (`R16G16_SNORM`) at stream 2 where the `ShaderFragment` layout
+/// `EmitterShaderFragmentVTex` layout holds a `half2` (`R16G16_SNORM`) at stream 2 where the `ShaderFragment` layout
 /// and BF1943's console layout hold the particle's vertex-shadow float (`R32_FLOAT`). DICE's own programs on that
 /// layout read no such input (their key light's shadow term is absent: the vertex-shadow factor taken as 0), so
 /// the console program reads 0 there too.
@@ -2297,7 +2297,7 @@ mod tests {
         r
     }
 
-    /// RX-BF43-2: the emitter's VTex layout holds a half2 at stream 2 where BF1943's layout holds a float: that
+    /// RX-BF43-2: the emitter's `VTex` layout holds a `half2` at stream 2 where BF1943's layout holds a float: that
     /// element is dropped from the console body (read as 0), the rest then pairs.
     #[test]
     fn rx_bf43_2_other_format_stream_elements_are_zeroed() {
