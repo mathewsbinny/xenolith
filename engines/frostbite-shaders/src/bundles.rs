@@ -739,11 +739,13 @@ pub fn entry_report(data: &[u8], dx: u32, sub: &str) -> Res<Vec<String>> {
     let want = sub.to_ascii_lowercase();
     let mut out = Vec::new();
     for e in &db.entries {
-        if !e
-            .name
-            .to_ascii_lowercase()
-            .windows(want.len())
-            .any(|x| x == want.as_bytes())
+        // an empty part names every entry (RX-TOOLS-1: `windows(0)` panicked on it)
+        if !want.is_empty()
+            && !e
+                .name
+                .to_ascii_lowercase()
+                .windows(want.len())
+                .any(|x| x == want.as_bytes())
         {
             continue;
         }
@@ -845,8 +847,35 @@ pub fn entry_report(data: &[u8], dx: u32, sub: &str) -> Res<Vec<String>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, reason = "the tests' own fixtures")]
 mod tests {
-    use super::{first_error_code, one_line};
+    use super::{entry_report, first_error_code, one_line};
+    use crate::shaderdb::{self, Named, ShaderDb};
+
+    /// RX-TOOLS-1 (AUD-BF43's `shaderdb-entry` panic): an empty entry part names every entry instead of panicking
+    /// in `windows(0)`; a part still filters.
+    #[test]
+    fn an_empty_entry_part_lists_every_entry() {
+        let mut db = ShaderDb {
+            version: 120,
+            ..ShaderDb::default()
+        };
+        for (name, g) in [
+            (b"Meshes/A/Shaders/A".as_slice(), &[1u8; 16]),
+            (b"Meshes/B/Shaders/B", &[2u8; 16]),
+        ] {
+            db.entries.push(Named {
+                name: name.into(),
+                guid: g,
+            });
+            db.groups.push((g, vec![]));
+        }
+        let bytes = shaderdb::write(&db);
+        let all = entry_report(&bytes, 11, "").expect("reads");
+        assert_eq!(all.iter().filter(|l| l.starts_with("== ")).count(), 2, "{all:?}");
+        let one = entry_report(&bytes, 11, "meshes/b").expect("reads");
+        assert_eq!(one, vec!["== Meshes/B/Shaders/B".to_owned()]);
+    }
 
     #[test]
     fn scr1_keeps_full_compiler_errors_and_buckets_on_first_error_not_x4008() {
