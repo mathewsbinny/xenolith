@@ -1,4 +1,5 @@
 # DbxEdit's xml fingerprints (bfbc2-tool-suite bfbc2-dbx-tools/tests/fingerprints_795745.txt, made 2026-10-16): <input sha1 prefix> <xml sha1 prefix>, 12 hex digits each
+# Keyed by file content, not path (round BFO-DATA5): the retail game's prepared levels (<data root>\work\prepared-levels\bfbc2: navkit\common, mp_005 and 12 more Dist levels) hold 31,066 of these 31,404 inputs, all XML-identical; Project OPFOR's work (35 levels + navkit\common) held 31,082, the other 16 in Dist levels not prepared here; 322 are in neither
 52da67fe7718 ad90719e0816
 7a7f8e7ab3b9 b06d94b9beda
 25d83b5623c2 4886ebf542f6

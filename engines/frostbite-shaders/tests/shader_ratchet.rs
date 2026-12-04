@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -366,55 +366,65 @@ fn committed_shader_ratchet_json_is_valid() {
     }
 }
 
-fn load_stock_twins(path: &Path) -> HashSet<Vec<u8>> {
-    fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| l.to_ascii_lowercase().into_bytes())
-        .collect()
-}
-
 /// Tier 2 real-data one-way ratchet for `bf1943/wake_island_s/donor`.
 ///
 /// Run on the dev PC with:
 /// `cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored`
 #[test]
-#[ignore = "Tier 2 real-data ratchet: reads local BF1943/OPFOR/BFBC2 bundles"]
+#[ignore = "Tier 2 real-data ratchet: reads local BF1943 and battlefield-opfor bundles"]
 fn bf1943_wake_island_s_donor_ratchet() {
     let projects = PathBuf::from(r"C:\Programming\Projects");
     let xbox_root = env::var("BF1943_XENON_LEVELS").map_or_else(
         |_| projects.join(r"_data\extracted\bf1943\dist\xenon\levels"),
         PathBuf::from,
     );
-    let opfor_levels = env::var("OPFOR_LEVELS").map_or_else(
-        |_| projects.join(r"project-opfor-bfbc2\game\Package\levels"),
+    // battlefield-opfor's BF1943 module (round BFO-DATA5; Project OPFOR's game\Package\levels before it)
+    let pc_levels = env::var("BF1943_PC_LEVELS").map_or_else(
+        |_| projects.join(r"battlefield-opfor\modules\bf1943\levels"),
         PathBuf::from,
     );
     let bfo_engine =
         env::var("BFO_ENGINE").map_or_else(|_| projects.join(r"battlefield-opfor\engine\Dist\win32"), PathBuf::from);
-    let stock_path = projects.join(r"_rounds\sc1b-2\analysis\stock_meshes.txt");
 
     let xbox = xbox_root.join(r"wake_island_s\reduced-level-00.fbrb");
-    let pc = opfor_levels.join(r"wake_island_s\level-00.fbrb");
+    // the WW2 pipeline's level as it installed it: battlefield-opfor keeps it as `level-00.fbrb.ww2base` once its port
+    // has run `bf1943-level-shaders` over `level-00.fbrb` (so that one is xenolith's own output, not an input)
+    let wake = pc_levels.join("wake_island_s");
+    let pc = Some(wake.join("level-00.fbrb.ww2base"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| wake.join("level-00.fbrb"));
     assert!(xbox.is_file(), "missing {}", xbox.display());
     assert!(pc.is_file(), "missing {}", pc.display());
 
+    let mp_common = bfo_engine.join(r"levels\mp_common\level-00.fbrb");
     let shared = vec![
         xbox_root.join("levels-common-00.fbrb"),
-        opfor_levels.join(r"ww2_common\level-00.fbrb"),
-        bfo_engine.join(r"levels\mp_common\level-00.fbrb"),
+        pc_levels.join(r"ww2_common\level-00.fbrb"),
+        mp_common.clone(),
         bfo_engine.join(r"async\startup-00.fbrb"),
     ];
-    let twins = load_stock_twins(&stock_path);
+    // DICE's twins as battlefield-opfor's port finds them (`--dice` mp_common: hash or field proof, RX-BF43-4), not
+    // the hand list `_rounds\sc1b-2\analysis\stock_meshes.txt` (round BFO-DATA5: that folder is gone, and a missing
+    // list read as no twins at all)
+    let dice = [mp_common];
     let out_bundle = env::temp_dir().join("xenolith_wake_island_s_ratchet.fbrb");
 
     let mut logs = Vec::new();
     let t0 = Instant::now();
-    bundles::bf1943_level(&xbox, &pc, &shared, &[], &[], &out_bundle, false, &twins, &mut |line| {
-        logs.push(line.to_owned());
-    })
+    let twins = HashSet::new();
+    bundles::bf1943_level(
+        &xbox,
+        &pc,
+        &shared,
+        &dice,
+        &[],
+        &out_bundle,
+        false,
+        &twins,
+        &mut |line| {
+            logs.push(line.to_owned());
+        },
+    )
     .expect("bf1943_level succeeded");
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let _ = fs::remove_file(&out_bundle);
@@ -464,7 +474,7 @@ fn bf1943_wake_island_s_donor_ratchet() {
 /// Asserts 100% native translation (0 failures, 0 donor sampler states) for both `Levels/MP_002/Shaders`
 /// (9/9 Mark V) and `Levels/ONS_MP_002/Shaders` (70/70 console additions) across Dx9, Dx10, and Dx11.
 #[test]
-#[ignore = "Tier 2 real-data ratchet: reads local Xbox Onslaught + PC BFBC2/OPFOR bundles"]
+#[ignore = "Tier 2 real-data ratchet: reads local Xbox Onslaught + PC BFBC2/battlefield-opfor bundles"]
 fn onslaught_ons_mp_002_ratchet() {
     let projects = PathBuf::from(r"C:\Programming\Projects");
     let xbox = projects.join(r"_data\extracted\opfor-xbox-dlc\ons_all\levels\ons_mp_002\level-00.fbrb");
