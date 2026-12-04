@@ -412,7 +412,7 @@ fn bf1943_wake_island_s_donor_ratchet() {
 
     let mut logs = Vec::new();
     let t0 = Instant::now();
-    bundles::bf1943_level(&xbox, &pc, &shared, &out_bundle, false, &twins, &mut |line| {
+    bundles::bf1943_level(&xbox, &pc, &shared, &[], &[], &out_bundle, false, &twins, &mut |line| {
         logs.push(line.to_owned());
     })
     .expect("bf1943_level succeeded");

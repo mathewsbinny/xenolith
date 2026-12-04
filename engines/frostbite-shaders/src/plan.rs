@@ -144,6 +144,25 @@ type Res<T> = Result<T, Fatal>;
 /// One vertex input of a translated program: (stream, byte offset, DXGI format, semantic index).
 pub type Input = (u32, u32, u32, u32);
 
+/// A vertex input BF1943's program fetches that the PC layout does not hold but is made from inputs it does (a
+/// BF1943 vertex re-laid in DICE's layout: [`relaid_map`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Derived {
+    /// The binormal, as DICE's programs make it on such a layout: `cross(tangent, normal) * position.w` (the
+    /// semantic indices of the normal, the tangent and the position BF1943's program also fetches). BF1943's own
+    /// binormals are that cross product (RX-BF43-5: the M1 Garand's console vertices), w 1 as the console fetched it.
+    Binormal {
+        /// The normal's semantic index.
+        normal: u32,
+        /// The tangent's.
+        tangent: u32,
+        /// The position's (its w: DICE's binormal sign, usage 7).
+        position: u32,
+    },
+    /// The position with w 1, as the console fetched its float3 (DICE's layout keeps the binormal sign in its w).
+    PositionW1,
+}
+
 /// One program of the plan, in the order `translate_db` makes them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -165,6 +184,8 @@ pub struct Program {
     pub refs: [u32; 4],
     /// The vertex inputs.
     pub inputs: Vec<Input>,
+    /// `{semantic index: how it is made}`: inputs made from others (by semantic index).
+    pub derived: Vec<(u32, Derived)>,
     /// `{semantic index: BF1943 vertex offset}`, by semantic index.
     pub src: Vec<(u32, u32)>,
     /// 1 wired by layout or order, 0 by role.
@@ -398,6 +419,82 @@ pub fn element_map(bf: Option<&[u8]>, pc: &[u8]) -> Res<Option<ElementMap>> {
         }
     }
     Ok(Some(out))
+}
+
+/// A BF1943 vertex re-laid in DICE's layout (the third-person weapons OPFOR's port wrote in DICE's skinned layout:
+/// half3 position with the binormal sign as its w, usage 7, no binormal): what [`element_map`] cannot pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relaid {
+    /// `{BF1943 vertex offset: PC element}`, stream 0, paired by usage.
+    pub map: ElementMap,
+    /// The BF1943 offsets of the binormal the PC layout does not hold, and of its normal, tangent and position.
+    pub binormal: Option<[u8; 4]>,
+    /// BF1943's position offset, its PC element's w being DICE's binormal sign.
+    pub position_w: Option<u8>,
+}
+
+/// `relaid_map(bf_layout, pc_layout)`: BF1943's stream-0 elements paired with a PC layout that holds the same
+/// vertex re-laid as DICE lays a skinned mesh - usage by usage (the k-th of a usage the k-th), a position in any
+/// float format, other elements in their PC format; a binormal the PC layout lacks is made from the normal and
+/// tangent ([`Derived::Binormal`]). `None` when the PC layout has no position w (usage 7), or a BF1943 element has
+/// no place.
+///
+/// # Errors
+/// [`Fatal::Short`]: a record is too short.
+pub fn relaid_map(bf: &[u8], pc: &[u8]) -> Res<Option<Relaid>> {
+    const POSITION: u8 = 1;
+    const NORMAL: u8 = 4;
+    const TANGENT: u8 = 5;
+    const BINORMAL: u8 = 6;
+    const POSITION_W: u8 = 7;
+    let ec: Vec<Element> = els(bf)?.into_iter().filter(|e| e.3 == 0).collect();
+    let ep: Vec<Element> = els(pc)?.into_iter().filter(|e| e.3 == 0).collect();
+    if ec.iter().any(|e| e.1 == POSITION_W) || !ep.iter().any(|e| e.1 == POSITION_W) {
+        return Ok(None);
+    }
+    let float = |f: u8| matches!(f, 2..=4 | 7 | 8);
+    let mut used: HashSet<usize> = HashSet::new();
+    let mut map = ElementMap::new();
+    let mut at: HashMap<u8, u8> = HashMap::new();
+    let mut binormal = None;
+    for &(f, u, off, _) in &ec {
+        let hit = ep.iter().enumerate().find(|(i, e)| {
+            !used.contains(i)
+                && e.1 == u
+                && if u == POSITION {
+                    float(f) && float(e.0)
+                } else {
+                    pc_format(f) == e.0
+                }
+        });
+        match hit {
+            Some((i, e)) => {
+                used.insert(i);
+                map.insert(off, *e);
+                at.insert(u, off);
+            }
+            None if u == BINORMAL => binormal = Some(off),
+            None => return Ok(None),
+        }
+    }
+    let binormal = match binormal {
+        Some(b) => match (at.get(&NORMAL), at.get(&TANGENT), at.get(&POSITION)) {
+            (Some(&n), Some(&t), Some(&p)) => Some([b, n, t, p]),
+            _ => return Ok(None),
+        },
+        None => None,
+    };
+    let position_w = at.get(&POSITION).copied().filter(|&p| {
+        let Some(pe) = map.get(&p) else { return false };
+        ep.iter().any(|e| {
+            e.1 == POSITION_W && e.2 > pe.2 && u32::from(e.2) < u32::from(pe.2) + dxgi(pe.0).map_or(0, dxgi_bytes)
+        })
+    });
+    Ok(Some(Relaid {
+        map,
+        binormal,
+        position_w,
+    }))
 }
 
 /// `ww2_char_shaders.soldier_layouts(db)`: `{stream-0 elements: 1p (true) / 3p (false)}` of the layouts our soldier
@@ -679,7 +776,7 @@ type Parsed = (Vec<u32>, Vec<(u32, u32)>, HashMap<u32, u8>);
 /// A candidate's score: its mesh kind, its variant, no fade, by layout (not role), every input found.
 type Score = (bool, bool, bool, u8, bool);
 /// The best candidate so far: BF1943's program, its inputs, its wiring, its score.
-type Best = (usize, Vec<Input>, Vec<(u32, u32)>, Score);
+type Best = (usize, Vec<Input>, Vec<(u32, u32)>, Score, Vec<(u32, Derived)>);
 
 /// The plan's tables of the two databases.
 struct Tables<'d> {
@@ -1156,8 +1253,8 @@ impl Planner<'_, '_, '_, '_> {
         let mut sorted_l = part_l.clone();
         sorted_l.sort();
         for (lg, inst) in sorted_l {
-            let (pcel, at_offset) = if patch {
-                (None, None)
+            let (pcel, at_offset, relaid) = if patch {
+                (None, None, None)
             } else {
                 let Some(&pc) = self.t.layouts.get(lg.as_slice()) else {
                     fail!(out, Fail::KeyBytes(lg.clone()))
@@ -1166,7 +1263,12 @@ impl Planner<'_, '_, '_, '_> {
                 let pb = part_bf.get(&lg).cloned();
                 match self.element_map(pb.as_deref(), pc)? {
                     Err(f) => fail!(out, f),
-                    Ok(m) => (Some(pcel), m),
+                    // BF1943's vertex re-laid in DICE's layout (RX-BF43-5: the third-person weapons): by usage, the
+                    // binormal made as DICE's programs make it
+                    Ok(None) if let Some(r) = pb.as_deref().map(|b| relaid_map(b, pc)).transpose()?.flatten() => {
+                        (Some(pcel), Some(r.map.clone()), Some(r))
+                    }
+                    Ok(m) => (Some(pcel), m, None),
                 }
             };
             // the program key's instancing byte the layout is drawn with: 0 not instanced, 1 float instance rows,
@@ -1209,6 +1311,7 @@ impl Planner<'_, '_, '_, '_> {
                     // AUD-FIX1's DICE layouts drop and DICE's programs never read): not required; a program that does read
                     // one fails its compile (an undeclared input), it is never fed something else
                     let mut absent = 0usize;
+                    let mut derived: Vec<(u32, Derived)> = Vec::new();
                     if patch {
                         let tvs = crate::shaderdb::merge::program_refs(self.db, ti)
                             .map_err(|_| Fatal::Short("a template program"))?[0];
@@ -1304,6 +1407,27 @@ impl Planner<'_, '_, '_, '_> {
                             };
                             v.push((u32::from(e.3), u32::from(e.2), f, ui));
                         }
+                        if let Some(r) = &relaid {
+                            let ui_at = |o: u8| src.iter().find(|(_, bo)| *bo == u32::from(o)).map(|(ui, _)| *ui);
+                            let read = |u: Option<u32>| u.filter(|u| v.iter().any(|i| i.3 == *u));
+                            if let Some([b, n, t, p]) = r.binormal
+                                && let Some(ub) = ui_at(b).filter(|u| ins.contains(u))
+                                && let (Some(normal), Some(tangent), Some(position)) =
+                                    (read(ui_at(n)), read(ui_at(t)), read(ui_at(p)))
+                            {
+                                derived.push((
+                                    ub,
+                                    Derived::Binormal {
+                                        normal,
+                                        tangent,
+                                        position,
+                                    },
+                                ));
+                            }
+                            if let Some(up) = read(r.position_w.and_then(ui_at)) {
+                                derived.push((up, Derived::PositionW1));
+                            }
+                        }
                         inputs = v;
                     } else {
                         let pcel = pcel.as_ref().ok_or(Fatal::Short("a layout"))?;
@@ -1320,7 +1444,11 @@ impl Planner<'_, '_, '_, '_> {
                         }
                         inputs = v;
                     }
-                    if inputs.len() + absent < ins.len() {
+                    let made = derived
+                        .iter()
+                        .filter(|(u, _)| !inputs.iter().any(|i| i.3 == *u))
+                        .count();
+                    if inputs.len() + absent + made < ins.len() {
                         continue;
                     }
                     let wk = self.w.keys.get(bi).ok_or(Fatal::Short("BF1943's program keys"))?;
@@ -1333,10 +1461,12 @@ impl Planner<'_, '_, '_, '_> {
                         full,
                     );
                     if best.as_ref().is_none_or(|b| score > b.3) {
-                        best = Some((bi, inputs, src, score));
+                        best = Some((bi, inputs, src, score, derived));
                     }
                 }
-                let Some((bi, inputs, src, score)) = best else { continue };
+                let Some((bi, inputs, src, score, derived)) = best else {
+                    continue;
+                };
                 let prog = self.w.programs[bi];
                 let refs = [
                     u32_be(prog, 0x20)?,
@@ -1371,6 +1501,7 @@ impl Planner<'_, '_, '_, '_> {
                     source: bi,
                     refs,
                     inputs,
+                    derived,
                     src,
                     rank: score.3,
                     by,
@@ -2102,6 +2233,55 @@ mod tests {
         r
     }
 
+    #[test]
+    fn relaid_map_pairs_by_usage_and_makes_the_binormal() {
+        // BF1943's third-person weapon vertex (float3 position, a binormal) and DICE's skinned layout it was re-laid
+        // in (half3 position with the binormal sign as its w, no binormal): RX-BF43-5's M1 Garand
+        let bf = layout(
+            &[
+                (3, 1, 0, 0),
+                (12, 2, 12, 0),
+                (12, 3, 16, 0),
+                (0x2b, 4, 20, 0),
+                (0x2b, 6, 24, 0),
+                (0x2b, 5, 28, 0),
+                (6, 0, 32, 0),
+            ],
+            36,
+        );
+        let pc = layout(
+            &[
+                (7, 1, 0, 0),
+                (5, 7, 6, 0),
+                (12, 2, 8, 0),
+                (12, 3, 12, 0),
+                (8, 4, 16, 0),
+                (8, 5, 24, 0),
+                (6, 0, 32, 0),
+            ],
+            48,
+        );
+        assert_eq!(element_map(Some(&bf), &pc).unwrap(), None);
+        let r = relaid_map(&bf, &pc).unwrap().unwrap();
+        assert_eq!(r.map[&0], (7, 1, 0, 0));
+        assert_eq!(r.map[&12], (12, 2, 8, 0));
+        assert_eq!(r.map[&20], (8, 4, 16, 0));
+        assert_eq!(r.map[&28], (8, 5, 24, 0));
+        assert_eq!(r.map[&32], (6, 0, 32, 0));
+        assert!(!r.map.contains_key(&24));
+        assert_eq!(r.binormal, Some([24, 20, 28, 0]));
+        assert_eq!(r.position_w, Some(0));
+        // no position w: not DICE's re-laid layout
+        let plain = layout(&[(3, 1, 0, 0), (12, 2, 12, 0)], 16);
+        assert_eq!(relaid_map(&bf, &plain).unwrap(), None);
+        // a BF1943 element (the normal) without a place
+        let short = layout(
+            &[(7, 1, 0, 0), (5, 7, 6, 0), (12, 2, 8, 0), (12, 3, 12, 0), (6, 0, 16, 0)],
+            20,
+        );
+        assert_eq!(relaid_map(&bf, &short).unwrap(), None);
+    }
+
     fn named(n: &str, g: u8) -> Named<'static> {
         Named {
             name: Cow::Owned(n.as_bytes().to_vec()),
@@ -2506,6 +2686,7 @@ mod tests {
                 source: 0,
                 refs: [0; 4],
                 inputs: Vec::new(),
+                derived: Vec::new(),
                 src: Vec::new(),
                 rank: 1,
                 by: "layout",

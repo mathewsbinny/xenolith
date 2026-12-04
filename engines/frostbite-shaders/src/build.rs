@@ -1210,6 +1210,33 @@ fn translate_matched<'a>(
             only.remove(n);
         }
     }
+    // a mesh of ours under another name than BF1943's (the third-person weapons: `M1Garand_Mesh3p` of BF1943's
+    // `M1Garand_Mesh`): its parts read with BF1943's layouts of the same parts (RX-BF43-5)
+    let mut bf_layouts = job.bf_layouts.clone();
+    {
+        let have: HashSet<Vec<u8>> = bf_layouts.iter().map(|(k, _)| k.clone()).collect();
+        let mut renamed: BTreeSet<(Vec<u8>, Vec<u8>)> = BTreeSet::new();
+        for (o, t) in &matched {
+            let (om, tm) = (mesh_of(o), mesh_of(t));
+            if om != tm && only.contains(o) {
+                renamed.insert((om, tm));
+            }
+        }
+        for (om, tm) in renamed {
+            let mut pre = tm.clone();
+            pre.extend_from_slice(b"_lod");
+            for (k, b) in &job.bf_layouts {
+                if let Some(rest) = k.strip_prefix(pre.as_slice()) {
+                    let mut alias = om.clone();
+                    alias.extend_from_slice(b"_lod");
+                    alias.extend_from_slice(rest);
+                    if !have.contains(&alias) && !bf_layouts.iter().any(|(x, _)| *x == alias) {
+                        bf_layouts.push((alias, b.clone()));
+                    }
+                }
+            }
+        }
+    }
     let st: &dyn Store<'_> = &store;
     for _ in 0..3 {
         let snapshot = shaderdb::write(db);
@@ -1221,6 +1248,7 @@ fn translate_matched<'a>(
             keep_donor: if weapons_on { Vec::new() } else { job.keep_donor.clone() },
             only: Some(only.clone()),
             soldier: true,
+            bf_layouts: bf_layouts.clone(),
             ..job.clone()
         };
         let r = translate::translate_db(&wa, &mut trial, st, &j, tex)?;

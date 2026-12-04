@@ -3,7 +3,7 @@
 //! back with a `shaders.dbx` that names them as DICE's PC files do (`<Name>/Dx9_Single`, `Dx10_Single`,
 //! `Dx11_Single` on render paths `ShaderRenderPath_Dx9/10/11`), every console shader database stripped.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -82,6 +82,107 @@ impl Textures for TexIndex {
     fn console(&self, name: &[u8]) -> Option<TexHeader> {
         self.console.get(name).copied()
     }
+}
+
+/// One bundle's meshes as [`dice_twins`] compares them: each mesh set and mesh data entry (lower name, no `.res`) by
+/// its SHA-1, a mesh set with its LODs' shader sets.
+#[derive(Default)]
+pub struct MeshIndex {
+    sets: HashMap<String, MeshSetHash>,
+    data: HashMap<String, [u8; 20]>,
+}
+
+/// A mesh set's SHA-1 and its LODs' shader sets `(set name, materials)`.
+type MeshSetHash = ([u8; 20], Vec<Vec<(Vec<u8>, Vec<Vec<u8>>)>>);
+
+impl MeshIndex {
+    /// The bundle's mesh sets and mesh data (a PC bundle: little-endian).
+    #[must_use]
+    pub fn of(arc: &Bundle) -> Self {
+        let mut ix = Self::default();
+        for e in &arc.entries {
+            if let Some(k) = x360_frostbite::meshdata::Kind::of(&e.type_name) {
+                let lods = x360_frostbite::meshdata::parse_set(&e.data, k, false, None)
+                    .map_or_else(|_| Vec::new(), |m| m.lods.into_iter().map(|l| l.sets).collect());
+                let sha = sha1_smol::Sha1::from(&e.data).digest().bytes();
+                ix.sets.insert(strip_res(&e.name), (sha, lods));
+            } else if e.type_name == "MeshData" {
+                ix.data
+                    .insert(strip_res(&e.name), sha1_smol::Sha1::from(&e.data).digest().bytes());
+            }
+        }
+        ix
+    }
+
+    /// Each mesh set's materials (lower), every LOD and set: the entries its draws look up (`<mesh>/<material>`).
+    #[must_use]
+    pub fn drawn(&self) -> HashMap<String, HashSet<Vec<u8>>> {
+        self.sets
+            .iter()
+            .map(|(m, (_, lods))| {
+                let mats = lods
+                    .iter()
+                    .flatten()
+                    .flat_map(|(_, shs)| shs.iter().map(|x| x.to_ascii_lowercase()))
+                    .collect();
+                (m.clone(), mats)
+            })
+            .collect()
+    }
+}
+
+/// Why a mesh a level draws is DICE's own ([`dice_twins`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Twin {
+    /// The level's stack resolves it to DICE's copy: no bundle above DICE's holds one.
+    DiceOnly,
+    /// The copy the stack resolves to is byte-identical to DICE's, its LOD data too.
+    Identical,
+    /// Its LOD data byte-identical to DICE's and every shader set of DICE's copy in it (field proof: DICE's geometry
+    /// and DICE's materials, with sets added beside them).
+    Geometry,
+}
+
+/// RX-BF43-4: the meshes of DICE's bundles (`dice`, indices into `stack`) that the level's bundle stack (`stack`:
+/// the level first, then the shared bundles in the order the game resolves them) draws as DICE's own - by hash
+/// ([`Twin::DiceOnly`], [`Twin::Identical`]) or field proof ([`Twin::Geometry`]). DICE's shaders are the ground
+/// truth for those: no BF1943 material is put on them (`Inputs::twins`).
+#[must_use]
+pub fn dice_twins(stack: &[MeshIndex], dice: &[usize]) -> BTreeMap<Vec<u8>, Twin> {
+    let mut out = BTreeMap::new();
+    for &d in dice {
+        let Some(dix) = stack.get(d) else { continue };
+        for (m, (dsha, dsets)) in &dix.sets {
+            let Some((at, ix)) = stack.iter().enumerate().find(|(_, ix)| ix.sets.contains_key(m)) else {
+                continue;
+            };
+            let twin = if dice.contains(&at) {
+                Some(Twin::DiceOnly)
+            } else {
+                let Some((sha, sets)) = ix.sets.get(m) else { continue };
+                let pre = format!("{m}_lod");
+                let lods: Vec<(&String, &[u8; 20])> = dix.data.iter().filter(|(n, _)| n.starts_with(&pre)).collect();
+                let geometry = !lods.is_empty()
+                    && lods
+                        .iter()
+                        .all(|(n, dh)| stack.iter().find_map(|ix| ix.data.get(*n)).is_some_and(|h| h == *dh));
+                if sha == dsha && (geometry || lods.is_empty()) {
+                    Some(Twin::Identical)
+                } else if geometry
+                    && dsets.len() <= sets.len()
+                    && dsets.iter().zip(sets).all(|(dl, l)| dl.iter().all(|s| l.contains(s)))
+                {
+                    Some(Twin::Geometry)
+                } else {
+                    None
+                }
+            };
+            if let Some(t) = twin {
+                out.entry(m.clone().into_bytes()).or_insert(t);
+            }
+        }
+    }
+    out
 }
 
 fn is_shader_db(e: &BundleEntry) -> bool {
@@ -481,10 +582,16 @@ pub fn gunrack(xbox: &Path, pc: &Path, bfbc2: &Path, cache: &Path, out: &Path, l
 ///
 /// # Errors
 /// As [`bfbc1_level`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the level, its stack, DICE's bundles and the switches"
+)]
 pub fn bf1943_level(
     xbox: &Path,
     pc: &Path,
     shared: &[PathBuf],
+    dice: &[PathBuf],
+    textures_from: &[PathBuf],
     out: &Path,
     weapons: bool,
     twins: &HashSet<Vec<u8>>,
@@ -502,12 +609,43 @@ pub fn bf1943_level(
     let mut pa = read(pc)?;
     let mut tex = TexIndex::default();
     tex.add(&pa);
-    for p in shared {
+    // the level's mesh stack (the level, then the shared bundles as the game resolves them; DICE's bundles marked)
+    let mut stack = vec![MeshIndex::of(&pa)];
+    let mut dice_at: Vec<usize> = Vec::new();
+    for p in shared.iter().chain(dice.iter().filter(|d| !shared.contains(d))) {
         if let Ok(a) = read(p) {
             tex.add(&a);
+            if dice.contains(p) {
+                dice_at.push(stack.len());
+            }
+            stack.push(MeshIndex::of(&a));
+        }
+    }
+    // the textures the level's stack holds; then the converted bundles of the user's own copy (`textures_from`),
+    // read after the stack, so their headers stand for the textures copied from them below
+    let held: HashSet<Vec<u8>> = tex.pc.keys().cloned().collect();
+    let mut extra_tex: Vec<Bundle> = Vec::new();
+    for p in textures_from {
+        if let Ok(a) = read(p) {
+            tex.add(&a);
+            extra_tex.push(a);
         }
     }
     tex.add(&xa);
+    let found = dice_twins(&stack, &dice_at);
+    drop(stack);
+    if !dice.is_empty() {
+        let n = |t: Twin| found.values().filter(|x| **x == t).count();
+        log(&format!(
+            "DICE twins: {} (resolved to DICE's copy {}, byte-identical {}, DICE's geometry and sets {})",
+            found.len(),
+            n(Twin::DiceOnly),
+            n(Twin::Identical),
+            n(Twin::Geometry)
+        ));
+    }
+    let mut twins = twins.clone();
+    twins.extend(found.into_keys());
     drop(xa);
     // the soldier entries OPFOR's pipeline translated on Dx10 (all ours there): its skinning-kind offers are proven
     let mut single_bone: HashSet<Vec<u8>> = HashSet::new();
@@ -556,7 +694,73 @@ pub fn bf1943_level(
         }
         pa.entries[i].data = b;
     }
+    if !textures_from.is_empty() {
+        let (added, unresolved) = close_textures(&mut pa, &held, &extra_tex);
+        log(&format!(
+            "textures: {added} copied into the level from the converted bundles, {} still unresolved{}",
+            unresolved.len(),
+            if unresolved.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", unresolved.join(", "))
+            }
+        ));
+    }
     write(out, &pa)
+}
+
+/// RX-BF43-7: the textures a level's PC databases bind (`Textures/...`, every renderer) that no bundle of its stack
+/// holds (`held`, lower, no `.res`) copied into the level from `from` (port-fbrb's conversion of the user's own
+/// console data: BF1943's `levels-common-00` and the level's `reduced-level-00`), the first copy found; returns how
+/// many were copied and the names still unresolved.
+pub fn close_textures(level: &mut Bundle, held: &HashSet<Vec<u8>>, from: &[Bundle]) -> (usize, Vec<String>) {
+    let mut bound: BTreeMap<Vec<u8>, String> = BTreeMap::new();
+    for e in level
+        .entries
+        .iter()
+        .filter(|e| is_shader_db(e) && !is_big_endian(&e.data))
+    {
+        let kind = if e.type_name == "Dx9ShaderDatabase" { 9 } else { 10 };
+        let Ok(db) = shaderdb::parse(&e.data, kind, false) else {
+            continue;
+        };
+        for blk in &db.params {
+            for t in shaderdb::query::block_textures(blk, false) {
+                let name = String::from_utf8_lossy(t.name).into_owned();
+                if name.contains('/') {
+                    bound.entry(name.to_ascii_lowercase().into_bytes()).or_insert(name);
+                }
+            }
+        }
+    }
+    let mut have: HashSet<Vec<u8>> = level
+        .entries
+        .iter()
+        .filter(|e| e.type_name == "ITexture")
+        .map(|e| strip_res(&e.name).into_bytes())
+        .collect();
+    have.extend(held.iter().cloned());
+    let mut added = 0usize;
+    let mut unresolved = Vec::new();
+    for (low, name) in bound {
+        if have.contains(&low) {
+            continue;
+        }
+        let copy = from.iter().find_map(|b| {
+            b.entries
+                .iter()
+                .find(|e| e.type_name == "ITexture" && strip_res(&e.name).as_bytes() == low.as_slice())
+        });
+        match copy {
+            Some(e) => {
+                level.entries.push(e.clone());
+                have.insert(low);
+                added += 1;
+            }
+            None => unresolved.push(name),
+        }
+    }
+    (added, unresolved)
 }
 
 /// Reads every lowercase shader database entry name from a stock PC level bundle so
@@ -700,7 +904,7 @@ pub fn onslaught_level(
 /// A database that does not read.
 pub fn stats(data: &[u8], dx: u32) -> Res<String> {
     let db = shaderdb::parse(data, if dx == 9 { 9 } else { 10 }, is_big_endian(data)).map_err(|e| e.to_string())?;
-    let mut by: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut by: BTreeMap<String, usize> = BTreeMap::new();
     for s in db.vs.iter().chain(&db.ps) {
         *by.entry(crate::compiler_of(s.code).unwrap_or_else(|| "?".into()))
             .or_default() += 1;
@@ -853,7 +1057,44 @@ pub fn entry_report(data: &[u8], dx: u32, sub: &str) -> Res<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_error_code, one_line};
+    use super::{MeshIndex, Twin, dice_twins, first_error_code, one_line};
+
+    #[test]
+    fn dice_twins_by_the_stack_by_hash_and_by_field_proof() {
+        let set = |sha: u8, mats: &[&str]| {
+            (
+                [sha; 20],
+                vec![vec![(
+                    b"s".to_vec(),
+                    mats.iter().map(|m| m.as_bytes().to_vec()).collect(),
+                )]],
+            )
+        };
+        let mut dice = MeshIndex::default();
+        for m in ["a_mesh", "b_mesh", "c_mesh", "d_mesh", "e_mesh"] {
+            dice.sets.insert(m.into(), set(1, &["dice/m"]));
+            dice.data.insert(format!("{m}_lod0_data"), [7; 20]);
+        }
+        let mut level = MeshIndex::default();
+        // b: byte-identical, its LOD data resolved to DICE's
+        level.sets.insert("b_mesh".into(), set(1, &["dice/m"]));
+        // c: DICE's LOD data and DICE's sets, one set added (PillboxBunker)
+        let mut c = set(2, &["dice/m"]);
+        c.1[0].push((b"bc1".to_vec(), vec![b"bc1/m".to_vec()]));
+        level.sets.insert("c_mesh".into(), c);
+        // d: its own geometry and material (DragonTeeth)
+        level.sets.insert("d_mesh".into(), set(3, &["bf/m"]));
+        level.data.insert("d_mesh_lod0_data".into(), [8; 20]);
+        // e: DICE's set bytes over other LOD data
+        level.sets.insert("e_mesh".into(), set(1, &["dice/m"]));
+        level.data.insert("e_mesh_lod0_data".into(), [9; 20]);
+        let t = dice_twins(&[level, dice], &[1]);
+        assert_eq!(t.get(b"a_mesh".as_slice()), Some(&Twin::DiceOnly));
+        assert_eq!(t.get(b"b_mesh".as_slice()), Some(&Twin::Identical));
+        assert_eq!(t.get(b"c_mesh".as_slice()), Some(&Twin::Geometry));
+        assert_eq!(t.get(b"d_mesh".as_slice()), None);
+        assert_eq!(t.get(b"e_mesh".as_slice()), None);
+    }
 
     #[test]
     fn scr1_keeps_full_compiler_errors_and_buckets_on_first_error_not_x4008() {

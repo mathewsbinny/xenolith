@@ -1176,6 +1176,8 @@ fn work_key(it: &Work, mk: &Make<'_>) -> String {
     types.sort();
     let mut samp: Vec<(i64, i64)> = it.ps.sampler_registers.iter().map(|(a, b)| (*a, *b)).collect();
     samp.sort_unstable();
+    let mut derived = it.vs.derived_inputs.clone();
+    derived.sort();
     format!(
         "{}|{}|{}|{:?}|{}|{}|{:?}|{:?}|{}|{}|{}|{}",
         it.bvs,
@@ -1191,6 +1193,11 @@ fn work_key(it: &Work, mk: &Make<'_>) -> String {
         mk.tex.len(),
         samp.len()
     ) + &format!("{samp:?}")
+        + &if derived.is_empty() {
+            String::new()
+        } else {
+            format!("|{derived:?}")
+        }
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_lines)]
@@ -1324,7 +1331,21 @@ fn plan_program<'p>(
         .vertex_elements
         .iter()
         .map(|e| i64::from(e.usage_index))
-        .filter(|u| !p.inputs.iter().any(|i| i64::from(i.3) == *u))
+        .filter(|u| !p.inputs.iter().any(|i| i64::from(i.3) == *u) && !p.derived.iter().any(|d| i64::from(d.0) == *u))
+        .collect();
+    // inputs made from others (a vertex re-laid in DICE's layout: plan::relaid_map)
+    ps_if.derived_inputs = p
+        .derived
+        .iter()
+        .map(|&(u, d)| {
+            let e = match d {
+                plan::Derived::Binormal { normal, tangent, position } => format!(
+                    "float4(cross(float4(vin.t{tangent}).xyz, float4(vin.t{normal}).xyz) * float4(vin.t{position}).w, 1.0)"
+                ),
+                plan::Derived::PositionW1 => format!("float4(float4(vin.t{u}).xyz, 1.0)"),
+            };
+            (i64::from(u), e)
+        })
         .collect();
     ps_if.instanced = p.instanced && !own_streams;
     ps_if.bones_as_world = p.kind == 9;

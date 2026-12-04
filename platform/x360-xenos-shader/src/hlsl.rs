@@ -203,6 +203,10 @@ pub struct Interface {
     /// Vertex inputs (usage indices) the PC side has no element for (a stream the engine does not feed: BFBC1's
     /// undergrowth stream 2, which DICE's layouts and programs do not have): a fetch of one reads zero.
     pub absent_inputs: Vec<i64>,
+    /// Vertex inputs (usage indices) the PC layout does not hold but makes from others: a fetch of one reads this
+    /// float4 expression of the declared inputs (`vin.t<n>`) instead - a binormal from the normal, the tangent and
+    /// the position's w where a vertex was re-laid in a layout without one.
+    pub derived_inputs: Vec<(i64, String)>,
     /// Shader model 3 pixel shaders (SC1b-2b, the Dx9 terrain patches fxc cannot fit in 32 temporaries): a 2D
     /// fetch inside a branch samples with `tex2Dgrad`, its gradients computed once from the interpolated
     /// coordinates (`ddx` / `ddy` at the top) and carried through the code's linear arithmetic, so fxc may branch
@@ -236,6 +240,7 @@ impl Interface {
             texture_dims: HashMap::new(),
             fetch_override: HashMap::new(),
             absent_inputs: Vec::new(),
+            derived_inputs: Vec::new(),
             grad_from_base: false,
         }
     }
@@ -1160,6 +1165,11 @@ impl<'a> Emitter<'a> {
                     .get(&address)
                     .copied()
                     .ok_or_else(|| terr(format!("vfetch at {address} has no vertex element")))?;
+                if let Some((_, expr)) = self.iface.derived_inputs.iter().find(|(u, _)| *u == i64::from(el)) {
+                    let expr = expr.clone();
+                    self.fetch_write(ins, &expr);
+                    return Ok(());
+                }
                 if self.iface.absent_inputs.contains(&i64::from(el)) {
                     self.fetch_write(ins, "float4(0.0, 0.0, 0.0, 0.0)");
                     return Ok(());
