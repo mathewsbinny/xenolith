@@ -79,3 +79,39 @@ offset, the instance stream never mapped) and C (meshless billboards), not the l
 
 **Consequence.** BFBC1 meshes and their shader databases must be re-ported together (port-bfbc1, then
 bfbc1-level-shaders): new databases over meshes of the old strides would read the vertices wrong.
+
+<a id="bfo-data5"></a>
+## BFO-DATA5 (2026-12-04): the shader ratchet and the corpus tests off Project OPFOR's folders (branch `bfo-data5`)
+
+Release builds, this PC, under the build-slot script; no variable set (the new defaults).
+
+| Test | Reads | Result | Time |
+|---|---|---|---|
+| `shader_ratchet` `bf1943_wake_island_s_donor_ratchet` | battlefield-opfor `modules\bf1943\levels\wake_island_s\level-00.fbrb.ww2base` + `ww2_common`; DICE twins from bfo's `mp_common` (`--dice`) | pass, re-baselined | 109-141 s (114 s alone) |
+| `shader_ratchet` `onslaught_ons_mp_002_ratchet` | unchanged | pass | in the same 113 s run |
+| `frostbite-core` `corpus` | `<data root>\work\prepared-levels\bfbc2` (47,049 .dbx, 32,224 distinct) | 31,066 checked against DbxEdit, 0 differ | 10.1 s (20 s test) |
+| `frostbite-core` `fbrb_corpus` | battlefield-opfor `engine` + `modules` | 1,435 bundles, 1,102,334 entries, 42.69 GB, 0 refused | 25.1 s |
+
+**The ratchet's baseline.** Its twin list (`_rounds\sc1b-2\analysis\stock_meshes.txt`) was gone, and a missing list
+was read as no twins: on current main, and on `ac24fac` before RX-BF43-A, with Project OPFOR's Wake as before, the
+test failed with `matched` planned 2 -> 34 (Dx10/11), 48 -> 80 (Dx9) and two newly failing entries (`House_06_8x8`
+`bricks_t01`, `ConcreteBlock_S_01_Mesh_Material`), meshes the list had kept on DICE's shaders. The test now finds the
+twins as battlefield-opfor's port does (`--dice` mp_common, RX-BF43-4: 729 twins). Same code, same configuration, the
+two inputs:
+
+| Dx | OPFOR's Wake (Nov 16) | bfo's `.ww2base` (Nov 26) | old baseline |
+|---|---|---|---|
+| 9 | programs 29,783, matched 49/51 | programs 29,752, matched 49/51 | 29,783, 46/48 |
+| 10 | 29,875, 3/5 | 29,844, 3/5 | 29,875, 0/2 |
+| 11 | 18,979, 3/5 | 18,968, 3/5 | 18,979, 0/2 |
+
+Every count and failed entry is the same on both inputs; only the program totals differ (-31, -31, -11), and those
+follow the inputs' own databases (`shaderdb-stats`: bfo's `.ww2base` holds 29,780 / 18,936 / 29,774 programs for
+Dx10 / Dx11 / Dx9 against OPFOR's 29,867 / 18,975 / 29,619: another WW2 build, AUD-D4). `matched` +3 on each Dx is
+the translator (RX-BF43-A's relaid layouts), locked in. bfo's `level-00.fbrb` itself is not read: it is xenolith's
+own output (the port keeps the WW2 pipeline's level as `.ww2base`). `max_ms` stays 180,000: the same build took
+109-141 s.
+
+**The corpus.** The fingerprints are keyed by content: the retail install's prepared `navkit\common`, `mp_005` and 12
+more Dist levels (`bfbc2 prepare_level <lv> --opfor <game install>`, 113 s, +4.7 GB, 6.3 GB in all) hold 31,066 of
+the 31,404 (the test asks for 31,000; Project OPFOR's work held 31,082, the other 16 in Dist levels not prepared here).

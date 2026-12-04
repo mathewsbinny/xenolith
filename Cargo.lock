@@ -1143,6 +1143,7 @@ dependencies = [
  "flate2",
  "proptest",
  "rayon",
+ "serde_json",
  "sha1_smol",
  "thiserror 2.0.21",
 ]
