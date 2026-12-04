@@ -170,5 +170,24 @@ fn bundles_and_partitions_round_trip() {
             t.refused.len(),
             t.dbx_fail.len()
         );
+        // round TEST-PRUNE1: the tally was only printed, so a bundle or partition that did not come back still passed
+        assert!(
+            t.field_mismatch.is_empty() && t.refused.is_empty() && t.dbx_fail.is_empty(),
+            "{dir}: {} header or data mismatches, {} bundles refused, {} partitions that did not come back",
+            t.field_mismatch.len(),
+            t.refused.len(),
+            t.dbx_fail.len()
+        );
+        assert_eq!(t.stored_byte_exact, t.stored, "{dir}: stored bundles byte for byte");
+        assert_eq!(
+            t.zipped_payload_identical,
+            t.bundles - t.stored,
+            "{dir}: zipped bundles' payloads identical"
+        );
+        assert_eq!(
+            (t.dbx_edit_exact, t.dbx_reimport_exact),
+            (t.dbx, t.dbx),
+            "{dir}: partitions byte for byte"
+        );
     }
 }
