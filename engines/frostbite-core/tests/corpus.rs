@@ -38,7 +38,11 @@ fn data_root() -> Option<PathBuf> {
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .filter(|v| v.get("format").and_then(serde_json::Value::as_str) == Some("bfbc2-settings/1"))
-        .and_then(|v| v.get("data_root").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("data_root")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
         .filter(|s| !s.is_empty())
     {
         return Some(PathBuf::from(v));

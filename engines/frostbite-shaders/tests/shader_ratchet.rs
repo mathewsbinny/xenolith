@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -412,9 +412,19 @@ fn bf1943_wake_island_s_donor_ratchet() {
     let mut logs = Vec::new();
     let t0 = Instant::now();
     let twins = HashSet::new();
-    bundles::bf1943_level(&xbox, &pc, &shared, &dice, &[], &out_bundle, false, &twins, &mut |line| {
-        logs.push(line.to_owned());
-    })
+    bundles::bf1943_level(
+        &xbox,
+        &pc,
+        &shared,
+        &dice,
+        &[],
+        &out_bundle,
+        false,
+        &twins,
+        &mut |line| {
+            logs.push(line.to_owned());
+        },
+    )
     .expect("bf1943_level succeeded");
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     let _ = fs::remove_file(&out_bundle);

@@ -44,8 +44,7 @@ fn corpus() -> Option<Vec<PathBuf>> {
             .map(|a| a.join("battlefield-opfor"))
             .find(|d| d.join("engine").is_dir())
     })?;
-    (bfo.join("engine").is_dir() && bfo.join("modules").is_dir())
-        .then(|| vec![bfo.join("engine"), bfo.join("modules")])
+    (bfo.join("engine").is_dir() && bfo.join("modules").is_dir()).then(|| vec![bfo.join("engine"), bfo.join("modules")])
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
