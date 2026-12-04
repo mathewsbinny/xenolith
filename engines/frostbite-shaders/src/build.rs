@@ -105,6 +105,10 @@ pub struct Summary {
     pub systems: Report,
     /// Entries cloned for source materials the base lacked.
     pub cloned: usize,
+    /// The source's engine entries the base lacked, cloned from DICE's entry drawn the same way: (entry, template).
+    pub system_clones: Vec<(String, String)>,
+    /// The source's engine entries the base lacks that no DICE entry draws the same way (left out of the database).
+    pub system_unmatched: Vec<String>,
     /// Mesh parts registered or re-pointed to the source's layouts.
     pub parts: usize,
     /// Layouts made for source vertex formats no stock layout has.
@@ -517,6 +521,15 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     sum.cloned = cloned.1;
     let mut db = reparse(&store, &cloned.0, dx)?;
     let (w_patches, w_strips) = terrain_templates(&store, &mut db, &kind, w, dx)?;
+    // the source's engine entries the base lacks (a terrain's water and undergrowth cache), cloned from DICE's own
+    // entry drawn the same way, so the systems pass below translates their programs (RX-BC1-2)
+    {
+        let all_w: BTreeSet<Vec<u8>> = w.entries.iter().map(|e| e.name.to_vec()).collect();
+        let engine = engine_entries(&all_w, &w_strips, &w_patches);
+        let (done, none) = system_templates(&store, &mut db, &kind, w, &engine, dx)?;
+        sum.system_clones = done.iter().map(|(n, t)| (latin(n), latin(t))).collect();
+        sum.system_unmatched = none.iter().map(|n| latin(n)).collect();
+    }
 
     // 4. translation
     let scope = |set: &BTreeSet<Vec<u8>>| -> Option<HashSet<Vec<u8>>> {
@@ -1758,26 +1771,7 @@ fn terrain_templates<'a>(
         let Some(t) = tpl else { continue };
         for en in set {
             if !have.contains(en) {
-                // the template's textures replaced by the source entry's, role for role (the program a renderer
-                // keeps where the source's shader cannot be made then draws the source's own layers)
-                let dk = kinds_of(dtex.get(t).map_or(&[][..], Vec::as_slice));
-                let xk = kinds_of(wtex.get(en).map_or(&[][..], Vec::as_slice));
-                let mut remap: Vec<(String, String)> = Vec::new();
-                for (k, dnames) in &dk {
-                    if let Some(xn) = xk.get(k).filter(|x| !x.is_empty()) {
-                        for (j, dn) in dnames.iter().enumerate() {
-                            let x = &xn[j.min(xn.len() - 1)];
-                            if dn != x && x.len() < 126 && !remap.iter().any(|(a, _)| a.as_bytes() == dn.as_slice()) {
-                                remap.push((latin(dn), latin(x)));
-                            }
-                        }
-                    }
-                }
-                if m.clone_entry_from_self(st, &latin(t), &latin(en), &remap, "sc1_terrain_tpl")
-                    .is_err()
-                {
-                    let _ = m.clone_entry_from_self(st, &latin(t), &latin(en), &[], "sc1_terrain_tpl");
-                }
+                clone_template(&mut m, st, t, en, &dtex, &wtex, "sc1_terrain_tpl");
             }
         }
     }
@@ -1785,6 +1779,180 @@ fn terrain_templates<'a>(
     *db =
         shaderdb::parse((&store).keep(&bytes), parse_kind(dx), false).map_err(|e| format!("terrain templates: {e}"))?;
     Ok((patches, strips))
+}
+
+/// `template` cloned under `name` with the template's textures replaced by the source entry's, role for role (the
+/// program a renderer keeps where the source's shader cannot be made then draws the source's own textures).
+fn clone_template<'a>(
+    m: &mut Merger<'a>,
+    st: &dyn Store<'a>,
+    template: &[u8],
+    name: &[u8],
+    dtex: &HashMap<Vec<u8>, Vec<(u8, u8, Vec<u8>)>>,
+    wtex: &HashMap<Vec<u8>, Vec<(u8, u8, Vec<u8>)>>,
+    label: &str,
+) {
+    let dk = kinds_of(dtex.get(template).map_or(&[][..], Vec::as_slice));
+    let xk = kinds_of(wtex.get(name).map_or(&[][..], Vec::as_slice));
+    let mut remap: Vec<(String, String)> = Vec::new();
+    for (k, dnames) in &dk {
+        if let Some(xn) = xk.get(k).filter(|x| !x.is_empty()) {
+            for (j, dn) in dnames.iter().enumerate() {
+                let x = &xn[j.min(xn.len() - 1)];
+                if dn != x && x.len() < 126 && !remap.iter().any(|(a, _)| a.as_bytes() == dn.as_slice()) {
+                    remap.push((latin(dn), latin(x)));
+                }
+            }
+        }
+    }
+    let (t, n) = (latin(template), latin(name));
+    if m.clone_entry_from_self(st, &t, &n, &remap, label).is_err() {
+        let _ = m.clone_entry_from_self(st, &t, &n, &[], label);
+    }
+}
+
+/// An entry's main-pass draws: (fragment name, or its GUID where the database names none; vertex layout GUID).
+fn main_draws(db: &ShaderDb<'_>, guid: &[u8]) -> BTreeSet<(Vec<u8>, Vec<u8>)> {
+    db.groups
+        .iter()
+        .filter(|(g, _)| *g == guid)
+        .flat_map(|(_, v)| v.iter())
+        .filter_map(|&i| db.keys.get(usize::from(i)))
+        .filter(|k| k.get(0x30) == Some(&0))
+        .filter_map(|k| {
+            let fg = k.get(16..32)?;
+            let frag = db
+                .fragments
+                .iter()
+                .find(|f| f.guid == fg)
+                .map_or_else(|| fg.to_vec(), |f| f.name.to_vec());
+            Some((frag, k.get(32..48)?.to_vec()))
+        })
+        .collect()
+}
+
+/// A set of main-pass draws (see [`main_draws`]).
+type Draws = BTreeSet<(Vec<u8>, Vec<u8>)>;
+
+/// The source's meshless engine entries the database lacks (RX-BC1-2: a terrain's own water and undergrowth cache,
+/// BFBC1's `Shaders/WaterRiver`), each with the database's entry DICE draws the same way, or `None`: the same
+/// fragments on the PC twins of the source's vertex layouts. A console layout's PC twin is read from the engine
+/// entries both databases have (BFBC1's and BFBC2's `Shaders/WaterOcean` / `WaterLakeOutlet`: the Xbox water vertex
+/// `9e63db07...` is DICE's PC `fca15f81...`), else it is its own GUID in PC byte order (the undergrowth cache's
+/// `Generate2d` layout). A terrain's own entry (`Terrains/MP_012/Shaders/MP12_Water`, `MP12_UGcache`) is preferred.
+fn system_template_choice(
+    db: &ShaderDb<'_>,
+    w: &ShaderDb<'_>,
+    engine: &BTreeSet<Vec<u8>>,
+) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let have: HashMap<&[u8], &[u8]> = db.entries.iter().map(|e| (&*e.name, e.guid)).collect();
+    let missing: Vec<&Named<'_>> = w
+        .entries
+        .iter()
+        .filter(|e| engine.contains(&*e.name) && !have.contains_key(&*e.name))
+        .collect();
+    if missing.is_empty() {
+        return Vec::new();
+    }
+    let is_engine = |low: &[u8]| ENGINE_ENTRIES.iter().any(|p| low.starts_with(p.as_bytes()));
+    // the console layouts' PC twins, from the engine entries both have (one layout per fragment on each side)
+    let pc_layouts: HashSet<&[u8]> = db.layouts.iter().filter_map(|r| r.get(..16)).collect();
+    let mut twin: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    for e in &w.entries {
+        let Some(&pg) = have.get(&*e.name) else { continue };
+        if !is_engine(&e.name.to_ascii_lowercase()) {
+            continue;
+        }
+        let (xd, pd) = (main_draws(w, e.guid), main_draws(db, pg));
+        for (f, xl) in &xd {
+            let mut pcs = pd.iter().filter(|(pf, _)| pf == f);
+            if let (Some((_, pl)), None) = (pcs.next(), pcs.next())
+                && xd.iter().filter(|(xf, _)| xf == f).count() == 1
+            {
+                twin.entry(xl.clone()).or_insert_with(|| pl.clone());
+            }
+        }
+    }
+    let pc_of = |xl: &[u8]| -> Option<Vec<u8>> {
+        twin.get(xl).cloned().or_else(|| {
+            let s = swap_guid(xl);
+            pc_layouts.contains(s.as_slice()).then_some(s)
+        })
+    };
+    // the database's engine entries by their main-pass draws: a terrain's own entry first (DICE's level water /
+    // cache), then the database's order
+    let mut order: Vec<&Named<'_>> = db
+        .entries
+        .iter()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            is_engine(&low)
+                && !low
+                    .windows(PATCHES.len())
+                    .any(|x| x.eq_ignore_ascii_case(PATCHES.as_bytes()))
+                && !low
+                    .windows(UGMASK.len())
+                    .any(|x| x.eq_ignore_ascii_case(UGMASK.as_bytes()))
+        })
+        .collect();
+    order.sort_by_key(|e| !e.name.to_ascii_lowercase().starts_with(b"terrains/"));
+    let mut by_draws: BTreeMap<Draws, Vec<u8>> = BTreeMap::new();
+    for e in order {
+        let d = main_draws(db, e.guid);
+        if !d.is_empty() {
+            by_draws.entry(d).or_insert_with(|| e.name.to_vec());
+        }
+    }
+    missing
+        .into_iter()
+        .map(|e| {
+            let want: Option<Draws> = main_draws(w, e.guid)
+                .into_iter()
+                .map(|(f, xl)| pc_of(&xl).map(|pl| (f, pl)))
+                .collect();
+            let t = want.filter(|s| !s.is_empty()).and_then(|s| by_draws.get(&s).cloned());
+            (e.name.to_vec(), t)
+        })
+        .collect()
+}
+
+/// [`system_template_choice`]'s entries cloned under their own names from their templates (textures role for role);
+/// the source's programs are then translated over the clones like every engine entry ([`build`]'s systems pass).
+/// Returns (entry, template) for each clone and the entries no DICE entry draws the same way (left out).
+///
+/// # Errors
+/// The merged database does not parse back.
+#[allow(clippy::type_complexity)]
+fn system_templates<'a>(
+    store: &'a ArenaStore,
+    db: &mut ShaderDb<'a>,
+    kind: &Kind,
+    w: &ShaderDb<'_>,
+    engine: &BTreeSet<Vec<u8>>,
+    dx: u32,
+) -> Res<(Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>)> {
+    let choice = system_template_choice(db, w, engine);
+    if choice.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let dtex = entry_textures(db);
+    let wtex = entry_textures(w);
+    let mut m = Merger::new(db.clone(), kind.clone(), Vec::new(), false).map_err(|e| e.to_string())?;
+    let st: &dyn Store<'_> = &store;
+    let (mut cloned, mut none) = (Vec::new(), Vec::new());
+    for (name, t) in choice {
+        match t {
+            Some(t) => {
+                clone_template(&mut m, st, &t, &name, &dtex, &wtex, "rx_bc1_system_tpl");
+                cloned.push((name, t));
+            }
+            None => none.push(name),
+        }
+    }
+    let bytes = m.finish().map_err(|e| e.to_string())?;
+    *db =
+        shaderdb::parse((&store).keep(&bytes), parse_kind(dx), false).map_err(|e| format!("system templates: {e}"))?;
+    Ok((cloned, none))
 }
 
 /// `to_latin` for callers naming entries by `&str`.
@@ -1895,5 +2063,96 @@ mod tests {
         assert_eq!(paired.len(), 2);
         assert_eq!(paired[0].1, b"Objects/Undergrowth/Bush_Mesh/Beach_grass_01");
         assert_eq!(paired[1].1, b"Objects/Undergrowth/Bush_Mesh/Smallplant_01");
+    }
+
+    /// A program key of a main pass (key byte 0x30 = 0) or a shadow pass (5) on a fragment and a vertex layout.
+    fn key(frag: [u8; 16], layout: [u8; 16], pass: u8) -> Vec<u8> {
+        let mut k = vec![0u8; 0x40];
+        k[16..32].copy_from_slice(&frag);
+        k[32..48].copy_from_slice(&layout);
+        k[0x30] = pass;
+        k
+    }
+
+    /// RX-BC1-2: a terrain's water and undergrowth cache the base lacks take DICE's own entry drawn the same way as
+    /// their template: the water through the console water layout's PC twin (read from `Shaders/WaterOcean`, which
+    /// both have), the cache through its layout GUID in PC byte order; a terrain's own entry is preferred over a
+    /// shared one, and an entry no DICE entry draws the same way has none.
+    #[test]
+    fn rx_bc1_2_system_entries_take_the_entry_drawn_the_same_way() {
+        let (zero, ocean_f, gen_f) = ([0u8; 16], [1u8; 16], [2u8; 16]);
+        let (x_water, pc_water) = ([0x9e; 16], [0xfc; 16]);
+        let pc_cache: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let x_cache: [u8; 16] = swap_guid(&pc_cache).try_into().unwrap();
+        let other: [u8; 16] = [0x77; 16];
+        let gids: Vec<[u8; 16]> = (0..8u8).map(|i| [0xa0 + i; 16]).collect();
+        let layout = |g: [u8; 16]| -> Vec<u8> { [g.as_slice(), &[0u8; 73]].concat() };
+        let keys_pc = [
+            key(ocean_f, pc_water, 0),
+            key(zero, pc_water, 0),
+            key(zero, pc_water, 5),
+            key(gen_f, pc_cache, 0),
+        ];
+        let keys_x = [
+            key(ocean_f, x_water, 0),
+            key(zero, x_water, 0),
+            key(gen_f, x_cache, 0),
+            key(zero, other, 0),
+        ];
+        let lay_pc = [layout(pc_water), layout(pc_cache)];
+        fn named<'a>(n: &'a str, g: &'a [u8]) -> Named<'a> {
+            Named {
+                name: std::borrow::Cow::Borrowed(n.as_bytes()),
+                guid: g,
+            }
+        }
+        let g: Vec<&[u8]> = gids.iter().map(<[u8; 16]>::as_slice).collect();
+        let frags_pc = [
+            named("Systems/Water/WaterOceanFragment", &[1u8; 16]),
+            named("Systems/Terrain/Fragment/Generate2d", &[2u8; 16]),
+        ];
+        let db = ShaderDb {
+            keys: keys_pc.iter().map(Vec::as_slice).collect(),
+            layouts: lay_pc.iter().map(Vec::as_slice).collect(),
+            fragments: frags_pc.to_vec(),
+            entries: vec![
+                named("Shaders/WaterOcean", g[0]),
+                named("Shaders/WaterLakeOutlet", g[1]),
+                named("Terrains/MP_012/Shaders/MP12_Water", g[2]),
+                named("Terrains/MP_012/Shaders/MP12_UGcache", g[3]),
+            ],
+            groups: vec![(g[0], vec![0]), (g[1], vec![1, 2]), (g[2], vec![1]), (g[3], vec![3])],
+            ..ShaderDb::default()
+        };
+        let w = ShaderDb {
+            big_endian: true,
+            keys: keys_x.iter().map(Vec::as_slice).collect(),
+            fragments: frags_pc.to_vec(),
+            entries: vec![
+                named("Shaders/WaterOcean", g[4]),
+                named("Terrains/MP_Harbour/Shaders/Harbor_Waterlake", g[5]),
+                named("Terrains/MP_Harbour/Shaders/MP_Harbor__UgCashe", g[6]),
+                named("Shaders/Unknown", g[7]),
+            ],
+            groups: vec![(g[4], vec![0]), (g[5], vec![1]), (g[6], vec![2]), (g[7], vec![3])],
+            ..ShaderDb::default()
+        };
+        let engine: BTreeSet<Vec<u8>> = w.entries.iter().map(|e| e.name.to_vec()).collect();
+        let got = system_template_choice(&db, &w, &engine);
+        let got: Vec<(String, Option<String>)> = got.iter().map(|(n, t)| (latin(n), t.as_deref().map(latin))).collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "Terrains/MP_Harbour/Shaders/Harbor_Waterlake".to_owned(),
+                    Some("Terrains/MP_012/Shaders/MP12_Water".to_owned())
+                ),
+                (
+                    "Terrains/MP_Harbour/Shaders/MP_Harbor__UgCashe".to_owned(),
+                    Some("Terrains/MP_012/Shaders/MP12_UGcache".to_owned())
+                ),
+                ("Shaders/Unknown".to_owned(), None),
+            ]
+        );
     }
 }

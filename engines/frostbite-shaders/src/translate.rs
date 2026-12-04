@@ -1161,6 +1161,16 @@ fn parse_trees(
         .collect()
 }
 
+/// Whether a source program's input on vertex stream `stream` is read per instance: stream 0 never; another stream
+/// at the rate DICE's template program reads it, else per instance (Xenos instancing: undergrowth's instance rows).
+/// A terrain patch reads every stream per vertex (RX-BC1-1): DICE's PC patch programs have no per-instance element
+/// (2,484 patch program keys in the Dx11 databases of the 14 donor levels; the second mask atlas pair, `TEXCOORD2`
+/// `R16G16B16A16_SNORM` on stream 2 at 0, is per vertex in the 422 that read it), so a patch whose template reads no stream 2
+/// itself must not take the instancing default - D3D11 refused the input layout of every such draw.
+fn per_instance(patch: bool, stream: u32, rates: &BTreeMap<u32, bool>) -> bool {
+    stream > 0 && !patch && rates.get(&stream).copied().unwrap_or(true)
+}
+
 fn work_key(it: &Work, mk: &Make<'_>) -> String {
     let mut types: Vec<(i64, String)> = it.vs.vs_inputs.clone();
     types.sort();
@@ -1243,7 +1253,7 @@ fn plan_program<'p>(
     let mut inputs: Vec<(u32, u32, u32, u32, bool)> = p
         .inputs
         .iter()
-        .map(|&(s, o, f, u)| (s, o, f, u, s > 0 && rates.get(&s).copied().unwrap_or(true)))
+        .map(|&(s, o, f, u)| (s, o, f, u, per_instance(p.patch, s, &rates)))
         .collect();
     let types: Vec<(i64, String)> = inputs
         .iter()
@@ -2038,5 +2048,25 @@ mod sc1b_tests {
         assert!(plan::is_billboard_entry(b"Systems/Overgrowth/DefaultBillboardShader"));
         assert!(plan::is_billboard_entry(b"Objects/Trees/Pine_Impostor"));
         assert!(!plan::is_billboard_entry(b"Objects/Props/Crate/Crate_Shader"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RX-BC1-1: a patch's stream 2 (`TEXCOORD2`, the second mask atlas pair) is per vertex even when its template
+    /// reads no stream 2; another program's undeclared stream keeps the instancing default, a declared one its rate.
+    #[test]
+    fn rx_bc1_1_patch_streams_are_per_vertex() {
+        let none = BTreeMap::new();
+        assert!(!per_instance(true, 2, &none));
+        assert!(!per_instance(true, 1, &none));
+        assert!(!per_instance(false, 0, &none));
+        assert!(per_instance(false, 1, &none));
+        let rates = BTreeMap::from([(1, false), (2, true)]);
+        assert!(!per_instance(false, 1, &rates));
+        assert!(per_instance(false, 2, &rates));
+        assert!(!per_instance(true, 2, &rates));
     }
 }
