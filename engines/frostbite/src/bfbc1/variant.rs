@@ -9,22 +9,31 @@
 //! `Sound/Vehicles/Land/Truck/Truck_Full_sp02`). The variant has a partition GUID and instance GUIDs of its own, its
 //! asset's `Name` is the new partition name, and the level's references point at it.
 //!
-//! [`rename_shadowing_partitions`] does the same to a deduplicated BFBC1 level: every kept `.dbx` whose name a live
-//! common entry also has becomes `<name>_<tag>` (the tag from [`variant_tag`]), with
+//! [`rename_shadowing_partitions`] does the same to a deduplicated BFBC1 level for each kept `.dbx` under a common name
+//! that is the level's own asset: one the loaded partitions use an instance of that only the common copy has (see
+//! `own_assets`; the 645-657 dangling imports per SP level behind the load crash at 0x5AC4DD / 0x58FA09). It becomes
+//! `<name>_<tag>` (the tag from [`variant_tag`]), with
 //! - a new partition GUID and new instance GUIDs (name-based, UUID version 5, so a re-port gives the same GUIDs);
 //! - every reference to it in the level's partitions rewritten (`<name>/<guid>` to `<name>_<tag>/<new guid>`, and
 //!   the partition's own GUID references); a reference to an instance only the common copy has keeps pointing at the
 //!   common partition, which now loads unshadowed;
 //! - every mesh set resource's shader-set reference to it rewritten, and its LOD settings name;
-//! - every value spelling the old partition name (its asset's `Name`, a weapon's `WeaponAssetName`, a static model group
-//!   member's `Name`) and the instance's `id` renamed too, unless a resource carries that name: resources keep their
-//!   names (a mesh, a wave, an animation is looked up by its asset's `Name`), so an asset bound to one keeps the name
-//!   it is bound by.
+//! - every value spelling the old partition name (its asset's `Name`, a weapon's `WeaponAssetName`, a static model
+//!   group member's `Name`) and the instance's `id` renamed too;
+//! - the resources its asset is bound to by name renamed with it (`Truck_Mesh.res`, `Truck_Mesh_lod0_data.res` to
+//!   `Truck_Mesh_sp06.res`, `Truck_Mesh_sp06_lod0_data.res`): a resource belongs to the longest partition name it is
+//!   or starts with followed by `_`. A bound resource only the common bundle has is copied under the new name, so the
+//!   variant and the common asset never share a `Name` (two assets of one name leave one of them without its
+//!   resource).
 //!
+//! A level copy that keeps every instance the loaded partitions use is the common asset itself in BFBC1's form (the
+//! port keeps its partition and instance GUIDs) and keeps the common name, replacing the common copy for the level as a
+//! patch does; renaming those too made DICE's versions load next to the level's BFBC1 parts (see `own_assets`).
 //! The level's other values are left as they are; [`shadow_check`] counts what still shadows and what dangles.
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use crate::dbxedit::{self, EditDbx, NodeId};
 use crate::fbrb::{Bundle, BundleEntry};
@@ -65,8 +74,10 @@ pub struct VariantReport {
     pub refs_left_on_common: usize,
     /// Values spelling a renamed partition's name (`Name`, `WeaponAssetName` ...) renamed with it.
     pub names_renamed: usize,
-    /// A renamed partition's own values spelling its name, kept because a resource carries that name.
-    pub names_kept_for_resources: usize,
+    /// Level resources renamed with the partition their asset is bound to.
+    pub resources_renamed: usize,
+    /// Common resources bound to a renamed partition that the level lacked, copied under the new name.
+    pub resources_copied: usize,
     /// Mesh set resources whose shader-set references (or LOD settings name) were rewritten.
     pub mesh_sets_rewritten: usize,
 }
@@ -109,7 +120,10 @@ fn name_guid(name: &str) -> String {
     if let Some(v) = b.get_mut(8) {
         *v = (*v & 0x3F) | 0x80;
     }
-    let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
+    let hex: String = b.iter().fold(String::with_capacity(32), |mut h, x| {
+        let _ = write!(h, "{x:02X}");
+        h
+    });
     format!(
         "{}-{}-{}-{}-{}",
         hex.get(0..8).unwrap_or_default(),
@@ -165,8 +179,8 @@ fn map_ref(r: &str, own: Option<&Variant>, variants: &BTreeMap<String, Variant>,
     own.guids.get(&r.to_ascii_uppercase()).map(|new| case_like(r, new))
 }
 
-/// Renames every `.dbx` of `level` that a live entry of `common` also names to DICE's level-variant name
-/// (`<name>_<tag>`), with its own GUIDs, and points the level's references at it (see the module documentation).
+/// Renames each `.dbx` of `level` that is the level's own asset under the name of a live `common` entry to DICE's
+/// level-variant name (`<name>_<tag>`), with its own GUIDs, and points the level's references at it (module docs).
 ///
 /// # Errors
 /// A partition or mesh set that cannot be read or written back, or a new name the level or the common bundle already
@@ -190,19 +204,16 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
         .chain(level.entries.iter())
         .map(|e| lower_path(&e.name))
         .collect();
-    // the names resources are bound by (an asset's `Name`): every live resource of either bundle, without `.res`
-    let resource_names: BTreeSet<String> = common
+    // every partition name of either bundle: a resource belongs to the longest one it is or extends with `_`
+    let dbx_stems: BTreeSet<String> = common
         .entries
         .iter()
         .chain(level.entries.iter())
-        .filter(|e| !e.data.is_empty() && !e.is_deleted() && e.type_name != "<non-resource>")
-        .map(|e| {
-            let l = lower_path(&e.name);
-            l.strip_suffix(".res").map(str::to_owned).unwrap_or(l)
-        })
+        .filter_map(|e| lower_path(&e.name).strip_suffix(".dbx").map(str::to_owned))
         .collect();
 
-    // 1. the partitions to rename and their GUIDs
+    // 1. the partitions to rename (the level's own assets under a common name) and their GUIDs
+    let own = own_assets(level, common)?;
     let mut variants: BTreeMap<String, Variant> = BTreeMap::new();
     let mut targets: Vec<usize> = Vec::new();
     for (i, e) in level.entries.iter().enumerate() {
@@ -211,6 +222,9 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
             continue;
         }
         let stem = lower.strip_suffix(".dbx").unwrap_or(&lower);
+        if !own.contains(stem) {
+            continue;
+        }
         let new_lower = format!("{stem}{suffix}");
         if all_names.contains(&format!("{new_lower}.dbx")) {
             return Err(format!("{}: the variant name {new_lower}.dbx is taken", e.name));
@@ -260,20 +274,13 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
                 report.refs_rewritten += 1;
             }
             // a value spelling a renamed partition's path names its asset (`Name`, `WeaponAssetName`, a static model
-            // group member's `Name`): it follows, unless a resource carries that name (then the asset keeps it)
+            // group member's `Name`): it follows (the asset's resources follow too, step 4)
             let Some(text) = d.text(n).map(|t| utf8(t).to_owned()) else {
                 continue;
             };
-            let lt = lower_path(&text);
-            let Some(v) = variants.get(&lt) else {
+            let Some(v) = variants.get(&lower_path(&text)) else {
                 continue;
             };
-            if resource_names.contains(&lt) {
-                if own.is_some() && lt == stem {
-                    report.names_kept_for_resources += 1;
-                }
-                continue;
-            }
             d.set_text(n, format!("{text}{}", v.suffix).as_bytes())
                 .map_err(|x| format!("{}: {x}", e.name))?;
             report.names_renamed += 1;
@@ -299,12 +306,11 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
                     edits.push((inst, b"guid", case_like(utf8(g), new)));
                 }
                 // the instance's id follows its renamed Name (DICE: `id="Humvee_sp05"`)
-                let renamed_name = !resource_names.contains(&stem)
-                    && d.walk(inst).into_iter().any(|n| {
-                        d.attr(n, b"name") == Some(b"Name".as_slice())
-                            && d.text(n)
-                                .is_some_and(|t| lower_path(utf8(t)) == format!("{stem}{suffix}"))
-                    });
+                let renamed_name = d.walk(inst).into_iter().any(|n| {
+                    d.attr(n, b"name") == Some(b"Name".as_slice())
+                        && d.text(n)
+                            .is_some_and(|t| lower_path(utf8(t)) == format!("{stem}{suffix}"))
+                });
                 if renamed_name
                     && let Some(id) = d.attr(inst, b"id")
                     && utf8(id).eq_ignore_ascii_case(&basename)
@@ -367,7 +373,7 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
         }
     }
 
-    // 4. the entries' names
+    // 4. the entries' names: the partitions, then the resources bound to them
     for i in targets {
         if let Some(e) = level.entries.get_mut(i) {
             let old = e.name.clone();
@@ -376,7 +382,52 @@ pub fn rename_shadowing_partitions(level: &mut Bundle, common: &Bundle, tag: &st
             report.renamed.push((old, e.name.clone()));
         }
     }
+    let mut level_names: BTreeSet<String> = BTreeSet::new();
+    for e in &mut level.entries {
+        if e.type_name == "<non-resource>" || e.data.is_empty() {
+            level_names.insert(lower_path(&e.name));
+            continue;
+        }
+        if let Some(new) = bound_name(&e.name, &dbx_stems, &variants) {
+            e.name = new;
+            report.resources_renamed += 1;
+        }
+        level_names.insert(lower_path(&e.name));
+    }
+    for e in common
+        .entries
+        .iter()
+        .filter(|e| live(e) && e.type_name != "<non-resource>")
+    {
+        if let Some(new) = bound_name(&e.name, &dbx_stems, &variants)
+            && level_names.insert(lower_path(&new))
+        {
+            level
+                .entries
+                .push(BundleEntry::new(new, e.type_name.clone(), e.data.clone()).with_flags(e.flags));
+            report.resources_copied += 1;
+        }
+    }
     Ok(report)
+}
+
+/// A resource's name under its owner's variant name, when its owner (the longest partition name it is, or extends with
+/// `_`) is renamed: `Objects/X/Truck_Mesh_lod0_data.res` -> `Objects/X/Truck_Mesh_sp06_lod0_data.res`.
+fn bound_name(name: &str, dbx_stems: &BTreeSet<String>, variants: &BTreeMap<String, Variant>) -> Option<String> {
+    let lower = lower_path(name);
+    let base = lower.strip_suffix(".res").unwrap_or(&lower);
+    let owner = if dbx_stems.contains(base) {
+        Some(base)
+    } else {
+        base.match_indices('_')
+            .rev()
+            .filter_map(|(i, _)| base.get(..i))
+            .find(|p| dbx_stems.contains(*p))
+    }?;
+    let v = variants.get(owner)?;
+    let cut = owner.len();
+    let (head, tail) = (name.get(..cut)?, name.get(cut..)?);
+    Some(format!("{head}{}{tail}", v.suffix))
 }
 
 /// Whether `data` holds `<renamed partition>/` anywhere (any case): a resource that would need the rename.
@@ -437,6 +488,90 @@ fn index_partitions(b: &Bundle) -> Result<PartitionIndex, String> {
     Ok(out)
 }
 
+/// `(partition, instance GUID upper case)` of a reference written in partition `owner` (a bare GUID is local).
+fn split_ref(owner: &str, r: &str) -> (String, String) {
+    match r.rsplit_once('/') {
+        Some((p, g)) => (lower_path(p), g.to_ascii_uppercase()),
+        None => (owner.to_owned(), r.to_ascii_uppercase()),
+    }
+}
+
+/// The shader-set references of a bundle's mesh sets, as `(mesh set name, reference)`.
+fn mesh_set_refs(b: &Bundle) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for e in b.entries.iter().filter(|e| live(e)) {
+        let Some(kind) = meshdata::Kind::of(&e.type_name) else {
+            continue;
+        };
+        if let Ok(set) = meshdata::parse_set(&e.data, kind, false, None) {
+            for lod in &set.lods {
+                for (n, _) in &lod.sets {
+                    out.push((lower_path(&e.name), utf8(n).to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The level partitions under a common name that are the level's own asset, not the common asset in the level's form:
+/// a partition that loads (a common one the level does not replace, or one of the level's) references an instance of
+/// the common copy that the level's copy lacks. Its parts come with it: the shadowing partitions named after it
+/// (`Truck` -> `Truck_Mesh`, `Truck_Havok`, `Truck_DriverAnimTree`, `Truck_Wreck`, as resources are bound by name), so
+/// the common asset that now loads again gets DICE's parts, not the level's BFBC1 ones, and the variant keeps the
+/// level's. Renaming lets common copies load whose own references may find more of them, so this runs until nothing
+/// changes.
+///
+/// A level copy that keeps every instance the loaded partitions use is the common asset in BFBC1's form (the port
+/// keeps the asset's partition and instance GUIDs; `BC1-FIX-06B`, `sp_06`: 1842 of the 1985 copies carry exactly the
+/// common copy's GUIDs). It stays under the common name and replaces the common copy for the level, as before: renaming
+/// it would give the common partitions that use it DICE's version of the asset, next to the level's BFBC1 parts
+/// (renaming all 1985 crashed every SP level in the anim-tree setup at 0xF67A7B).
+fn own_assets(level: &Bundle, common: &Bundle) -> Result<BTreeSet<String>, String> {
+    let lvl = index_partitions(level)?;
+    let com = index_partitions(common)?;
+    let mut level_refs: Vec<(String, String)> = lvl
+        .iter()
+        .flat_map(|(n, (_, refs))| refs.iter().map(move |r| (n.clone(), r.clone())))
+        .collect();
+    level_refs.extend(mesh_set_refs(level));
+    let mut own: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        let common_refs = com
+            .iter()
+            .filter(|(n, _)| !lvl.contains_key(*n) || own.contains(*n))
+            .flat_map(|(n, (_, refs))| refs.iter().map(move |r| (n, r)));
+        let level_refs = level_refs.iter().map(|(n, r)| (n, r));
+        for (owner, r) in common_refs.chain(level_refs) {
+            let (p, g) = split_ref(owner, r);
+            if own.contains(&p) || found.contains(&p) {
+                continue;
+            }
+            if let (Some((lg, _)), Some((cg, _))) = (lvl.get(&p), com.get(&p))
+                && !lg.contains(&g)
+                && cg.contains(&g)
+            {
+                found.insert(p);
+            }
+        }
+        if found.is_empty() {
+            return Ok(own);
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for p in &found {
+            let family = format!("{p}_");
+            parts.extend(
+                lvl.keys()
+                    .filter(|n| n.starts_with(&family) && com.contains_key(*n))
+                    .cloned(),
+            );
+        }
+        own.extend(found);
+        own.extend(parts);
+    }
+}
+
 /// Counts what `level` shadows in `common` and the references that then resolve to nothing (see [`ShadowCheck`]).
 ///
 /// # Errors
@@ -468,18 +603,12 @@ pub fn shadow_check(level: &Bundle, common: &Bundle) -> Result<ShadowCheck, Stri
             _ => false,
         }
     };
-    let split = |owner: &str, r: &str| -> (String, String) {
-        match r.rsplit_once('/') {
-            Some((p, g)) => (lower_path(p), g.to_ascii_uppercase()),
-            None => (owner.to_owned(), r.to_ascii_uppercase()),
-        }
-    };
     for (name, (_, refs)) in &com {
         if lvl.contains_key(name) {
             continue;
         }
         for r in refs {
-            let (p, g) = split(name, r);
+            let (p, g) = split_ref(name, r);
             if is_broken(&p, &g) {
                 out.broken.push(BrokenRef {
                     from_bundle: "common",
@@ -493,20 +622,9 @@ pub fn shadow_check(level: &Bundle, common: &Bundle) -> Result<ShadowCheck, Stri
     for (name, (_, refs)) in &lvl {
         level_refs.extend(refs.iter().map(|r| (name.clone(), r.clone())));
     }
-    for e in level.entries.iter().filter(|e| live(e)) {
-        let Some(kind) = meshdata::Kind::of(&e.type_name) else {
-            continue;
-        };
-        if let Ok(set) = meshdata::parse_set(&e.data, kind, false, None) {
-            for lod in &set.lods {
-                for (n, _) in &lod.sets {
-                    level_refs.push((lower_path(&e.name), utf8(n).to_owned()));
-                }
-            }
-        }
-    }
+    level_refs.extend(mesh_set_refs(level));
     for (name, r) in level_refs {
-        let (p, g) = split(&name, &r);
+        let (p, g) = split_ref(&name, &r);
         if is_broken(&p, &g) {
             out.broken.push(BrokenRef {
                 from_bundle: "level",
@@ -582,6 +700,10 @@ mod tests {
     const VEH: &str = "AAAAAAAA-0000-0000-0000-000000000001";
     const PART_A: &str = "AAAAAAAA-0000-0000-0000-000000000002";
     const PART_B: &str = "AAAAAAAA-0000-0000-0000-000000000003";
+    const P_WALK: &str = "BBBBBBBB-0000-0000-0000-000000000001";
+    const WALK: &str = "BBBBBBBB-0000-0000-0000-000000000002";
+    const P_HAVOK: &str = "BBBBBBBB-0000-0000-0000-000000000003";
+    const HAVOK: &str = "BBBBBBBB-0000-0000-0000-000000000004";
 
     #[test]
     fn variant_tags_follow_dice() {
@@ -603,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bc1_fix_06b_shadowing_partition_becomes_a_dice_style_variant() {
         // DICE's truck (common): vehicle -> part A, part B; a common tarpaulin imports part B
         let common_truck = partition_dbx(
@@ -613,16 +736,27 @@ mod tests {
                 (PART_B, "GameSharedResources.PartComponentData", None, &[]),
             ],
         );
+        // a common tarpaulin imports part B, DICE's wreck shader set of the truck's mesh, and an animation
         let tarp_ref = format!("objects/vehicles/land/truck/truck/{}", PART_B.to_ascii_lowercase());
+        let wreck_set = "FFFFFFFF-0000-0000-0000-000000000003";
+        let wreck_ref = format!(
+            "objects/vehicles/land/truck/truck_mesh/{}",
+            wreck_set.to_ascii_lowercase()
+        );
+        let walk_ref = format!("characters/animations/walk/{WALK}");
         let common_tarp = partition_dbx(
             "CCCCCCCC-0000-0000-0000-000000000001",
             &[(
                 "CCCCCCCC-0000-0000-0000-000000000002",
                 "GameSharedResources.VehicleEntityData",
                 None,
-                &[tarp_ref.as_str()],
+                &[tarp_ref.as_str(), wreck_ref.as_str(), walk_ref.as_str()],
             )],
         );
+        // an animation the level carries in BFBC1's form: the common asset's partition and instance GUIDs
+        let walk = |name: Option<&str>| partition_dbx(P_WALK, &[(WALK, "Anim.AnimationAsset", name, &[])]);
+        // the truck's physics, also in BFBC1's form: a part of the truck by name, so it follows the truck
+        let havok = || partition_dbx(P_HAVOK, &[(HAVOK, "Physics.HavokAsset", None, &[])]);
         // BFBC1's truck (level): the vehicle asset and part A only, same GUIDs, its Name the partition's
         let level_truck = partition_dbx(
             P_TRUCK,
@@ -691,6 +825,13 @@ mod tests {
             ),
             BundleEntry::new("Objects/Vehicles/Land/Truck/Truck_Mesh.res", "RigidMeshSet", mesh_res),
             BundleEntry::new("levels/sp_06/placement.dbx", "<non-resource>", level_place),
+            BundleEntry::new("Objects/Vehicles/Land/Truck/Textures/Truck_C.res", "ITexture", vec![1]),
+            BundleEntry::new(
+                "characters/animations/walk.dbx",
+                "<non-resource>",
+                walk(Some("Characters/Animations/Walk")),
+            ),
+            BundleEntry::new("objects/vehicles/land/truck/truck_havok.dbx", "<non-resource>", havok()),
         ]);
         let common = Bundle::new(vec![
             BundleEntry::new("Objects/Vehicles/Land/Truck/Truck.dbx", "<non-resource>", common_truck),
@@ -702,31 +843,60 @@ mod tests {
             BundleEntry::new(
                 "Objects/Vehicles/Land/Truck/Truck_Mesh.dbx",
                 "<non-resource>",
-                partition_dbx(mesh_part, &[(mesh_set, "Render.MeshShaderSetAsset", None, &[])]),
+                partition_dbx(
+                    mesh_part,
+                    &[
+                        (mesh_set, "Render.MeshShaderSetAsset", None, &[]),
+                        (wreck_set, "Render.MeshShaderSetAsset", None, &[]),
+                    ],
+                ),
+            ),
+            BundleEntry::new("Characters/Animations/Walk.dbx", "<non-resource>", walk(None)),
+            BundleEntry::new("Objects/Vehicles/Land/Truck/Truck_Havok.dbx", "<non-resource>", havok()),
+            BundleEntry::new(
+                "Objects/Vehicles/Land/Truck/Truck_Mesh_lod0_data.res",
+                "MeshData",
+                vec![7, 7],
             ),
         ]);
 
         let before = shadow_check(&level, &common).expect("check");
-        assert_eq!(before.shadowing.len(), 2);
+        assert_eq!(before.shadowing.len(), 4);
         assert_eq!(
             before.broken.len(),
-            2,
-            "the tarpaulin's and the level's import of part B"
+            3,
+            "the tarpaulin's imports of part B and the wreck set, the level's import of part B"
         );
 
         let rep = rename_shadowing_partitions(&mut level, &common, "sp06").expect("rename");
-        assert_eq!(rep.renamed.len(), 2);
+        assert_eq!(
+            rep.renamed.len(),
+            3,
+            "the truck, its mesh and its physics, not the animation"
+        );
+        assert_eq!(
+            level.entries[6].name,
+            "objects/vehicles/land/truck/truck_havok_sp06.dbx"
+        );
         assert_eq!(level.entries[0].name, "objects/vehicles/land/truck/truck_sp06.dbx");
         assert_eq!(level.entries[1].name, "objects/vehicles/land/truck/truck_mesh_sp06.dbx");
         assert_eq!(
-            level.entries[2].name, "Objects/Vehicles/Land/Truck/Truck_Mesh.res",
-            "resources keep names"
+            level.entries[2].name, "Objects/Vehicles/Land/Truck/Truck_Mesh_sp06.res",
+            "the mesh set follows its asset"
+        );
+        assert_eq!(
+            level.entries[4].name, "Objects/Vehicles/Land/Truck/Textures/Truck_C.res",
+            "a resource no renamed partition owns keeps its name"
+        );
+        assert_eq!((rep.resources_renamed, rep.resources_copied), (1, 1));
+        assert_eq!(
+            level.entries[7].name, "Objects/Vehicles/Land/Truck/Truck_Mesh_sp06_lod0_data.res",
+            "the common-only LOD data is copied under the variant's name"
         );
         assert_eq!(rep.refs_left_on_common, 1, "the level's import of DICE's part B");
         assert_eq!(
-            (rep.names_renamed, rep.names_kept_for_resources),
-            (2, 1),
-            "the truck's Name and the placement's spelling of it; the mesh keeps its resource's name"
+            rep.names_renamed, 3,
+            "the truck's and the mesh's Names and the placement's spelling of the truck's"
         );
         assert_eq!(rep.mesh_sets_rewritten, 1);
 
@@ -780,21 +950,29 @@ mod tests {
         );
 
         let after = shadow_check(&level, &common).expect("check");
-        assert!(after.shadowing.is_empty());
-        assert!(after.broken.is_empty());
+        assert_eq!(
+            after.shadowing,
+            vec!["characters/animations/walk.dbx".to_owned()],
+            "the common asset in BFBC1's form still replaces the common copy"
+        );
+        assert_eq!(after.broken, Vec::new());
         assert_eq!(after.unresolved_level_refs, 0);
 
         // a second run has nothing left to rename
         let again = rename_shadowing_partitions(&mut level, &common, "sp06").expect("again");
-        assert!(again.renamed.is_empty());
+        assert_eq!(again.renamed, Vec::new());
     }
 
     #[test]
     fn a_taken_variant_name_is_refused() {
         let p = partition_dbx(P_TRUCK, &[(VEH, "X", None, &[])]);
+        let dice = partition_dbx(P_TRUCK, &[(VEH, "X", None, &[]), (PART_A, "X", None, &[])]);
+        let user_ref = format!("a/b/{PART_A}");
+        let user = partition_dbx(P_WALK, &[(WALK, "X", None, &[user_ref.as_str()])]);
         let mut level = Bundle::new(vec![BundleEntry::new("a/b.dbx", "<non-resource>", p.clone())]);
         let common = Bundle::new(vec![
-            BundleEntry::new("A/B.dbx", "<non-resource>", p.clone()),
+            BundleEntry::new("A/B.dbx", "<non-resource>", dice),
+            BundleEntry::new("a/user.dbx", "<non-resource>", user),
             BundleEntry::new("a/b_sp06.dbx", "<non-resource>", p),
         ]);
         assert!(rename_shadowing_partitions(&mut level, &common, "sp06").is_err());

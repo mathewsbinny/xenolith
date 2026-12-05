@@ -48,8 +48,8 @@ Game-scoped subcommands (legacy flat aliases still supported):
   xenolith bfbc1 upgrade-hpd <in.hpd> <out.hpd> Upgrade BFBC1 Kynogon HPD v1 navmesh -> FB 1.5 v2
   xenolith bfbc1 unwrap-bink <in.res> <out.bik> Strip RES\\x02 wrapper from BFBC1 movie -> .bik
   xenolith bfbc1 dedup-fbrb <lvl> <common> <out> Remove shared common entries from BFBC1 level FbRB
-                                               [--level <name>] [--no-variants]: kept partitions under a common
-                                               name become the level's variants (<name>_sp06), as DICE names them
+                                               [--level <name>] [--no-variants]: a kept partition under a common
+                                               name that common imports miss on becomes <name>_sp06 (DICE)
   xenolith shadow-check <lvl> <common>         Level partitions hiding common ones, and the references left null
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
   xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
@@ -1399,21 +1399,22 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             };
             let (mut deduped, removed) =
                 x360_frostbite::bfbc1::deduplicate_common_entries_with_options(&lvl_arc, &com_arc, opts);
-            // BC1-FIX-06B: a kept partition under a common name becomes the level's own variant, named as DICE names
-            // one (`<name>_sp06`), so it no longer hides the common partition. The level is named by --level, else by
-            // its `levels/<level>_description` entry; a level without a number keeps its names (none derivable).
+            // BC1-FIX-06B: a kept partition under a common name that is the level's own asset becomes its variant,
+            // named as DICE names one (`<name>_sp06`), so it no longer hides the common partition. The level is named
+            // by --level, else by its `levels/<level>_description` entry; a level without a number keeps its names.
             let level_name = level_name.or_else(|| level_of_bundle(&deduped));
             let tag = level_name.as_deref().and_then(x360_frostbite::bfbc1::variant_tag);
             let variant_line = match (&tag, variants) {
                 (Some(tag), true) => {
                     let rep = x360_frostbite::bfbc1::rename_shadowing_partitions(&mut deduped, &com_arc, tag)?;
                     format!(
-                        "; {} partitions renamed to level variants (_{tag}), {} references followed, {} left on the common copy, {} names renamed, {} kept for their resources, {} mesh sets",
+                        "; {} partitions renamed to level variants (_{tag}), {} references followed, {} left on the common copy, {} names renamed, {} resources renamed, {} copied from the common bundle, {} mesh sets",
                         rep.renamed.len(),
                         rep.refs_rewritten,
                         rep.refs_left_on_common,
                         rep.names_renamed,
-                        rep.names_kept_for_resources,
+                        rep.resources_renamed,
+                        rep.resources_copied,
                         rep.mesh_sets_rewritten
                     )
                 }
