@@ -6,6 +6,8 @@
 //! single pure-Rust workspace crate in `xenolith/ports/bf1943` backed by `x360-frostbite`,
 //! `x360-frostbite-shaders`, and `xenolith-ledger`.
 
+pub mod made;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};

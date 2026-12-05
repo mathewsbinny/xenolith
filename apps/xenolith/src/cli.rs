@@ -50,6 +50,8 @@ Game-scoped subcommands (legacy flat aliases still supported):
   xenolith bfbc1 dedup-fbrb <lvl> <common> <out> Remove shared common entries from BFBC1 level FbRB
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
   xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
+  xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--list <tsv>]
+                                               Make the WW2-rebuild entries of bfo's BF1943 recipes (P1) into a made store
 ";
 
 fn outln(msg: &str) {
@@ -507,6 +509,49 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 "XM7 port-bf1943 complete: {} level(s), {} soldier waves converted",
                 sum.levels_translated.len(),
                 sum.soldier_waves_converted
+            ));
+            Ok(())
+        }
+        #[cfg(all(feature = "frostbite", feature = "xma"))]
+        "bf1943-made" => {
+            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--list <file.tsv>]";
+            let flag = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .map(std::path::PathBuf::from)
+            };
+            let (Some(bfbc2), Some(xbla), Some(ported), Some(store)) =
+                (flag("--bfbc2"), flag("--xbla"), flag("--ported"), flag("--store"))
+            else {
+                return Err(USE.into());
+            };
+            let src = xenolith_port_bf1943::made::MadeSources { bfbc2, xbla, ported };
+            let opts = xenolith_port_bf1943::made::MadeOptions {
+                vietnam_donor: !args.iter().any(|a| a == "--no-vietnam-donor"),
+            };
+            let mut log = |m: &str| outln(m);
+            let rep = xenolith_port_bf1943::made::produce_p1(&src, opts, &mut log).map_err(|e| e.to_string())?;
+            let n = xenolith_port_bf1943::made::write_store(&rep.made, &store).map_err(|e| e.to_string())?;
+            if let Some(list) = flag("--list") {
+                use std::fmt::Write as _;
+                let mut t = String::from("group\tsha1\tsize\tname\treason\n");
+                for m in &rep.made {
+                    let _ = writeln!(t, "{}\t{}\t{}\t{}\t", m.group, m.sha1(), m.data.len(), m.name);
+                }
+                for r in &rep.refused {
+                    let _ = writeln!(t, "{}\trefused\t0\t{}\t{}", r.group, r.name, r.reason);
+                }
+                fs::write(&list, t).map_err(|e| format!("write {}: {e}", list.display()))?;
+            }
+            for r in &rep.refused {
+                outln(&format!("  refused {} {}: {}", r.group, r.name, r.reason));
+            }
+            outln(&format!(
+                "bf1943-made (P1): {} entries made ({n} new in {}), {} refused",
+                rep.made.len(),
+                store.display(),
+                rep.refused.len()
             ));
             Ok(())
         }

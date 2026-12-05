@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 x360-frostbite = { workspace = true, default-features = false }
+frostbite-core.workspace = true
+sha1_smol.workspace = true
 x360-frostbite-shaders.workspace = true
 serde.workspace = true
 thiserror.workspace = true
