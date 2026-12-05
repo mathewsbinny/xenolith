@@ -24,10 +24,10 @@ x360-xenos-shader.workspace = true
 x360-xenos-texture.workspace = true
 x360-havok.workspace = true
 x360-granny.workspace = true
+sha1_smol.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-sha1_smol.workspace = true
 
 [lints]
 workspace = true
