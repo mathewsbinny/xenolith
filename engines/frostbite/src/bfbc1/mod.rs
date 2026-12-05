@@ -117,7 +117,7 @@ pub fn unwrap_bink_movie(data: &[u8]) -> Result<&[u8], Bfbc1Error> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::dbx::{self, DbxFile, Element};
     use crate::fbrb::Bundle;
@@ -822,5 +822,194 @@ mod tests {
             parsed.child(rat, "BlendOutTime").and_then(crate::dbxvalues::i32s),
             Some(vec![0.25_f32.to_bits().cast_signed()])
         );
+    }
+
+    // BC1-FIX-05: the soldier trees' parameter names (names only, from DICE's and BFBC1's trees; no EA bytes).
+    const DICE_1P: [&str; 4] = [
+        "AimBody AlwaysAimHead Climb Cover Dead ExternalLowerBody ExternalUpperBody Falling Impact Jump Move Parachute PlayingCutscene PoseTransitionsDisabled Revived Rotate RotateLeft Sprint SprintRecover SprintStopped Swim Talk TalkGenericLipsync TalkGestures TalkRadio",
+        "DeathType ImpactDirection Pose Readiness",
+        "AbsoluteTime ClimbingCycle DeltaTime ImpactStrength LadderHeightLeft LadderTransitionProgress MovementAngle MovementCycle MovementSpeed PreStopAverageSpeed RotationAngle RotationSpeed RotationTime RunTime",
+        "AimTargetPositionHead",
+    ];
+    const BFBC1_1P: [&str; 4] = [
+        "Swim AlwaysAimHead Climb Cover Dead ExternalLowerBody ExternalUpperBody Falling Impact Jump Move PlayingCutscene PoseTransitionsDisabled Rotate RotateLeft Sprint SprintRecover SprintStopped Talk TalkGenericLipsync TalkGestures TalkRadio",
+        "ImpactDirection Pose Readiness",
+        DICE_1P[2],
+        DICE_1P[3],
+    ];
+    const DICE_3P: [&str; 4] = [
+        "AICoverInOutAnimTrigger AIGoingForCover AIStateInCrouchCover AIStateInStandCover AIStateLeftCorner AIStateRightCorner AIStateUnderFire AimBody AltDeploy AlwaysAimHead Climb Dead DeathAnimation Deploy Falling Impact Jump MeleeAttack Move MoveStopped MovementFront OneHanded OneHandedAiming Parachute PlayingCutscene PoseTransitionsDisabled ReadinessTransitionsDisabled Reload Revived Rotate Sprint SprintRecover SprintStopped Swim Talk TalkGenericLipsync TalkGestures TalkRadio",
+        "AICoverInOutIndex DeathType ImpactDirection MoveStartPose Pose PoseAfterTransition Readiness ReadinessAfterTransition WeaponBaseSet",
+        "AbsoluteTime ClimbingCycle DeathAnimationTime DeltaTime ImpactStrength LadderHeightLeft LadderTransitionProgress LeaningEnableWeight MoveWeight MovementAngle MovementCycle MovementSpeed PreStopAverageSpeed RotationAngle RotationSpeed RotationTime RunDownFactor RunStraightFactor RunTime RunUpFactor SurfaceAngle TimeSinceStartMoving Weight_CoverInOut Weight_CutsceneFacial Weight_ExternalAnimation Weight_RandomIdle Weight_Reload Weight_UnstoppableCoverAnim Weight_VoiceOverAnimation Weight_WeaponIdle",
+        "AimTargetPositionHead",
+    ];
+    const BFBC1_3P: [&str; 4] = [
+        "AimBody AltDeploy AlwaysAimHead Climb Cover Dead Deploy Falling Impact Jump MeleeAttack Move MovementFront OneHanded OneHandedAiming PlayingCutscene PoseTransitionsDisabled Reload Rotate RotateLeft Sprint SprintRecover SprintStopped Swim Talk TalkGenericLipsync TalkGestures TalkRadio",
+        "Pose PoseAfterTransition Readiness ReadinessAfterTransition",
+        "AbsoluteTime ClimbingCycle DeltaTime ExternalAnimation ImpactStrength LadderHeightLeft LadderTransitionProgress MovementAngle MovementCycle MovementSpeed PreStopAverageSpeed RotationAngle RotationSpeed RotationTime RunTime Time_RotateLeft Time_RotateRight Weight_ExternalAnimation Weight_Idle Weight_RandomIdle Weight_Reload Weight_RotateLeft Weight_WeaponIdle Weigth_RotateRight",
+        "AimTargetPositionHead",
+    ];
+    /// The names the soldier animation update (0x7A8B50) uses without a null check: every soldier tree needs them.
+    const UNCHECKED: [&str; 4] = [
+        "Move Sprint SprintRecover SprintStopped Rotate Swim Falling Talk TalkGenericLipsync TalkGestures TalkRadio Jump PoseTransitionsDisabled Climb Impact Dead PlayingCutscene Revived",
+        "Pose Readiness DeathType",
+        "MovementSpeed MovementAngle MovementCycle PreStopAverageSpeed RotationSpeed RotationAngle RotationTime ClimbingCycle LadderHeightLeft ImpactStrength LadderTransitionProgress",
+        "AimTargetPositionHead",
+    ];
+    const PARAM_TYPES: [&str; 4] = [
+        "Animation.BoolParameter",
+        "Animation.IntParameter",
+        "Animation.FloatParameter",
+        "Animation.Vec3Parameter",
+    ];
+
+    /// A BFBC1-shaped soldier tree partition: its `AnimTreeData`, a `ParameterGroupData` listing every parameter and
+    /// its five type groups (bool, int, float, vec3, an empty matrix group), and the parameters, indexed in list order.
+    fn soldier_tree(tree_guid: &str, tree_name: &str, names: [&str; 4]) -> Vec<u8> {
+        partition(|f| {
+            let mut params = Vec::new();
+            let mut all_items = Vec::new();
+            let mut groups = Vec::new();
+            let mut n = 0u32;
+            for (grp, list) in names.iter().enumerate() {
+                let mut grp_items = Vec::new();
+                for (i, name) in list.split_whitespace().enumerate() {
+                    n += 1;
+                    let g = format!("cccccccc-0000-4000-8000-{n:012x}");
+                    let nm = text(f, "Name", name);
+                    let di = Element::numbers(f, "field", &[("name", "DataIndex")], 4, &(i as i32).to_be_bytes());
+                    params.push(inst(f, &g, PARAM_TYPES[grp], vec![nm, di]));
+                    all_items.push(Element::text(f, "item", &[("ref", &g)], ""));
+                    grp_items.push(Element::text(f, "item", &[("ref", &g)], ""));
+                }
+                let arr = Element::container(f, "array", &[("name", "Parameters")], grp_items);
+                groups.push(Element::container(f, "complex", &[], vec![arr]));
+            }
+            let empty = Element::container(f, "array", &[("name", "Parameters")], Vec::new());
+            groups.push(Element::container(f, "complex", &[], vec![empty]));
+            let all = Element::container(f, "array", &[("name", "Parameters")], all_items);
+            let tg = Element::container(f, "array", &[("name", "ParametersTypeGroups")], groups);
+            let pg = inst(
+                f,
+                "0a778c1e-33f8-4b92-a13a-f20b49e45130",
+                "Animation.ParameterGroupData",
+                vec![all, tg],
+            );
+            let nm = text(f, "Name", tree_name);
+            let pgr = ref_field(f, "ParameterGroupData", "0a778c1e-33f8-4b92-a13a-f20b49e45130");
+            let tree = inst(f, tree_guid, "Animation.AnimTreeData", vec![nm, pgr]);
+            let mut out = vec![tree, pg];
+            out.extend(params);
+            out
+        })
+    }
+
+    /// Per type group: name -> (DataIndex, instance GUID); and every reference item of the group lists, with its kind.
+    #[allow(clippy::type_complexity)]
+    fn tree_params(raw: &[u8]) -> ([BTreeMap<String, (i32, String)>; 4], Vec<(usize, String, u8)>) {
+        let parsed = dbx::parse(raw).unwrap();
+        let mut by_type: [BTreeMap<String, (i32, String)>; 4] = Default::default();
+        let mut items = Vec::new();
+        for i in parsed.instances() {
+            let ty = parsed.attr(i, "type").unwrap_or_default();
+            if let Some(grp) = PARAM_TYPES.iter().position(|t| *t == ty) {
+                let name = parsed.text(parsed.child(i, "Name").unwrap()).to_owned();
+                let di = crate::dbxvalues::i32s(parsed.child(i, "DataIndex").unwrap()).unwrap()[0];
+                by_type[grp].insert(name, (di, parsed.attr(i, "guid").unwrap().to_owned()));
+            }
+            if ty == "Animation.ParameterGroupData" {
+                for it in parsed.child(i, "Parameters").unwrap().children() {
+                    items.push((usize::MAX, parsed.attr(it, "ref").unwrap().to_owned(), it.kind));
+                }
+                for (grp, c) in parsed
+                    .child(i, "ParametersTypeGroups")
+                    .unwrap()
+                    .children()
+                    .iter()
+                    .enumerate()
+                {
+                    for it in parsed.child(c, "Parameters").unwrap().children() {
+                        items.push((grp, parsed.attr(it, "ref").unwrap().to_owned(), it.kind));
+                    }
+                }
+            }
+        }
+        (by_type, items)
+    }
+
+    const TREE_1P: &str = "0E7870C8-7914-4EA8-B320-BD9D71672AE7";
+    const TREE_3P: &str = "047266C0-0A97-4DF9-B967-56C0824B150D";
+
+    #[test]
+    fn bc1_fix_05_1p_tree_gets_dices_missing_parameters_once() {
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let raw = soldier_tree(TREE_1P, "Characters/AnimTree/SoldierAnimTree1p", BFBC1_1P);
+        let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
+        assert_eq!(rep.fields_injected, 4);
+        let (by_type, items) = tree_params(&out);
+        // DICE's DataIndex values for the four parameters, and the 1P tree's own GUID prefix
+        for (grp, name, idx) in [
+            (0, "Parachute", 22),
+            (0, "AimBody", 23),
+            (0, "Revived", 24),
+            (1, "DeathType", 3),
+        ] {
+            let (di, guid) = &by_type[grp][name];
+            assert_eq!(*di, idx, "{name}");
+            assert!(guid.starts_with("bfbc1001-"), "{name}: {guid}");
+            // listed once in Parameters and once in its own type group
+            let lists: Vec<usize> = items.iter().filter(|(_, r, _)| r == guid).map(|(g, ..)| *g).collect();
+            assert_eq!(lists, vec![usize::MAX, grp], "{name}");
+        }
+        // every reference item, injected or not, is a text element as DICE writes them
+        assert!(items.iter().all(|(_, _, k)| *k == dbx::TEXT));
+        // DataIndex unique per type group
+        for m in &by_type {
+            let idx: BTreeSet<i32> = m.values().map(|(d, _)| *d).collect();
+            assert_eq!(idx.len(), m.len());
+        }
+        // a second run adds nothing and returns the same bytes
+        let (again, rep2) = upgrade_dbx_bytes(&out, &rules).unwrap();
+        assert_eq!(rep2.fields_injected, 0);
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn bc1_fix_05_soldier_trees_cover_dices_names_and_the_unchecked_names() {
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        for (guid, name, bfbc1, dice) in [
+            (TREE_1P, "Characters/AnimTree/SoldierAnimTree1p", BFBC1_1P, DICE_1P),
+            (TREE_3P, "Characters/AnimTree/SoldierAnimTree3p", BFBC1_3P, DICE_3P),
+        ] {
+            let (out, _) = upgrade_dbx_bytes(&soldier_tree(guid, name, bfbc1), &rules).unwrap();
+            let (by_type, items) = tree_params(&out);
+            for grp in 0..4 {
+                for want in dice[grp].split_whitespace().chain(UNCHECKED[grp].split_whitespace()) {
+                    assert!(
+                        by_type[grp].contains_key(want),
+                        "{name}: {} lacks {want}",
+                        PARAM_TYPES[grp]
+                    );
+                }
+            }
+            assert!(items.iter().all(|(_, _, k)| *k == dbx::TEXT), "{name}");
+        }
+    }
+
+    #[test]
+    fn bc1_fix_05_tree_matched_by_guid_or_name_with_a_level_variant_suffix() {
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let other = "12345678-0000-4000-8000-000000000001";
+        // BC1-FIX-06B's level variant: a new GUID, the name with a level suffix
+        let renamed = soldier_tree(other, "Characters/AnimTree/SoldierAnimTree1p_sp06", BFBC1_1P);
+        assert_eq!(upgrade_dbx_bytes(&renamed, &rules).unwrap().1.fields_injected, 4);
+        // DICE's primary GUID under another name
+        let by_guid = soldier_tree(TREE_1P, "Characters/AnimTree/Renamed", BFBC1_1P);
+        assert_eq!(upgrade_dbx_bytes(&by_guid, &rules).unwrap().1.fields_injected, 4);
+        // another tree that only starts with the soldier tree's name is left alone
+        let rif = soldier_tree(other, "Characters/AnimTree/SoldierAnimTree1pRif", BFBC1_1P);
+        let (out, rep) = upgrade_dbx_bytes(&rif, &rules).unwrap();
+        assert_eq!(rep.fields_injected, 0);
+        assert_eq!(out, rif);
     }
 }
