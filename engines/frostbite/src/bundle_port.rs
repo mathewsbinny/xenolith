@@ -668,9 +668,89 @@ fn convert_anim_tree_info(d: &[u8]) -> Option<Vec<u8>> {
                 dst.copy_from_slice(src);
                 swap_u16_be_to_le_in_place(dst);
             }
+            if next_off <= sec0_end {
+                fix_anim_node_fields(d, &mut pc, noff, next_off);
+            }
         }
     }
     Some(pc)
+}
+
+/// The u16 words (child node indices and parameter indices) and the single bytes in each compiled node type's
+/// fixed part, past the 0x20-byte header (spec formats/animtree.md ATREE-NODE-4). The whole-record u32 swap leaves a
+/// pair of u16 words exchanged and a byte at the wrong place in its word, so these are rewritten from the console
+/// bytes. Type 8 (`TripleStateNodeInfo`) has a different layout on BFBC1 and is rebuilt by [`relayout_triple_state`].
+fn anim_node_u16_fields(ty: u32) -> (&'static [usize], &'static [usize]) {
+    match ty {
+        1 | 6 => (&[0x30, 0x32], &[]),
+        2 => (&[0x3C, 0x3E], &[]),
+        4 | 10 | 19 => (&[0x20, 0x22], &[]),
+        5 => (&[0x24, 0x26], &[]),
+        7 | 13 => (&[0x28, 0x2A, 0x2C, 0x2E], &[]),
+        9 => (&[0x2C, 0x2E, 0x30, 0x32], &[]),
+        11 | 22 => (&[0x20, 0x22, 0x24, 0x26, 0x28, 0x2A, 0x2C, 0x2E], &[]),
+        12 => (&[0x20, 0x22, 0x24, 0x26, 0x28, 0x2A], &[]),
+        14 | 21 => (&[0x20, 0x22, 0x24, 0x26], &[]),
+        15 => (&[0x20, 0x22, 0x24], &[0x26, 0x27]),
+        16 | 17 => (&[0xC4, 0xC6], &[]),
+        24 => (&[0x70, 0x72], &[0x74, 0x75, 0x76, 0x77]),
+        25 => (&[0x28, 0x2A], &[]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Rewrite one node's typed u16 / u8 fields (and BFBC1's `TripleStateNodeInfo`) from the console bytes `d` into `pc`.
+fn fix_anim_node_fields(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
+    let Some(ty) = read_be_u32(d, noff) else {
+        return;
+    };
+    if ty == 8 {
+        relayout_triple_state(d, pc, noff, next_off);
+        return;
+    }
+    let (words, bytes) = anim_node_u16_fields(ty);
+    for &f in words {
+        let o = noff + f;
+        if o + 2 <= next_off
+            && let (Some(v), Some(dst)) = (read_be_u16(d, o), pc.get_mut(o..o + 2))
+        {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    for &f in bytes {
+        let o = noff + f;
+        if o < next_off
+            && let (Some(&b), Some(dst)) = (d.get(o), pc.get_mut(o))
+        {
+            *dst = b;
+        }
+    }
+}
+
+/// BFBC1's `TripleStateNodeInfo` (0x40 bytes) carries two floats before its children: +0x20
+/// `PreNodeNormalizedBlendOutTime`, +0x24 `PostNodeNormalizedBlendOutTime`, then +0x28 / +0x2A / +0x2C / +0x2E the
+/// pre, loop, post and else nodes, +0x30 `ActivateNodeParameter` and +0x32 `ContinuousTime`. BFBC2's runtime reads
+/// the four children at +0x20 - +0x26, the parameter at +0x28 and the flags `CrossFadeEnabled` / `ContinuousTime` at
+/// +0x2A / +0x2B (ATREE-NODE-4), so left in place the floats' halves became child indices far past the tree's nodes.
+/// `CrossFadeEnabled` (BFBC2 only) is set where BFBC1 gave the node a normalized blend-out time.
+fn relayout_triple_state(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
+    if noff + 0x40 > next_off || next_off > d.len() || next_off > pc.len() {
+        return;
+    }
+    let (Some(pre_t), Some(post_t)) = (read_be_u32(d, noff + 0x20), read_be_u32(d, noff + 0x24)) else {
+        return;
+    };
+    let mut rec = [0u8; 0x20];
+    for (k, dst) in rec.as_chunks_mut::<2>().0.iter_mut().take(5).enumerate() {
+        if let Some(v) = read_be_u16(d, noff + 0x28 + k * 2) {
+            *dst = v.to_le_bytes();
+        }
+    }
+    rec[0x0A] = u8::from((pre_t & 0x7FFF_FFFF) != 0 || (post_t & 0x7FFF_FFFF) != 0);
+    rec[0x0B] = d.get(noff + 0x32).copied().unwrap_or(0);
+    if let Some(dst) = pc.get_mut(noff + 0x20..noff + 0x40) {
+        dst.copy_from_slice(&rec);
+    }
 }
 
 /// Convert an Xbox 360 `IrradianceVolume` resource to PC little-endian (`CV3`).
@@ -822,6 +902,64 @@ pub fn port_bf1943_undergrowth_meshes(
 mod tests {
     use super::*;
     use crate::dbx::{self, DbxFile, Element};
+
+    /// A console `AnimTreeInfo` with two nodes: a BFBC1 `TripleStateNodeInfo` (two floats, then the pre / loop /
+    /// post / else children 1, 1, 0xFFFF, 0xFFFF and parameter 3) and an `AutoEndingLoopNodeInfo` (child 0, else
+    /// none, parameter 5, restart byte 1).
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn anim_tree_info_rewrites_node_words_and_bfbc1_triple_state() {
+        const BASE: u32 = 0x1000_0000;
+        let mut a = vec![0u8; 0x90];
+        a[0..4].copy_from_slice(&(BASE + 0x10).to_be_bytes());
+        a[4..8].copy_from_slice(&2u32.to_be_bytes());
+        a[0x10..0x14].copy_from_slice(&(BASE + 0x20).to_be_bytes());
+        a[0x14..0x18].copy_from_slice(&(BASE + 0x60).to_be_bytes());
+        let n0 = 0x20;
+        a[n0..n0 + 4].copy_from_slice(&8u32.to_be_bytes());
+        a[n0 + 0x14..n0 + 0x18].copy_from_slice(&[0, 0, 0xFF, 0xFF]);
+        a[n0 + 0x1A] = 1;
+        a[n0 + 0x20..n0 + 0x24].copy_from_slice(&0.35f32.to_be_bytes());
+        a[n0 + 0x24..n0 + 0x28].copy_from_slice(&0.6f32.to_be_bytes());
+        for (k, v) in [1u16, 1, 0xFFFF, 0xFFFF, 3].iter().enumerate() {
+            a[n0 + 0x28 + k * 2..n0 + 0x2A + k * 2].copy_from_slice(&v.to_be_bytes());
+        }
+        let n1 = 0x60;
+        a[n1..n1 + 4].copy_from_slice(&15u32.to_be_bytes());
+        a[n1 + 0x14..n1 + 0x18].copy_from_slice(&[0, 1, 0, 0]);
+        a[n1 + 0x1A] = 1;
+        for (k, v) in [0u16, 0xFFFF, 5].iter().enumerate() {
+            a[n1 + 0x20 + k * 2..n1 + 0x22 + k * 2].copy_from_slice(&v.to_be_bytes());
+        }
+        a[n1 + 0x26] = 1;
+        let mut d = Vec::new();
+        for v in [6u32, BASE, 0x90, 0, 0] {
+            d.extend(v.to_be_bytes());
+        }
+        d.extend(&a);
+        let pc = convert_anim_tree_info(&d).unwrap_or_default();
+        let u16_at = |o: usize| u16::from_le_bytes([pc[20 + o], pc[21 + o]]);
+        // TripleState: children at +0x20 - +0x26, parameter +0x28, CrossFadeEnabled +0x2A, ContinuousTime +0x2B
+        assert_eq!(
+            [
+                u16_at(n0 + 0x20),
+                u16_at(n0 + 0x22),
+                u16_at(n0 + 0x24),
+                u16_at(n0 + 0x26),
+                u16_at(n0 + 0x28)
+            ],
+            [1, 1, 0xFFFF, 0xFFFF, 3]
+        );
+        assert_eq!((pc[20 + n0 + 0x2A], pc[20 + n0 + 0x2B]), (1, 0));
+        assert!(pc[20 + n0 + 0x2C..20 + n0 + 0x40].iter().all(|&b| b == 0));
+        // AutoEndingLoop: the words in place (not exchanged in pairs), the byte at +0x26
+        assert_eq!(
+            [u16_at(n1 + 0x20), u16_at(n1 + 0x22), u16_at(n1 + 0x24)],
+            [0, 0xFFFF, 5]
+        );
+        assert_eq!(pc[20 + n1 + 0x26], 1);
+        assert_eq!((u16_at(n1 + 0x14), u16_at(n1 + 0x16)), (1, 0));
+    }
 
     #[test]
     fn ports_mixed_fbrb_bundle_end_to_end() {
