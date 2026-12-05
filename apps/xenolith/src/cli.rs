@@ -48,6 +48,9 @@ Game-scoped subcommands (legacy flat aliases still supported):
   xenolith bfbc1 upgrade-hpd <in.hpd> <out.hpd> Upgrade BFBC1 Kynogon HPD v1 navmesh -> FB 1.5 v2
   xenolith bfbc1 unwrap-bink <in.res> <out.bik> Strip RES\\x02 wrapper from BFBC1 movie -> .bik
   xenolith bfbc1 dedup-fbrb <lvl> <common> <out> Remove shared common entries from BFBC1 level FbRB
+                                               [--level <name>] [--no-variants]: kept partitions under a common
+                                               name become the level's variants (<name>_sp06), as DICE names them
+  xenolith shadow-check <lvl> <common>         Level partitions hiding common ones, and the references left null
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
   xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
   xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--list <tsv>]
@@ -145,6 +148,18 @@ fn add_to_first_array(f: &mut x360_frostbite::dbx::edit::EditDbx, n: u32, items:
 
 /// Runs headless CLI mode for `args` (excluding `argv[0]`). Returns process exit code.
 #[must_use]
+/// The level a level bundle belongs to, by its `levels/<level>_description.dbx` entry (one per level bundle).
+#[cfg(feature = "frostbite")]
+fn level_of_bundle(b: &x360_frostbite::fbrb::Bundle) -> Option<String> {
+    let mut found = b.entries.iter().filter_map(|e| {
+        let lower = e.name.replace('\\', "/").to_ascii_lowercase();
+        let lv = lower.strip_prefix("levels/")?.strip_suffix("_description.dbx")?;
+        (!lv.contains('/')).then(|| lv.to_owned())
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
 pub fn run(args: &[String]) -> i32 {
     match dispatch(args) {
         Ok(()) => 0,
@@ -1352,10 +1367,17 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "dedup-fbrb" => {
             let mut positional = Vec::new();
             let mut content_match_res = true;
-            for arg in args.iter().skip(1) {
+            let mut level_name: Option<String> = None;
+            let mut variants = true;
+            let mut it = args.iter().skip(1);
+            while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--content-match-res" => content_match_res = true,
                     "--path-only-res" => content_match_res = false,
+                    "--no-variants" => variants = false,
+                    "--level" => {
+                        level_name = Some(it.next().ok_or("missing value after --level")?.clone());
+                    }
                     _ => positional.push(arg),
                 }
             }
@@ -1363,7 +1385,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 (positional.first(), positional.get(1), positional.get(2))
             else {
                 return Err(
-                    "usage: xenolith dedup-fbrb [--content-match-res|--path-only-res] <level.fbrb> <common.fbrb> <out.fbrb>"
+                    "usage: xenolith dedup-fbrb [--content-match-res|--path-only-res] [--level <name>] [--no-variants] <level.fbrb> <common.fbrb> <out.fbrb>"
                         .into(),
                 );
             };
@@ -1375,15 +1397,64 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 content_match_res,
                 ..Default::default()
             };
-            let (deduped, removed) =
+            let (mut deduped, removed) =
                 x360_frostbite::bfbc1::deduplicate_common_entries_with_options(&lvl_arc, &com_arc, opts);
+            // BC1-FIX-06B: a kept partition under a common name becomes the level's own variant, named as DICE names
+            // one (`<name>_sp06`), so it no longer hides the common partition. The level is named by --level, else by
+            // its `levels/<level>_description` entry; a level without a number keeps its names (none derivable).
+            let level_name = level_name.or_else(|| level_of_bundle(&deduped));
+            let tag = level_name.as_deref().and_then(x360_frostbite::bfbc1::variant_tag);
+            let variant_line = match (&tag, variants) {
+                (Some(tag), true) => {
+                    let rep = x360_frostbite::bfbc1::rename_shadowing_partitions(&mut deduped, &com_arc, tag)?;
+                    format!(
+                        "; {} partitions renamed to level variants (_{tag}), {} references followed, {} left on the common copy, {} names renamed, {} kept for their resources, {} mesh sets",
+                        rep.renamed.len(),
+                        rep.refs_rewritten,
+                        rep.refs_left_on_common,
+                        rep.names_renamed,
+                        rep.names_kept_for_resources,
+                        rep.mesh_sets_rewritten
+                    )
+                }
+                (None, true) => format!(
+                    "; no level variants (no level number in {})",
+                    level_name.as_deref().unwrap_or("an unnamed level")
+                ),
+                (_, false) => "; level variants off".to_owned(),
+            };
             let bytes = deduped.to_bytes().map_err(|e| e.to_string())?;
             fs::write(outp, &bytes).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
-                "Deduplicated {removed} shared entries ({} kept, content_match_res={content_match_res}) -> {outp} ({} bytes)",
+                "Deduplicated {removed} shared entries ({} kept, content_match_res={content_match_res}){variant_line} -> {outp} ({} bytes)",
                 deduped.entries.len(),
                 bytes.len()
             ));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "shadow-check" => {
+            let (Some(lvl_path), Some(common_path)) = (args.get(1), args.get(2)) else {
+                return Err("usage: xenolith shadow-check <level.fbrb> <common.fbrb>".into());
+            };
+            let lvl_raw = fs::read(lvl_path).map_err(|e| format!("read {lvl_path}: {e}"))?;
+            let com_raw = fs::read(common_path).map_err(|e| format!("read {common_path}: {e}"))?;
+            let lvl_arc = x360_frostbite::fbrb::Bundle::parse(&lvl_raw).map_err(|e| e.to_string())?;
+            let com_arc = x360_frostbite::fbrb::Bundle::parse(&com_raw).map_err(|e| e.to_string())?;
+            let c = x360_frostbite::bfbc1::shadow_check(&lvl_arc, &com_arc)?;
+            outln(&format!(
+                "shadowing partitions {}, shadowing resources {}, broken references {}, unresolved level references {}",
+                c.shadowing.len(),
+                c.shadowing_resources,
+                c.broken.len(),
+                c.unresolved_level_refs
+            ));
+            for s in &c.shadowing {
+                outln(&format!("  SHADOW {s}"));
+            }
+            for b in &c.broken {
+                outln(&format!("  BROKEN {} {} -> {}", b.from_bundle, b.from, b.reference));
+            }
             Ok(())
         }
         #[cfg(feature = "frostbite")]

@@ -25,6 +25,7 @@ mod dedup;
 mod havok;
 mod hpd;
 mod terrain;
+mod variant;
 
 use thiserror::Error;
 
@@ -50,6 +51,9 @@ pub use self::terrain::{
     PcVertexLayout, TerrainUpgradeReport, XBOX_ONLY_FORMAT, build_pc_layout_body, compute_pc_vertex_layout,
     downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_stream0_body, pc_stride, upgrade_heightfield,
     upgrade_mesh_header,
+};
+pub use self::variant::{
+    BrokenRef, ShadowCheck, VariantReport, rename_shadowing_partitions, shadow_check, variant_tag,
 };
 
 /// Frostbite 1.0 compact heightfield header length (41 bytes).
