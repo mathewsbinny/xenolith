@@ -904,7 +904,7 @@ mod tests {
         })
     }
 
-    /// Per type group: name -> (DataIndex, instance GUID); and every reference item of the group lists, with its kind.
+    /// Per type group: name -> (`DataIndex`, instance GUID); and every reference item of the group lists, with its kind.
     #[allow(clippy::type_complexity)]
     fn tree_params(raw: &[u8]) -> ([BTreeMap<String, (i32, String)>; 4], Vec<(usize, String, u8)>) {
         let parsed = dbx::parse(raw).unwrap();

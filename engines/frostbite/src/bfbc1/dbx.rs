@@ -1259,14 +1259,6 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
         }
     }
 
-    let i32_raw = |val: i32| -> Vec<u8> {
-        let mut raw = Vec::with_capacity(6);
-        raw.push(1);
-        raw.push(4);
-        raw.extend_from_slice(&val.to_be_bytes());
-        raw
-    };
-
     for (seq, &(name, grp, ty)) in table.params.iter().enumerate() {
         if existing_names.contains(name) {
             continue;
@@ -1277,44 +1269,53 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
         *slot += 1;
         let data_idx = *slot;
         let guid = format!("{}-0000-4000-8000-00000000{:04x}", table.guid_prefix, seq + 1);
-
-        let f_name = f.new_node(b"field", dbx::TEXT, &[(b"name", b"Name")], name.as_bytes(), Vec::new());
-        let f_idx = f.new_node(b"field", NUMBERS, &[(b"name", b"DataIndex")], b"", i32_raw(data_idx));
-        let f_init = if grp == 0 {
-            // BoolParameter InitialValue = false (kind 6, 2-byte scalar [0x01, 0x00])
-            f.new_node(b"field", DBX_BOOL, &[(b"name", b"InitialValue")], b"", vec![1, 0])
-        } else {
-            f.new_node(b"field", NUMBERS, &[(b"name", b"InitialValue")], b"", i32_raw(0))
-        };
-
-        let inst = f.new_node(
-            b"instance",
-            CONTAINER,
-            &[(b"guid", guid.as_bytes()), (b"type", ty.as_bytes())],
-            b"",
-            Vec::new(),
-        );
-        if let Ok(list) = f.children_mut(inst) {
-            list.push(f_name);
-            list.push(f_idx);
-            list.push(f_init);
-        }
+        let inst = new_param_instance(f, &guid, ty, name, grp == 0, data_idx);
         if let Ok(list) = f.children_mut(root) {
             list.push(inst);
         }
-
-        // DICE's reference items are text elements with a `ref` attribute (`<item ref="..."/>`).
-        let item_all = f.new_node(b"item", dbx::TEXT, &[(b"ref", guid.as_bytes())], b"", Vec::new());
-        if let Ok(list) = f.children_mut(params_arr) {
-            list.push(item_all);
-        }
+        push_ref_item(f, params_arr, &guid);
         if let Some(grp_arr) = group_param_arrs.get(grp).copied().flatten() {
-            let item_grp = f.new_node(b"item", dbx::TEXT, &[(b"ref", guid.as_bytes())], b"", Vec::new());
-            if let Ok(list) = f.children_mut(grp_arr) {
-                list.push(item_grp);
-            }
+            push_ref_item(f, grp_arr, &guid);
         }
         report.fields_injected += 1;
+    }
+}
+
+/// A new animation parameter instance: its `Name`, `DataIndex` and DICE's `InitialValue` (`false` / `0`).
+fn new_param_instance(f: &mut EditDbx, guid: &str, ty: &str, name: &str, is_bool: bool, data_idx: i32) -> NodeId {
+    let i32_raw = |val: i32| -> Vec<u8> {
+        let mut raw = vec![1, 4];
+        raw.extend_from_slice(&val.to_be_bytes());
+        raw
+    };
+    let f_name = f.new_node(b"field", dbx::TEXT, &[(b"name", b"Name")], name.as_bytes(), Vec::new());
+    let f_idx = f.new_node(b"field", NUMBERS, &[(b"name", b"DataIndex")], b"", i32_raw(data_idx));
+    let f_init = if is_bool {
+        // BoolParameter InitialValue = false (kind 6, 2-byte scalar [0x01, 0x00])
+        f.new_node(b"field", DBX_BOOL, &[(b"name", b"InitialValue")], b"", vec![1, 0])
+    } else {
+        f.new_node(b"field", NUMBERS, &[(b"name", b"InitialValue")], b"", i32_raw(0))
+    };
+    let inst = f.new_node(
+        b"instance",
+        CONTAINER,
+        &[(b"guid", guid.as_bytes()), (b"type", ty.as_bytes())],
+        b"",
+        Vec::new(),
+    );
+    if let Ok(list) = f.children_mut(inst) {
+        list.push(f_name);
+        list.push(f_idx);
+        list.push(f_init);
+    }
+    inst
+}
+
+/// Appends a reference item to `arr` as DICE writes one: a text element with a `ref` attribute (`<item ref="..."/>`).
+fn push_ref_item(f: &mut EditDbx, arr: NodeId, guid: &str) {
+    let item = f.new_node(b"item", dbx::TEXT, &[(b"ref", guid.as_bytes())], b"", Vec::new());
+    if let Ok(list) = f.children_mut(arr) {
+        list.push(item);
     }
 }
 
