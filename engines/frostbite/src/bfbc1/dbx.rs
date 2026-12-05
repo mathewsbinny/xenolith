@@ -1068,52 +1068,125 @@ fn upgrade_result_anim_trees(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
     }
 }
 
-/// Injects BFBC2-required `SoldierAnimTree3P` animation parameters into BFBC1's 58-parameter
-/// `Animation.ParameterGroupData` so `BFBC2Game.exe`'s `ClientSoldierEntity` (`0x0079BCE0`,
-/// `0x007A9573`, `0x00808D15`) receives valid non-null parameter handles without needing runtime
-/// null guards.
-#[allow(clippy::too_many_lines)]
-fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
-    // 29 parameters present in BFBC2's SoldierAnimTree3P (mp_common/level-00.fbrb) that are
-    // absent from BFBC1's 58-parameter SoldierAnimTree3P. Group index matches
-    // `ParametersTypeGroups`: 0 = Bool, 1 = Int, 2 = Float.
-    const REQUIRED: &[(&str, usize, &str)] = &[
-        ("AICoverInOutAnimTrigger", 0, "Animation.BoolParameter"),
-        ("AIGoingForCover", 0, "Animation.BoolParameter"),
-        ("AIStateInCrouchCover", 0, "Animation.BoolParameter"),
-        ("AIStateInStandCover", 0, "Animation.BoolParameter"),
-        ("AIStateLeftCorner", 0, "Animation.BoolParameter"),
-        ("AIStateRightCorner", 0, "Animation.BoolParameter"),
-        ("AIStateUnderFire", 0, "Animation.BoolParameter"),
-        ("DeathAnimation", 0, "Animation.BoolParameter"),
-        ("MoveStopped", 0, "Animation.BoolParameter"),
-        ("Parachute", 0, "Animation.BoolParameter"),
-        ("ReadinessTransitionsDisabled", 0, "Animation.BoolParameter"),
-        ("Revived", 0, "Animation.BoolParameter"),
-        ("AICoverInOutIndex", 1, "Animation.IntParameter"),
-        ("DeathType", 1, "Animation.IntParameter"),
-        ("ImpactDirection", 1, "Animation.IntParameter"),
-        ("MoveStartPose", 1, "Animation.IntParameter"),
-        ("WeaponBaseSet", 1, "Animation.IntParameter"),
-        ("DeathAnimationTime", 2, "Animation.FloatParameter"),
-        ("LeaningEnableWeight", 2, "Animation.FloatParameter"),
-        ("MoveWeight", 2, "Animation.FloatParameter"),
-        ("RunDownFactor", 2, "Animation.FloatParameter"),
-        ("RunStraightFactor", 2, "Animation.FloatParameter"),
-        ("RunUpFactor", 2, "Animation.FloatParameter"),
-        ("SurfaceAngle", 2, "Animation.FloatParameter"),
-        ("TimeSinceStartMoving", 2, "Animation.FloatParameter"),
-        ("Weight_CoverInOut", 2, "Animation.FloatParameter"),
-        ("Weight_CutsceneFacial", 2, "Animation.FloatParameter"),
-        ("Weight_UnstoppableCoverAnim", 2, "Animation.FloatParameter"),
-        ("Weight_VoiceOverAnimation", 2, "Animation.FloatParameter"),
-    ];
+/// A soldier animation tree whose BFBC1 parameter set lacks parameters BFBC2's soldier code needs, and what to inject.
+struct SoldierTreeParams {
+    /// The tree asset's `Name`, lower case, without the folder (`characters/animtree/`).
+    name: &'static str,
+    /// The tree's primary instance GUID (the `AnimTreeData`), the same in DICE's and BFBC1's partition.
+    primary: &'static str,
+    /// The injected instances' GUID prefix (first group), one per tree so no two partitions share a GUID.
+    guid_prefix: &'static str,
+    /// `(name, type group, type)`, in DICE's `DataIndex` order within each type group.
+    params: &'static [(&'static str, usize, &'static str)],
+}
 
-    let mut is_soldier_3p = false;
-    let mut target_root = None;
+const BOOL_PARAM: &str = "Animation.BoolParameter";
+const INT_PARAM: &str = "Animation.IntParameter";
+const FLOAT_PARAM: &str = "Animation.FloatParameter";
+
+/// The soldier trees [`upgrade_soldier_animtree_params`] completes. Type group: 0 = bool, 1 = int, 2 = float.
+const SOLDIER_TREES: &[SoldierTreeParams] = &[
+    // The 29 parameters of BFBC2's SoldierAnimTree3P (mp_common) that BFBC1's 58-parameter tree lacks.
+    SoldierTreeParams {
+        name: "soldieranimtree3p",
+        primary: "047266c0-0a97-4df9-b967-56c0824b150d",
+        guid_prefix: "bfbc1000",
+        params: &[
+            ("AICoverInOutAnimTrigger", 0, BOOL_PARAM),
+            ("AIGoingForCover", 0, BOOL_PARAM),
+            ("AIStateInCrouchCover", 0, BOOL_PARAM),
+            ("AIStateInStandCover", 0, BOOL_PARAM),
+            ("AIStateLeftCorner", 0, BOOL_PARAM),
+            ("AIStateRightCorner", 0, BOOL_PARAM),
+            ("AIStateUnderFire", 0, BOOL_PARAM),
+            ("DeathAnimation", 0, BOOL_PARAM),
+            ("MoveStopped", 0, BOOL_PARAM),
+            ("Parachute", 0, BOOL_PARAM),
+            ("ReadinessTransitionsDisabled", 0, BOOL_PARAM),
+            ("Revived", 0, BOOL_PARAM),
+            ("AICoverInOutIndex", 1, INT_PARAM),
+            ("DeathType", 1, INT_PARAM),
+            ("ImpactDirection", 1, INT_PARAM),
+            ("MoveStartPose", 1, INT_PARAM),
+            ("WeaponBaseSet", 1, INT_PARAM),
+            ("DeathAnimationTime", 2, FLOAT_PARAM),
+            ("LeaningEnableWeight", 2, FLOAT_PARAM),
+            ("MoveWeight", 2, FLOAT_PARAM),
+            ("RunDownFactor", 2, FLOAT_PARAM),
+            ("RunStraightFactor", 2, FLOAT_PARAM),
+            ("RunUpFactor", 2, FLOAT_PARAM),
+            ("SurfaceAngle", 2, FLOAT_PARAM),
+            ("TimeSinceStartMoving", 2, FLOAT_PARAM),
+            ("Weight_CoverInOut", 2, FLOAT_PARAM),
+            ("Weight_CutsceneFacial", 2, FLOAT_PARAM),
+            ("Weight_UnstoppableCoverAnim", 2, FLOAT_PARAM),
+            ("Weight_VoiceOverAnimation", 2, FLOAT_PARAM),
+        ],
+    },
+    // BC1-FIX-05: the 4 parameters of BFBC2's SoldierAnimTree1p (mp_common / sp_common) that BFBC1's tree lacks.
+    // DICE's DataIndex: Parachute 22, AimBody 23, Revived 24 (bool), DeathType 3 (int); BFBC1's tree ends at bool 21 and
+    // int 2, so appending in this order gives DICE's indices.
+    SoldierTreeParams {
+        name: "soldieranimtree1p",
+        primary: "0e7870c8-7914-4ea8-b320-bd9d71672ae7",
+        guid_prefix: "bfbc1001",
+        params: &[
+            ("Parachute", 0, BOOL_PARAM),
+            ("AimBody", 0, BOOL_PARAM),
+            ("Revived", 0, BOOL_PARAM),
+            ("DeathType", 1, INT_PARAM),
+        ],
+    },
+];
+
+/// The soldier tree an `AnimTreeData` is, by its primary GUID or its `Name`. A name may carry a level variant suffix
+/// (`<name>_sp06`, BC1-FIX-06B's DICE-style rename of a level's copy of a common partition), which still matches.
+fn soldier_tree_of(name: Option<&str>, guid: Option<&str>) -> Option<&'static SoldierTreeParams> {
+    if let Some(g) = guid
+        && let Some(t) = SOLDIER_TREES.iter().find(|t| t.primary.eq_ignore_ascii_case(g))
+    {
+        return Some(t);
+    }
+    let lower = name?.to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = match base.rsplit_once('_') {
+        Some((head, tag)) if !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric()) => head,
+        _ => base,
+    };
+    SOLDIER_TREES.iter().find(|t| base == t.name || stem == t.name)
+}
+
+/// The type group of a parameter instance type: 0 = bool, 1 = int, 2 = float, 3 = vec3.
+fn param_type_group(ty: &str) -> Option<usize> {
+    match ty.strip_prefix("Animation.").unwrap_or(ty) {
+        "BoolParameter" => Some(0),
+        "IntParameter" => Some(1),
+        "FloatParameter" => Some(2),
+        "Vec3Parameter" => Some(3),
+        _ => None,
+    }
+}
+
+/// Completes BFBC1's soldier animation trees with the parameters BFBC2's soldier code looks up by name.
+///
+/// `BFBC2Game.exe` resolves the soldier's animation parameter handles by name on every weapon base-set switch
+/// (`0x0079B920`, from `0x0079C120`) and its per-frame soldier animation update (`0x007A8B50`) null-checks only the
+/// names DICE's own 1P tree lacks, so every other name must exist in both the 1P and the 3P tree. BFBC1's trees (same
+/// GUIDs as DICE's, so they replace them while a BFBC1 level is loaded) lack some:
+/// - 3P: 29 parameters (`0x0079BCE0`, `0x00808D15`);
+/// - 1P (BC1-FIX-05): `AimBody`, `Parachute`, `Revived` and `DeathType`; a null `Revived` crashed at `0x007A957B`
+///   (`+0x178`), a null `DeathType` would crash at `0x007A961E` (`+0x190`).
+///
+/// Each missing parameter becomes an instance with DICE's initial value (`false` / `0`), appended after its type
+/// group's highest `DataIndex` (DICE's indices for the 1P tree), and is listed in the `ParameterGroupData`'s
+/// `Parameters` and its type group's `Parameters` as a text-kind reference item, as DICE writes them. A tree that has
+/// them all is left alone, so the upgrade is idempotent.
+fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
+    let mut tree: Option<(&'static SoldierTreeParams, NodeId)> = None;
     let mut pg_node = None;
     let mut existing_names: BTreeSet<String> = BTreeSet::new();
-    let mut max_idx: [i32; 3] = [-1, -1, -1];
+    let mut max_idx: [i32; 4] = [-1; 4];
+    let mut type_of_guid: BTreeMap<String, usize> = BTreeMap::new();
 
     for root in f.roots().to_vec() {
         for inst in kids(f, root) {
@@ -1125,85 +1198,68 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
             };
             match ty.as_str() {
                 "Animation.AnimTreeData" | "AnimTreeData" | "Animation.ResultAnimTreeData" | "ResultAnimTreeData" => {
-                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c))
-                        && s(nm).to_ascii_lowercase().ends_with("soldieranimtree3p")
-                    {
-                        is_soldier_3p = true;
-                        target_root = Some(root);
+                    let name = child(f, inst, "Name").and_then(|c| f.text(c)).map(s);
+                    let guid = attr(f, inst, "guid");
+                    if let Some(t) = soldier_tree_of(name.as_deref(), guid.as_deref()) {
+                        tree = Some((t, root));
                     }
                 }
                 "Animation.ParameterGroupData" | "ParameterGroupData" => {
                     pg_node = Some(inst);
                 }
-                "Animation.BoolParameter" | "BoolParameter" => {
+                other => {
+                    let Some(grp) = param_type_group(other) else {
+                        continue;
+                    };
+                    if let Some(g) = attr(f, inst, "guid") {
+                        type_of_guid.insert(g.to_ascii_lowercase(), grp);
+                    }
                     if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
                         existing_names.insert(s(nm));
                     }
                     if let Some(di) = child(f, inst, "DataIndex")
                         .and_then(|c| edit_i32s(f, c))
                         .and_then(|v| v.first().copied())
+                        && let Some(slot) = max_idx.get_mut(grp)
                     {
-                        max_idx[0] = max_idx[0].max(di);
+                        *slot = (*slot).max(di);
                     }
                 }
-                "Animation.IntParameter" | "IntParameter" => {
-                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
-                        existing_names.insert(s(nm));
-                    }
-                    if let Some(di) = child(f, inst, "DataIndex")
-                        .and_then(|c| edit_i32s(f, c))
-                        .and_then(|v| v.first().copied())
-                    {
-                        max_idx[1] = max_idx[1].max(di);
-                    }
-                }
-                "Animation.FloatParameter" | "FloatParameter" => {
-                    if let Some(nm) = child(f, inst, "Name").and_then(|c| f.text(c)) {
-                        existing_names.insert(s(nm));
-                    }
-                    if let Some(di) = child(f, inst, "DataIndex")
-                        .and_then(|c| edit_i32s(f, c))
-                        .and_then(|v| v.first().copied())
-                    {
-                        max_idx[2] = max_idx[2].max(di);
-                    }
-                }
-                _ => {}
             }
         }
     }
 
-    if !is_soldier_3p {
-        return;
-    }
-    let (Some(root), Some(pg)) = (target_root, pg_node) else {
+    let (Some((table, root)), Some(pg)) = (tree, pg_node) else {
         return;
     };
+    if table.params.iter().all(|(name, ..)| existing_names.contains(*name)) {
+        return;
+    }
     let Some(params_arr) = child(f, pg, "Parameters") else {
         return;
     };
     let Some(groups_arr) = child(f, pg, "ParametersTypeGroups") else {
         return;
     };
-    let group_nodes = kids(f, groups_arr);
-    let [g0, g1, g2, ..] = group_nodes.as_slice() else {
-        return;
-    };
-    let group_param_arrs = [
-        child(f, *g0, "Parameters"),
-        child(f, *g1, "Parameters"),
-        child(f, *g2, "Parameters"),
-    ];
+    // Each type group's own `Parameters` array, by the type its items reference; a group with no typed item keeps its
+    // position (DICE's order: bool, int, float, vec3, matrix).
+    let mut group_param_arrs: [Option<NodeId>; 4] = [None; 4];
+    for (pos, g) in kids(f, groups_arr).into_iter().enumerate() {
+        let Some(arr) = child(f, g, "Parameters") else {
+            continue;
+        };
+        let typed = kids(f, arr)
+            .into_iter()
+            .find_map(|it| attr(f, it, "ref").and_then(|r| type_of_guid.get(&r.to_ascii_lowercase()).copied()));
+        let grp = typed.unwrap_or(pos);
+        if let Some(slot) = group_param_arrs.get_mut(grp)
+            && slot.is_none()
+        {
+            *slot = Some(arr);
+        }
+    }
 
-    let i32_raw = |val: i32| -> Vec<u8> {
-        let mut raw = Vec::with_capacity(6);
-        raw.push(1);
-        raw.push(4);
-        raw.extend_from_slice(&val.to_be_bytes());
-        raw
-    };
-
-    for (seq, &(name, grp, ty)) in REQUIRED.iter().enumerate() {
+    for (seq, &(name, grp, ty)) in table.params.iter().enumerate() {
         if existing_names.contains(name) {
             continue;
         }
@@ -1212,44 +1268,54 @@ fn upgrade_soldier_animtree_params(f: &mut EditDbx, report: &mut DbxUpgradeRepor
         };
         *slot += 1;
         let data_idx = *slot;
-        let guid = format!("bfbc1000-0000-4000-8000-00000000{:04x}", seq + 1);
-
-        let f_name = f.new_node(b"field", dbx::TEXT, &[(b"name", b"Name")], name.as_bytes(), Vec::new());
-        let f_idx = f.new_node(b"field", NUMBERS, &[(b"name", b"DataIndex")], b"", i32_raw(data_idx));
-        let f_init = if grp == 0 {
-            // BoolParameter InitialValue = false (kind 6, 2-byte scalar [0x01, 0x00])
-            f.new_node(b"field", 6, &[(b"name", b"InitialValue")], b"", vec![1, 0])
-        } else {
-            f.new_node(b"field", NUMBERS, &[(b"name", b"InitialValue")], b"", i32_raw(0))
-        };
-
-        let inst = f.new_node(
-            b"instance",
-            CONTAINER,
-            &[(b"guid", guid.as_bytes()), (b"type", ty.as_bytes())],
-            b"",
-            Vec::new(),
-        );
-        if let Ok(list) = f.children_mut(inst) {
-            list.push(f_name);
-            list.push(f_idx);
-            list.push(f_init);
-        }
+        let guid = format!("{}-0000-4000-8000-00000000{:04x}", table.guid_prefix, seq + 1);
+        let inst = new_param_instance(f, &guid, ty, name, grp == 0, data_idx);
         if let Ok(list) = f.children_mut(root) {
             list.push(inst);
         }
-
-        let item_all = f.new_node(b"item", CONTAINER, &[(b"ref", guid.as_bytes())], b"", Vec::new());
-        if let Ok(list) = f.children_mut(params_arr) {
-            list.push(item_all);
-        }
+        push_ref_item(f, params_arr, &guid);
         if let Some(grp_arr) = group_param_arrs.get(grp).copied().flatten() {
-            let item_grp = f.new_node(b"item", CONTAINER, &[(b"ref", guid.as_bytes())], b"", Vec::new());
-            if let Ok(list) = f.children_mut(grp_arr) {
-                list.push(item_grp);
-            }
+            push_ref_item(f, grp_arr, &guid);
         }
         report.fields_injected += 1;
+    }
+}
+
+/// A new animation parameter instance: its `Name`, `DataIndex` and DICE's `InitialValue` (`false` / `0`).
+fn new_param_instance(f: &mut EditDbx, guid: &str, ty: &str, name: &str, is_bool: bool, data_idx: i32) -> NodeId {
+    let i32_raw = |val: i32| -> Vec<u8> {
+        let mut raw = vec![1, 4];
+        raw.extend_from_slice(&val.to_be_bytes());
+        raw
+    };
+    let f_name = f.new_node(b"field", dbx::TEXT, &[(b"name", b"Name")], name.as_bytes(), Vec::new());
+    let f_idx = f.new_node(b"field", NUMBERS, &[(b"name", b"DataIndex")], b"", i32_raw(data_idx));
+    let f_init = if is_bool {
+        // BoolParameter InitialValue = false (kind 6, 2-byte scalar [0x01, 0x00])
+        f.new_node(b"field", DBX_BOOL, &[(b"name", b"InitialValue")], b"", vec![1, 0])
+    } else {
+        f.new_node(b"field", NUMBERS, &[(b"name", b"InitialValue")], b"", i32_raw(0))
+    };
+    let inst = f.new_node(
+        b"instance",
+        CONTAINER,
+        &[(b"guid", guid.as_bytes()), (b"type", ty.as_bytes())],
+        b"",
+        Vec::new(),
+    );
+    if let Ok(list) = f.children_mut(inst) {
+        list.push(f_name);
+        list.push(f_idx);
+        list.push(f_init);
+    }
+    inst
+}
+
+/// Appends a reference item to `arr` as DICE writes one: a text element with a `ref` attribute (`<item ref="..."/>`).
+fn push_ref_item(f: &mut EditDbx, arr: NodeId, guid: &str) {
+    let item = f.new_node(b"item", dbx::TEXT, &[(b"ref", guid.as_bytes())], b"", Vec::new());
+    if let Ok(list) = f.children_mut(arr) {
+        list.push(item);
     }
 }
 
