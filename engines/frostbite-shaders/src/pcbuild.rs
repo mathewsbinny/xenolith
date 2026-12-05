@@ -70,11 +70,13 @@ pub const ENGINE_NAMED: [&str; 13] = [
 /// `cameraDir`, `lodScale`, `billboardShadowOffset`, `billboardClipV`, `windDirAndPower`, `ttime`, `sunDir`,
 /// `LodIndex`), the soot charts (0x00C3D050 / 0x00C40A20: `chartCount`, `chartOffset`, `fadeFactor`) and the
 /// terrain decal masks' `z` (`DynamicDecalMask`, loaded by 0x00A29700, and `NullUgMask`: DICE's PC blocks name it, so
-/// ours gets what DICE's own shader gets). They count
-/// only where BF1943's block leaves the constant at 0 (the placeholder the engine fills; a material that sets a
+/// ours gets what DICE's own shader gets), and the material-mask overlays' world transform rows (RX-BC1-7:
+/// `worldTrans1` - `worldTrans3`, resolved with `fadeFactor` by 0x00C3D2A0; DICE's PC `MatMask` programs name them in
+/// their vertex block at 0 and read them as `constants[1..3]`, as BFBC1's console programs do). They count
+/// only where the source's block leaves the constant at 0 (the placeholder the engine fills; a material that sets a
 /// value keeps it), and each is
 /// checked against DICE's own PC block of the same entry, which names the same constants.
-pub const ENGINE_NAMED_SYSTEMS: [&str; 14] = [
+pub const ENGINE_NAMED_SYSTEMS: [&str; 17] = [
     "fadeParams",
     "parentCameraPos",
     "cameraDir",
@@ -89,6 +91,9 @@ pub const ENGINE_NAMED_SYSTEMS: [&str; 14] = [
     "chartOffset",
     "fadeFactor",
     "z",
+    "worldTrans1",
+    "worldTrans2",
+    "worldTrans3",
 ];
 
 /// Block constants BFBC2's PC weather renderer writes by name (RX-BF43-2): the sky surface programs'

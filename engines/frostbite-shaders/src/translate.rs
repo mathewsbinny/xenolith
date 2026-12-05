@@ -786,14 +786,30 @@ fn sm3_guard_divisors(src: &str) -> Option<String> {
     (out != src).then_some(out)
 }
 
+/// RX-BC1-7: the stand-in where fxc's constant folding carries `FLT_MAX` on into an overflow (X4579 after
+/// [`sm3_guard_divisors`]: BFBC1's undergrowth masks scale a folded `rsq(0)` by -2, its small stones a reciprocal
+/// by a material factor): 2^100, as far past every value the programs compute as `FLT_MAX` is, and a finite product
+/// of any factor below 2^27.
+const SM3_INFINITY_FOLDABLE: &str = "1.2676506002282294e+30";
+
+/// The source with [`SM3_INFINITY_FOLDABLE`] for every SM3 stand-in for an infinity (`FLT_MAX`: the helpers'
+/// guarded reciprocals, the translator's infinite constants); None where it names none.
+fn sm3_foldable_infinity(src: &str) -> Option<String> {
+    src.contains(hlsl::FLT_MAX)
+        .then(|| src.replace(hlsl::FLT_MAX, SM3_INFINITY_FOLDABLE))
+}
+
 fn compile_once(src: &str, profile: &str, dx9: bool) -> Res<Vec<u8>> {
     match d3dc::compile(src, profile, d3dc::OPTIMIZATION_LEVEL3) {
         Ok(c) => Ok(c),
-        // only a shader that fails this way is compiled from the guarded form: every other keeps its bytes
-        Err(e) if dx9 && e.0.contains("X4579") => match sm3_guard_divisors(src) {
-            Some(g) => compile_once(&g, profile, dx9),
-            None => Err(format!("CompileError: {e}")),
-        },
+        // only a shader that fails this way is compiled from the guarded form: every other keeps its bytes; a
+        // shader still folding to an infinity then takes the smaller stand-in (RX-BC1-7)
+        Err(e) if dx9 && e.0.contains("X4579") => {
+            match sm3_guard_divisors(src).or_else(|| sm3_foldable_infinity(src)) {
+                Some(g) => compile_once(&g, profile, dx9),
+                None => Err(format!("CompileError: {e}")),
+            }
+        }
         Err(e) if dx9 && e.0.contains("X4505") => {
             // SM3's temp-register limit: the compiler's flow-control preference (as the script retried)
             // SC1b-1 / SC1b-2 / SCR8b: then the lower optimisation levels, which schedule fetches less eagerly
@@ -2195,5 +2211,17 @@ mod tests {
         let g = sm3_guard_divisors(&h).unwrap_or_default();
         assert!(g.contains("1.0 / (a == 0.0 ? 1.0 : a)") && g.contains("rsqrt(a == 0.0 ? 1.0 : a)"));
         assert!(sm3_guard_divisors(&g).is_none());
+    }
+
+    /// RX-BC1-7: past the guarded divisors, an X4579 shader takes the smaller stand-in everywhere it names one;
+    /// 2^100 itself, and a product of it with a factor below 2^27 still fits a float.
+    #[test]
+    fn rx_bc1_7_foldable_infinity_replaces_every_stand_in() {
+        let h = sm3_guard_divisors(&hlsl::sm3_helpers()).unwrap_or_default();
+        let f = sm3_foldable_infinity(&h).unwrap_or_default();
+        assert!(!f.contains(hlsl::FLT_MAX) && f.contains(SM3_INFINITY_FOLDABLE));
+        assert!(sm3_foldable_infinity(&f).is_none());
+        let v: f32 = SM3_INFINITY_FOLDABLE.parse().unwrap_or_default();
+        assert!((f64::from(v) - 2f64.powi(100)).abs() < 1e20 && (v * 1.3e8).is_finite());
     }
 }
