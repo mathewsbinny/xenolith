@@ -12,6 +12,11 @@ use std::collections::BTreeSet;
 
 const APT_SIGNATURE: u32 = 0x0987_6543;
 
+/// A static text record's size: BFBC2Game.exe's text draw (0x012F9AA0) steps its records by 0x38 and reads the font
+/// id at +0x00, x / y / height at +0x24 / +0x28 / +0x2C, the glyph count at +0x30 and the glyph array at +0x34; a
+/// glyph is 4 bytes, its font index (i16 at +0) and its advance in twips (i16 at +2, divided by 20.0).
+const TEXT_RECORD_BYTES: usize = 0x38;
+
 /// Errors returned while parsing or converting an EA APT `SwfMovie` resource.
 #[derive(Debug, thiserror::Error)]
 pub enum AptError {
@@ -282,13 +287,17 @@ impl<'a> AptSwapper<'a> {
                 let rptr = self.u32_be(cp + 52).unwrap_or(0) as usize;
                 if rptr != 0 {
                     for r in 0..rcount {
-                        let rec = rptr + r * 28;
-                        // font_id, color, offset_x, offset_y, height, glyph_count, glyphs_ptr (7 words)
-                        self.swap_u32_range(rec, 7);
-                        let gcount = self.u32_be(rec + 20).unwrap_or(0) as usize;
-                        let gptr = self.u32_be(rec + 24).unwrap_or(0) as usize;
+                        let rec = rptr + r * TEXT_RECORD_BYTES;
+                        // the engine's record (BFBC2Game.exe 0x012F9AA0, BF43-FIX-10): font id, colour transform
+                        // (8 floats), x, y, height, glyph count, glyphs pointer - 14 words, 56 bytes
+                        self.swap_u32_range(rec, TEXT_RECORD_BYTES / 4);
+                        let gcount = self.u32_be(rec + 0x30).unwrap_or(0) as usize;
+                        let gptr = self.u32_be(rec + 0x34).unwrap_or(0) as usize;
                         if gptr != 0 {
-                            self.swap_u32_range(gptr, gcount * 2);
+                            // one glyph is two i16s: its index in the font, its advance in twips
+                            for g in 0..gcount {
+                                self.swap_u16_pair(gptr + 4 * g);
+                            }
                         }
                     }
                 }
@@ -857,6 +866,89 @@ mod tests {
         assert_eq!(o.get(24..28), Some(&4u32.to_le_bytes()[..]));
         assert_eq!(o.get(0x30..0x34), Some(&1u32.to_le_bytes()[..]));
         assert_eq!(o.get(0x34..0x38), Some(&0x20u32.to_le_bytes()[..]));
+    }
+
+    /// A BE static text at 0x10 with two 56-byte records at 0x48 (fonts 11 and 12) and their glyphs at 0xB8 / 0xC4:
+    /// the layout BF1943's HUD movies hold (`hud_crosshair`'s texts: colour 0.996, height 0.2, 10 glyphs).
+    fn be_static_text() -> Vec<u8> {
+        let mut v = vec![0u8; 0x10];
+        let w = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_be_bytes());
+        // type, sig, 4 bounds, 6 matrix words, record count, records pointer
+        for x in [
+            10,
+            APT_SIGNATURE,
+            1,
+            2,
+            3,
+            4,
+            0x3F80_0000,
+            0,
+            0,
+            0x3F80_0000,
+            5,
+            6,
+            2,
+            0x48,
+        ] {
+            w(&mut v, x);
+        }
+        for (font, x, n, gp) in [(11u32, 0x4110_0000u32, 3u32, 0xB8u32), (12, 0x4120_0000, 2, 0xC4)] {
+            w(&mut v, font);
+            for _ in 0..4 {
+                w(&mut v, 0x3F7F_0000); // colour multiply
+            }
+            for _ in 0..4 {
+                w(&mut v, 0); // colour add
+            }
+            for x in [x, 0x4130_0000, 0x3E4C_CCCD, n, gp] {
+                w(&mut v, x);
+            }
+        }
+        assert_eq!(v.len(), 0xB8);
+        for (index, advance) in [(44i16, 100i16), (39, 111), (34, 44), (7, 167), (300, -3)] {
+            v.extend_from_slice(&index.to_be_bytes());
+            v.extend_from_slice(&advance.to_be_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn static_text_records_are_the_engines_56_bytes_and_glyphs_two_i16s() {
+        let src = be_static_text();
+        let mut sw = AptSwapper::new(&src);
+        sw.convert_character(0x10);
+        let o = &sw.out;
+        let le = |at: usize| read_le32(o, at);
+        let half = |at: usize| {
+            o.get(at..)
+                .and_then(<[u8]>::first_chunk::<2>)
+                .map(|b| i16::from_le_bytes(*b))
+        };
+        let glyph = |at: usize| (half(at).unwrap_or(i16::MIN), half(at + 2).unwrap_or(i16::MIN));
+        assert_eq!(
+            (le(0x10), le(0x10 + 48), le(0x10 + 52)),
+            (Some(10), Some(2), Some(0x48))
+        );
+        for (rec, font, x, n, gp) in [
+            (0x48, 11, 0x4110_0000, 3, 0xB8),
+            (0x48 + 0x38, 12, 0x4120_0000, 2, 0xC4),
+        ] {
+            assert_eq!(le(rec), Some(font), "font id at +0x00");
+            assert_eq!(le(rec + 4), Some(0x3F7F_0000), "colour transform from +0x04");
+            assert_eq!(le(rec + 0x24), Some(x), "x at +0x24");
+            assert_eq!(le(rec + 0x28), Some(0x4130_0000), "y at +0x28");
+            assert_eq!(le(rec + 0x2C), Some(0x3E4C_CCCD), "height at +0x2C");
+            assert_eq!(le(rec + 0x30), Some(n), "glyph count at +0x30");
+            assert_eq!(le(rec + 0x34), Some(gp), "glyph array at +0x34");
+        }
+        assert_eq!(
+            [glyph(0xB8), glyph(0xBC), glyph(0xC0), glyph(0xC4), glyph(0xC8)],
+            [(44, 100), (39, 111), (34, 44), (7, 167), (300, -3)],
+            "index then advance, each an i16"
+        );
+        // nothing outside the character, its records and its glyphs is touched
+        assert_eq!(o.get(..0x10), src.get(..0x10));
+        assert_eq!(o.len(), src.len());
     }
 
     // Gated on XENOLITH_APT_BE (an Xbox movie BIGF) and XENOLITH_APT_REPAIRED (bfo's repaired LE of it).
