@@ -597,6 +597,44 @@ pub fn bf1943_level(
     twins: &HashSet<Vec<u8>>,
     log: &mut dyn FnMut(&str),
 ) -> Res<()> {
+    bf1943_level_with(
+        xbox,
+        pc,
+        shared,
+        dice,
+        textures_from,
+        out,
+        weapons,
+        twins,
+        &mut |_| Ok(Vec::new()),
+        log,
+    )
+}
+
+/// An edit of a level's PC bundle made before it is written (the BF1943 port's data fixes, e.g. BF43-FIX-09's
+/// firing inputs): the lines it reports.
+pub type LevelEdit<'a> = dyn FnMut(&mut Bundle) -> Res<Vec<String>> + 'a;
+
+/// [`bf1943_level`] with `edit` run on the level's bundle just before it is written (its lines logged).
+///
+/// # Errors
+/// As [`bf1943_level`], and `edit`'s.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the level, its stack, DICE's bundles, the switches and the edit"
+)]
+pub fn bf1943_level_with(
+    xbox: &Path,
+    pc: &Path,
+    shared: &[PathBuf],
+    dice: &[PathBuf],
+    textures_from: &[PathBuf],
+    out: &Path,
+    weapons: bool,
+    twins: &HashSet<Vec<u8>>,
+    edit: &mut LevelEdit<'_>,
+    log: &mut dyn FnMut(&str),
+) -> Res<()> {
     let xa = read(xbox)?;
     let xenon = xa
         .entries
@@ -705,6 +743,9 @@ pub fn bf1943_level(
                 format!(": {}", unresolved.join(", "))
             }
         ));
+    }
+    for line in edit(&mut pa)? {
+        log(&line);
     }
     write(out, &pa)
 }

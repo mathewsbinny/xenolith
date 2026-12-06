@@ -6,6 +6,9 @@
 //! single pure-Rust workspace crate in `xenolith/ports/bf1943` backed by `x360-frostbite`,
 //! `x360-frostbite-shaders`, and `xenolith-ledger`.
 
+pub mod fire_inputs;
+pub mod leveldesc;
+pub mod loadscreen;
 pub mod made;
 
 use std::collections::HashSet;
@@ -100,6 +103,26 @@ pub struct Bf1943PortSummary {
     pub soldier_dbxs_copied: usize,
     /// Whether `DefaultSoldierSound_Vietnam.dbx` was rewired to BF1943's native chains.
     pub soldier_vietnam_rewired: bool,
+}
+
+/// The BF1943 port's data fixes made on a level's PC bundle as it is built (`bf1943-level-shaders`): the
+/// countermeasure-button firings' input action ([`fire_inputs`], BF43-FIX-09). The lines name each change.
+///
+/// # Errors
+/// A firing partition that does not parse or write.
+pub fn level_edits(b: &mut Bundle) -> Result<Vec<String>, String> {
+    Ok(fire_inputs::fix_bundle(b)?
+        .into_iter()
+        .map(|f| {
+            format!(
+                "fire input: {} ({}) FireInputAction {} -> {}",
+                f.entry,
+                f.guid,
+                fire_inputs::UNDEFINED,
+                fire_inputs::COUNTERMEASURE
+            )
+        })
+        .collect())
 }
 
 /// Looks up a BF1943 level spec by name (case-insensitive).
@@ -197,8 +220,19 @@ pub fn run_bf1943_port(inp: &Bf1943PortInputs, log: &mut dyn FnMut(&str)) -> Res
             fs::create_dir_all(parent)
                 .map_err(|e| Bf1943Error::Pipeline(format!("mkdir {}: {e}", parent.display())))?;
         }
-        bundles::bf1943_level(&xb, &pc, &shared, &dice, &[], &out, inp.weapons, &twins, log)
-            .map_err(Bf1943Error::Pipeline)?;
+        bundles::bf1943_level_with(
+            &xb,
+            &pc,
+            &shared,
+            &dice,
+            &[],
+            &out,
+            inp.weapons,
+            &twins,
+            &mut level_edits,
+            log,
+        )
+        .map_err(Bf1943Error::Pipeline)?;
         summary.levels_translated.push(spec.level.to_owned());
     }
 

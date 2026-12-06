@@ -214,13 +214,14 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "bf1943" => {
-            let sub = args
-                .get(1)
-                .map(String::as_str)
-                .ok_or_else(|| "usage: xenolith bf1943 <level-shaders|export-menu> ...".to_owned())?;
+            let sub = args.get(1).map(String::as_str).ok_or_else(|| {
+                "usage: xenolith bf1943 <level-shaders|export-menu|fire-inputs|loading-screen> ...".to_owned()
+            })?;
             let mapped = match sub {
                 "level-shaders" => "bf1943-level-shaders",
                 "export-menu" => "export-bf1943-menu",
+                "fire-inputs" => "bf1943-fire-inputs",
+                "loading-screen" => "bf1943-loading-screen",
                 other => return Err(format!("unknown bf1943 subcommand `{other}`")),
             };
             let mut forwarded = Vec::with_capacity(args.len().saturating_sub(1));
@@ -968,7 +969,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             let mut log = |m: &str| outln(m);
-            x360_frostbite_shaders::bundles::bf1943_level(
+            // BF43-FIX-09: the countermeasure-button firings (the planes' bombs) get BF1943's action
+            x360_frostbite_shaders::bundles::bf1943_level_with(
                 Path::new(xbox),
                 Path::new(pc),
                 &shared,
@@ -977,6 +979,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 Path::new(out),
                 weapons,
                 &twins,
+                &mut xenolith_port_bf1943::level_edits,
                 &mut log,
             )?;
             outln(&format!("wrote {out}"));
@@ -1244,10 +1247,27 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "register-level" => {
-            let (Some(startup_path), Some(level)) = (args.get(1), args.get(2)) else {
-                return Err("usage: xenolith register-level <startup.fbrb> <level> [donor]".into());
+            // --desc-from <bundle.fbrb|description.dbx>: the level's own LevelDescriptionAsset (BF1943's
+            // `ui/multiplayer-00` bundle or the partition itself), whose Description.Name / Description replace the
+            // donor's (BF43-FIX-06: the clone kept the donor's PORT VALDEZ title)
+            let mut desc_from: Option<&str> = None;
+            let mut pos: Vec<&String> = Vec::new();
+            let mut i = 1;
+            while let Some(a) = args.get(i) {
+                if a == "--desc-from" {
+                    desc_from = Some(args.get(i + 1).ok_or("--desc-from needs a path")?.as_str());
+                    i += 2;
+                } else {
+                    pos.push(a);
+                    i += 1;
+                }
+            }
+            let (Some(startup_path), Some(level)) = (pos.first().copied(), pos.get(1).copied()) else {
+                return Err(
+                    "usage: xenolith register-level <startup.fbrb> <level> [donor] [--desc-from <bundle|dbx>]".into(),
+                );
             };
-            let donor = args.get(3).map_or("MP_012GR", String::as_str);
+            let donor = pos.get(2).map_or("MP_012GR", |s| s.as_str());
             let raw = fs::read(startup_path).map_err(|e| format!("read {startup_path}: {e}"))?;
             let mut arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
             let donor_key = format!("levels/{}_description.dbx", donor.to_ascii_lowercase());
@@ -1321,6 +1341,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             for r in desc_dbx.roots().to_vec() {
                 rewrite_level_desc_elem(&mut desc_dbx, r, &rw);
             }
+            if let Some(src) = desc_from {
+                let own = xenolith_port_bf1943::leveldesc::read_source(Path::new(src), level)?;
+                let names = xenolith_port_bf1943::leveldesc::own_names(&own)?;
+                xenolith_port_bf1943::leveldesc::set_names(&mut desc_dbx, &names)?;
+                outln(&format!(
+                    "{level}: Description.Name {} / Description \"{}\" from {src}",
+                    names.name, names.description
+                ));
+            }
             let new_desc_bytes = desc_dbx.write().map_err(|e| e.to_string())?;
             let new_desc_len = new_desc_bytes.len();
 
@@ -1361,6 +1390,78 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             outln(&format!(
                 "Registered {target_name} ({new_desc_len} B) + LevelListQuery ({new_llq_len} B) in {startup_path}"
             ));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "bf1943-fire-inputs" => {
+            // BF43-FIX-09: read back (and with <out>, fix) the firings' FireInputAction of a BF1943 level bundle
+            let Some(inp) = args.get(1) else {
+                return Err("usage: xenolith bf1943-fire-inputs <level.fbrb> [<out.fbrb>]".into());
+            };
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            let mut arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+            if let Some(outp) = args.get(2) {
+                for line in xenolith_port_bf1943::level_edits(&mut arc)? {
+                    outln(&line);
+                }
+                let bytes = arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
+                fs::write(outp, &bytes).map_err(|e| format!("write {outp}: {e}"))?;
+                outln(&format!("wrote {outp}"));
+            }
+            for (entry, action, counter) in xenolith_port_bf1943::fire_inputs::read_back(&arc)? {
+                outln(&format!(
+                    "{entry}\tFireInputAction={action}\tIsCounterMeasureWeapon={counter}"
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "bf1943-loading-screen" => {
+            // BF43-FIX-06: BF1943's Air Superiority on BFBC2's loading movie (Menu/loadingscreen_mp.res) in a bundle;
+            // --check: read back only (exit 1 when a copy lacks it)
+            let check = args.iter().any(|a| a == "--check");
+            let pos: Vec<&String> = args.iter().skip(1).filter(|a| *a != "--check").collect();
+            let Some(inp) = pos.first() else {
+                return Err("usage: xenolith bf1943-loading-screen <bundle.fbrb> [<out.fbrb>] [--check]".into());
+            };
+            let raw = fs::read(inp).map_err(|e| format!("read {inp}: {e}"))?;
+            let mut arc = x360_frostbite::fbrb::Bundle::parse(&raw).map_err(|e| e.to_string())?;
+            if !check {
+                let reps = xenolith_port_bf1943::loadscreen::fix_bundle(&mut arc)?;
+                if reps.is_empty() {
+                    return Err(format!("{inp}: no {}", xenolith_port_bf1943::loadscreen::ENTRY));
+                }
+                for (entry, r) in &reps {
+                    outln(&format!(
+                        "{entry}: {} headline case(s), {} switch(es) aliased, {} already",
+                        r.cases, r.aliases, r.already
+                    ));
+                }
+                if reps.iter().any(|(_, r)| r.changed()) {
+                    let outp = pos.get(1).map_or(inp.as_str(), |s| s.as_str());
+                    let bytes = arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
+                    fs::write(outp, &bytes).map_err(|e| format!("write {outp}: {e}"))?;
+                    outln(&format!("wrote {outp}"));
+                }
+            }
+            let mut missing = 0;
+            for e in &arc.entries {
+                if e.name.eq_ignore_ascii_case(xenolith_port_bf1943::loadscreen::ENTRY) {
+                    for (func, has) in xenolith_port_bf1943::loadscreen::read_back(&e.data)? {
+                        outln(&format!(
+                            "{}: {func} names {}: {has}",
+                            e.name,
+                            xenolith_port_bf1943::loadscreen::MODE
+                        ));
+                        missing += usize::from(!has);
+                    }
+                }
+            }
+            if check && missing > 0 {
+                return Err(format!(
+                    "{inp}: {missing} mode function(s) without the Air Superiority case"
+                ));
+            }
             Ok(())
         }
         #[cfg(feature = "frostbite")]
