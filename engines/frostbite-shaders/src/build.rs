@@ -184,6 +184,8 @@ enum Variant {
     Stream0,
     /// An instanced part's `StreamInstancingFloat` twin (the instance stream as float4s, DICE's).
     Float,
+    /// A non-instanced part's `StreamInstancingFloat` twin: stream 0 and DICE's float4 instance rows on stream 1.
+    StandardFloat,
 }
 
 /// A console layout body as the PC layout the mesh converter writes its vertices in: the mesh converter's own
@@ -200,6 +202,7 @@ fn pc_layout(body: &[u8], variant: Variant) -> Vec<u8> {
         Variant::Own => own,
         Variant::Stream0 => bfbc1::pc_stream0_body(&own).unwrap_or(own),
         Variant::Float => bfbc1::pc_float_instancing_body(&own).unwrap_or(own),
+        Variant::StandardFloat => bfbc1::pc_standard_float_body(&own).unwrap_or(own),
     }
 }
 
@@ -238,6 +241,35 @@ fn pc_layout_unconverted(body: &[u8], stream0_only: bool) -> Vec<u8> {
             out[64..73].copy_from_slice(t);
         }
         out[69] = (s0 & 0xff) as u8;
+    }
+    out
+}
+
+/// The `StreamInstancingFloat` twins a console database's parts need on PC: `(<stem>/StreamInstancingFloat, the
+/// console layout body)` for each `<stem>/Standard` part with a console layout and no instanced part of the same stem
+/// (`StreamInstancingHalf` / `StreamInstancingFloat`, any case: those get their twins from the half rows).
+fn standard_float_twins<'a>(parts: &[Named<'_>], layouts: &HashMap<&[u8], &'a [u8]>) -> Vec<(Vec<u8>, &'a [u8])> {
+    let instanced: HashSet<Vec<u8>> = parts
+        .iter()
+        .filter_map(|p| {
+            let low = p.name.to_ascii_lowercase();
+            low.strip_suffix(b"/streaminstancinghalf".as_slice())
+                .or_else(|| low.strip_suffix(b"/streaminstancingfloat".as_slice()))
+                .map(<[u8]>::to_vec)
+        })
+        .collect();
+    let mut out = Vec::new();
+    for p in parts {
+        let Some(stem) = p.name.strip_suffix(b"/Standard".as_slice()) else {
+            continue;
+        };
+        let Some(&xb) = layouts.get(p.guid) else { continue };
+        if instanced.contains(&stem.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut fp = stem.to_vec();
+        fp.extend_from_slice(b"/StreamInstancingFloat");
+        out.push((fp, xb));
     }
     out
 }
@@ -466,6 +498,16 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
             if let std::collections::btree_map::Entry::Vacant(v) = part_lg.entry(fp.to_ascii_lowercase()) {
                 v.insert((fp, synth(xb, Variant::Float)));
             }
+        }
+    }
+    // BC1-RENDER-1: every part the console draws only non-instanced also gets DICE's `StreamInstancingFloat` twin
+    // (DICE's PC level databases register each `Standard` part on both techniques; the PC renderer draws static
+    // objects instanced and finds no layout for a part without one: the 3.64 M null-layout draws of BC1-FIX-03)
+    for (name, xb) in standard_float_twins(&w.parts, &wl) {
+        let low = name.to_ascii_lowercase();
+        if !part_lg.contains_key(&low) {
+            let lg = synth(xb, Variant::StandardFloat);
+            part_lg.insert(low, (name, lg));
         }
     }
     sum.layouts_made = new_layouts.len();
@@ -1332,6 +1374,7 @@ pub fn subset(store: &ArenaStore, db: &ShaderDb<'_>, kind: &Kind, names: &BTreeS
         need.insert(latin(if m.is_empty() { n } else { &m }).to_ascii_lowercase());
         need.insert(latin(n).to_ascii_lowercase());
     }
+    need.extend(scene_part_meshes(db, names));
     let mut m = Merger::new(empty, kind.clone(), need.into_iter().collect(), false).map_err(|e| e.to_string())?;
     let st: &dyn Store<'_> = &store;
     m.add_donor_kept(st, db, kind, "scene").map_err(|e| e.to_string())?;
@@ -1346,6 +1389,28 @@ pub fn subset(store: &ArenaStore, db: &ShaderDb<'_>, kind: &Kind, names: &BTreeS
         return Err(format!("scene subset fails its checks: {}", problems.join("; ")));
     }
     Ok(shaderdb::write(&parsed))
+}
+
+/// The meshes (lower) of `db`'s parts that a scene entry in `names` draws: the entry's name is the part's mesh, `/`
+/// and its material (`<mesh>/<material>`). [`mesh_of`] finds no mesh in a name like the 3D minimap's
+/// `.../minimap_Mesh0-0/Terrains/MP_Ignition/Shaders/minimap_Ignition` (no `_mesh/objects/`), so without these the
+/// subset kept none of the scene's part names (BC1-RENDER-1: the PC minimap databases had 0 of the Xbox's 73) and
+/// the PC renderer found no layout for any minimap draw.
+fn scene_part_meshes(db: &ShaderDb<'_>, names: &BTreeSet<Vec<u8>>) -> BTreeSet<String> {
+    let lows: Vec<Vec<u8>> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut out = BTreeSet::new();
+    for p in &db.parts {
+        let Some(pm) = crate::shaderdb::query::part_mesh(&p.name) else {
+            continue;
+        };
+        if lows
+            .iter()
+            .any(|n| n.len() > pm.len() && n.starts_with(&pm) && n.get(pm.len()) == Some(&b'/'))
+        {
+            out.insert(latin(&pm));
+        }
+    }
+    out
 }
 
 /// Drops every entry not named in `keep` (exactly), with its group and programs; the groups renumbered.
@@ -2010,6 +2075,80 @@ mod tests {
         assert_eq!(float[70], 48);
         let s0 = pc_layout(&b, Variant::Stream0);
         assert_eq!((s0[64], s0[69]), (3, 32));
+    }
+
+    /// BC1-RENDER-1: each console part drawn only on `Standard` gets a `StreamInstancingFloat` twin (DICE's rule);
+    /// a stem the console already draws instanced (its twins come from the half rows) and a part with no console
+    /// layout get none.
+    #[test]
+    fn standard_parts_get_a_float_twin() {
+        let (l1, l2, missing) = ([1u8; 16], [2u8; 16], [9u8; 16]);
+        let named = |n: &'static str, g: &'static [u8]| Named {
+            name: std::borrow::Cow::Borrowed(n.as_bytes()),
+            guid: g,
+        };
+        let l1s: &'static [u8] = Box::leak(Box::new(l1));
+        let l2s: &'static [u8] = Box::leak(Box::new(l2));
+        let ms: &'static [u8] = Box::leak(Box::new(missing));
+        let parts = vec![
+            named("Objects/A/A_Mesh_lod0/a_wood/Standard", l1s),
+            named("Objects/A/A_Mesh_lod0/a_wood_ZOnly/Standard", l1s),
+            named("Objects/B/B_Mesh_lod0/grass/Standard", l2s),
+            named("Objects/B/B_Mesh_lod0/grass/StreamInstancingHalf", l2s),
+            named("Objects/C/C_Mesh_lod0/c/Standard", ms),
+            named("Levels/L/UI/minimap/minimap_Mesh0-0_lod0/t0/Standard", l1s),
+        ];
+        let body1 = [7u8; 73];
+        let body2 = [8u8; 73];
+        let mut layouts: HashMap<&[u8], &[u8]> = HashMap::new();
+        layouts.insert(l1s, &body1);
+        layouts.insert(l2s, &body2);
+        let got: Vec<(String, u8)> = standard_float_twins(&parts, &layouts)
+            .into_iter()
+            .map(|(n, b)| (latin(&n), b[0]))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Objects/A/A_Mesh_lod0/a_wood/StreamInstancingFloat".to_owned(), 7),
+                ("Objects/A/A_Mesh_lod0/a_wood_ZOnly/StreamInstancingFloat".to_owned(), 7),
+                ("Levels/L/UI/minimap/minimap_Mesh0-0_lod0/t0/StreamInstancingFloat".to_owned(), 7),
+            ]
+        );
+    }
+
+    /// BC1-RENDER-1: a scene subset keeps the part names of the meshes its entries draw, the 3D minimap's too
+    /// (whose entry names [`mesh_of`] cannot split), and no other mesh's.
+    #[test]
+    fn a_scene_keeps_its_own_part_meshes() {
+        let g: &[u8] = b"0123456789abcdef";
+        let named = |n: &'static str| Named {
+            name: std::borrow::Cow::Borrowed(n.as_bytes()),
+            guid: g,
+        };
+        let db = ShaderDb {
+            parts: vec![
+                named("Levels/L/UI/minimap/minimap_Mesh0-0_lod0/testMinimapTerrainMesh0_0/Standard"),
+                named("Levels/L/UI/minimap/combatArea_Mesh_lod0/minimap_combatArea0/Standard"),
+                named("Objects/Other/Other_Mesh_lod0/p/Standard"),
+            ],
+            ..ShaderDb::default()
+        };
+        let names: BTreeSet<Vec<u8>> = [
+            b"Levels/L/UI/minimap/minimap_Mesh0-0/Terrains/MP_L/Shaders/minimap_L".to_vec(),
+            b"Levels/L/UI/minimap/combatArea_Mesh/Systems/UI/Shaders/Minimap_combat_area_1".to_vec(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!mesh_of(names.first().unwrap()).ends_with(b"minimap_mesh0-0"));
+        let got: Vec<String> = scene_part_meshes(&db, &names).into_iter().collect();
+        assert_eq!(
+            got,
+            vec![
+                "levels/l/ui/minimap/combatarea_mesh".to_owned(),
+                "levels/l/ui/minimap/minimap_mesh0-0".to_owned()
+            ]
+        );
     }
 
     #[test]

@@ -49,8 +49,8 @@ pub use self::hpd::{
 };
 pub use self::terrain::{
     PcVertexLayout, TerrainUpgradeReport, XBOX_ONLY_FORMAT, build_pc_layout_body, compute_pc_vertex_layout,
-    downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_stream0_body, pc_stride, upgrade_heightfield,
-    upgrade_mesh_header,
+    downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_standard_float_body, pc_stream0_body, pc_stride,
+    upgrade_heightfield, upgrade_mesh_header,
 };
 pub use self::variant::{
     BrokenRef, ShadowCheck, VariantReport, rename_shadowing_partitions, shadow_check, variant_tag,
@@ -491,6 +491,49 @@ mod tests {
         );
         assert_eq!(standard, stream0);
         assert!(pc_float_instancing_body(&standard).is_none());
+    }
+
+    /// BC1-RENDER-1: a non-instanced PC layout takes DICE's `StreamInstancingFloat` twin, element for element as
+    /// DICE's own `MP_005` databases hold it (`Sandcastle_Mesh_lod0/sandcastle_SwedishFlag`: layout `18b3f4a2...` /
+    /// `8e490ebf...`; its `_ZOnly` part: `f75043cf...` / `5adb793f...`); an instanced body has no such twin.
+    #[test]
+    fn standard_parts_take_dices_float_twin() {
+        let standard = body(
+            &[
+                [0x07, 1, 0, 0],
+                [0x05, 7, 6, 0],
+                [0x08, 4, 8, 0],
+                [0x08, 5, 16, 0],
+                [0x06, 0, 24, 0],
+                [0x06, 0, 28, 0],
+            ],
+            [0, 0xFF, 0xFF, 0xFF],
+            [32, 0, 0, 0],
+        );
+        let dice_float = body(
+            &[
+                [0x07, 1, 0, 0],
+                [0x05, 7, 6, 0],
+                [0x08, 4, 8, 0],
+                [0x08, 5, 16, 0],
+                [0x06, 0, 24, 0],
+                [0x06, 0, 28, 0],
+                [0x04, 8, 0, 1],
+                [0x04, 9, 16, 1],
+                [0x04, 10, 32, 1],
+            ],
+            [0, 1, 0xFF, 0xFF],
+            [32, 48, 0, 0],
+        );
+        assert_eq!(pc_standard_float_body(&standard).unwrap(), dice_float);
+        let z = body(&[[0x08, 1, 0, 0]], [0, 0xFF, 0xFF, 0xFF], [16, 0, 0, 0]);
+        let dice_z = body(
+            &[[0x08, 1, 0, 0], [0x04, 8, 0, 1], [0x04, 9, 16, 1], [0x04, 10, 32, 1]],
+            [0, 1, 0xFF, 0xFF],
+            [16, 48, 0, 0],
+        );
+        assert_eq!(pc_standard_float_body(&z).unwrap(), dice_z);
+        assert!(pc_standard_float_body(&dice_float).is_none());
     }
 
     #[test]

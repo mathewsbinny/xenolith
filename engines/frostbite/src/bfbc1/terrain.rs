@@ -445,6 +445,27 @@ pub fn pc_float_instancing_body(pc_layout: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+/// DICE's PC instance stream: the three `float32x4` instance rows (usages 8, 9, 10 at 0, 16, 32 on stream 1, stride
+/// 48) every `StreamInstancingFloat` layout of DICE's retail PC databases ends with.
+const FLOAT_INSTANCE_ROWS: [meshconv::Element; 3] = [(0x04, 8, 0, 1), (0x04, 9, 16, 1), (0x04, 10, 32, 1)];
+
+/// A PC non-instanced layout body (from [`build_pc_layout_body`], stream 0 alone) as DICE draws the same part
+/// instanced: its stream-0 elements unchanged, then the three `float32x4` instance rows on stream 1 (strides: stream
+/// 0's, 48). DICE's retail PC level databases register every `Standard` mesh part a second time as
+/// `StreamInstancingFloat` on exactly that layout (`MP_005` 207 of 207 `MeshData` parts, `SP_005` 431 of 431,
+/// `mp_001` 162 of 162; round BC1-RENDER-1), and the PC renderer draws static objects instanced. `None` where the
+/// body already has another stream, has no room for three more elements, or is short.
+#[must_use]
+pub fn pc_standard_float_body(pc_layout: &[u8]) -> Option<Vec<u8>> {
+    let (els, stride0) = meshconv::elements(pc_layout)?;
+    if els.iter().any(|e| e.3 != 0) || els.len() + FLOAT_INSTANCE_ROWS.len() > 16 {
+        return None;
+    }
+    let mut out = els;
+    out.extend_from_slice(&FLOAT_INSTANCE_ROWS);
+    write_body(pc_layout, &out, |s| if s == 0 { Some(stride0) } else { Some(48) })
+}
+
 /// Upgrades a Frostbite 1.0 Xbox 360 `MeshData` header into Frostbite 1.5 PC little-endian bytes,
 /// attaching the converted PC vertex and index buffers.
 ///
