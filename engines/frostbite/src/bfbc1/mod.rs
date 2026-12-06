@@ -49,8 +49,8 @@ pub use self::hpd::{
 };
 pub use self::terrain::{
     PcVertexLayout, TerrainUpgradeReport, XBOX_ONLY_FORMAT, build_pc_layout_body, compute_pc_vertex_layout,
-    downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_standard_float_body, pc_stream0_body, pc_stride,
-    upgrade_heightfield, upgrade_mesh_header,
+    downsample_sub_heightfield_256_to_128, pc_float_instancing_body, pc_standard_float_body, pc_stream0_body,
+    pc_stride, upgrade_heightfield, upgrade_mesh_header,
 };
 pub use self::variant::{
     BrokenRef, ShadowCheck, VariantReport, rename_shadowing_partitions, shadow_check, variant_tag,

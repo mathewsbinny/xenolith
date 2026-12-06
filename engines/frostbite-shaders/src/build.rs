@@ -504,10 +504,8 @@ pub fn build(inp: &mut Inputs<'_>) -> Res<(Vec<u8>, Summary)> {
     // (DICE's PC level databases register each `Standard` part on both techniques; the PC renderer draws static
     // objects instanced and finds no layout for a part without one: the 3.64 M null-layout draws of BC1-FIX-03)
     for (name, xb) in standard_float_twins(&w.parts, &wl) {
-        let low = name.to_ascii_lowercase();
-        if !part_lg.contains_key(&low) {
-            let lg = synth(xb, Variant::StandardFloat);
-            part_lg.insert(low, (name, lg));
+        if let std::collections::btree_map::Entry::Vacant(v) = part_lg.entry(name.to_ascii_lowercase()) {
+            v.insert((name, synth(xb, Variant::StandardFloat)));
         }
     }
     sum.layouts_made = new_layouts.len();
@@ -1400,7 +1398,7 @@ fn scene_part_meshes(db: &ShaderDb<'_>, names: &BTreeSet<Vec<u8>>) -> BTreeSet<S
     let lows: Vec<Vec<u8>> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
     let mut out = BTreeSet::new();
     for p in &db.parts {
-        let Some(pm) = crate::shaderdb::query::part_mesh(&p.name) else {
+        let Some(pm) = shaderdb::query::part_mesh(&p.name) else {
             continue;
         };
         if lows
@@ -2112,7 +2110,10 @@ mod tests {
             vec![
                 ("Objects/A/A_Mesh_lod0/a_wood/StreamInstancingFloat".to_owned(), 7),
                 ("Objects/A/A_Mesh_lod0/a_wood_ZOnly/StreamInstancingFloat".to_owned(), 7),
-                ("Levels/L/UI/minimap/minimap_Mesh0-0_lod0/t0/StreamInstancingFloat".to_owned(), 7),
+                (
+                    "Levels/L/UI/minimap/minimap_Mesh0-0_lod0/t0/StreamInstancingFloat".to_owned(),
+                    7
+                ),
             ]
         );
     }
