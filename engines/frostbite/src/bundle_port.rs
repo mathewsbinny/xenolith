@@ -658,18 +658,13 @@ fn convert_anim_tree_info(d: &[u8]) -> Option<Vec<u8>> {
                     dst.copy_from_slice(src);
                 }
             }
-            // Optional u16 child-index tail between +0x3C and next node (when node size > 0x40)
+            // The record's typed fields and the elements of its arrays (the header's pairs and every u32 / f32
+            // are right after the whole-record swap); BC1-FIX-08 replaced a u16 swap of everything past +0x3C,
+            // which split the pairs' and the arrays' u32 / f32 words into exchanged halves.
             let next_off = node_offs.get(idx + 1).copied().unwrap_or(sec0_end);
-            if next_off > noff + 0x40
-                && next_off <= sec0_end
-                && next_off - noff <= 0x80
-                && let (Some(src), Some(dst)) = (d.get(noff + 0x3C..next_off), pc.get_mut(noff + 0x3C..next_off))
-            {
-                dst.copy_from_slice(src);
-                swap_u16_be_to_le_in_place(dst);
-            }
             if next_off <= sec0_end {
                 fix_anim_node_fields(d, &mut pc, noff, next_off);
+                fix_anim_node_arrays(d, &mut pc, base, noff, next_off);
             }
         }
     }
@@ -688,7 +683,7 @@ fn anim_node_u16_fields(ty: u32) -> (&'static [usize], &'static [usize]) {
         5 => (&[0x24, 0x26], &[]),
         7 | 13 => (&[0x28, 0x2A, 0x2C, 0x2E], &[]),
         9 => (&[0x2C, 0x2E, 0x30, 0x32], &[]),
-        11 | 22 => (&[0x20, 0x22, 0x24, 0x26, 0x28, 0x2A, 0x2C, 0x2E], &[]),
+        11 => (&[0x20, 0x22, 0x24, 0x26, 0x28, 0x2A, 0x2C, 0x2E], &[]),
         12 => (&[0x20, 0x22, 0x24, 0x26, 0x28, 0x2A], &[]),
         14 | 21 => (&[0x20, 0x22, 0x24, 0x26], &[]),
         15 => (&[0x20, 0x22, 0x24], &[0x26, 0x27]),
@@ -699,7 +694,69 @@ fn anim_node_u16_fields(ty: u32) -> (&'static [usize], &'static [usize]) {
     }
 }
 
-/// Rewrite one node's typed u16 / u8 fields (and BFBC1's `TripleStateNodeInfo`) from the console bytes `d` into `pc`.
+/// The arrays a node type keeps behind (pointer, u32 count) pairs of its fixed part (ATREE-NODE-4): the pointer's
+/// offset, the element size, and the element's u16 and u8 fields (every other word is a u32 or f32). Read from DICE's
+/// PC trees against BFBC1's console trees, which lay them out alike (BC1-FIX-08, `atree_arrays.json`): the If node's
+/// bool / int / float conditions (a parameter, a comparison byte, then the values), the Selector's groups (a child
+/// and a parameter, then the float group's two limits), the switches' child lists, the Transition's (child, three
+/// u32), the `RandomSelector`'s (two f32 times, a child, a u32) and the `XorSelector`'s (child, parameter).
+fn anim_node_arrays(ty: u32) -> &'static [(usize, usize, &'static [usize], &'static [usize])] {
+    match ty {
+        2 => &[
+            (0x20, 4, &[0], &[2, 3]),
+            (0x28, 16, &[0], &[2, 3]),
+            (0x30, 16, &[0], &[2, 3]),
+        ],
+        3 => &[
+            (0x20, 2, &[0], &[]),
+            (0x28, 4, &[0, 2], &[]),
+            (0x30, 12, &[0, 2], &[]),
+            (0x38, 12, &[0, 2], &[]),
+        ],
+        4 => &[(0x24, 2, &[0], &[])],
+        6 | 7 => &[(0x20, 2, &[0], &[])],
+        13 => &[(0x20, 16, &[0], &[])],
+        23 => &[(0x20, 16, &[8], &[]), (0x28, 16, &[8], &[])],
+        25 => &[(0x20, 4, &[0, 2], &[])],
+        _ => &[],
+    }
+}
+
+/// Rewrite the u16 / u8 fields of a node's array elements ([`anim_node_arrays`]) from the console bytes; an array
+/// must lie inside the node's record.
+fn fix_anim_node_arrays(d: &[u8], pc: &mut [u8], base: u32, noff: usize, next_off: usize) {
+    let Some(ty) = read_be_u32(d, noff) else {
+        return;
+    };
+    for &(field, esz, words, bytes) in anim_node_arrays(ty) {
+        let (Some(ptr), Some(count)) = (read_be_u32(d, noff + field), read_be_u32(d, noff + field + 4)) else {
+            continue;
+        };
+        if count == 0 || ptr < base {
+            continue;
+        }
+        let start = 0x14 + (ptr - base) as usize;
+        let len = esz.saturating_mul(count as usize);
+        if start < noff + 0x20 || start.saturating_add(len) > next_off {
+            continue;
+        }
+        for e in (start..start + len).step_by(esz) {
+            for &f in words {
+                if let (Some(v), Some(dst)) = (read_be_u16(d, e + f), pc.get_mut(e + f..e + f + 2)) {
+                    dst.copy_from_slice(&v.to_le_bytes());
+                }
+            }
+            for &f in bytes {
+                if let (Some(&b), Some(dst)) = (d.get(e + f), pc.get_mut(e + f)) {
+                    *dst = b;
+                }
+            }
+        }
+    }
+}
+
+/// Rewrite one node's typed u16 / u8 fields (and BFBC1's `TripleStateNodeInfo` and `TurnNodeInfo`) from the console
+/// bytes `d` into `pc`.
 fn fix_anim_node_fields(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
     let Some(ty) = read_be_u32(d, noff) else {
         return;
@@ -707,6 +764,20 @@ fn fix_anim_node_fields(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
     if ty == 8 {
         relayout_triple_state(d, pc, noff, next_off);
         return;
+    }
+    if ty == 22 {
+        relayout_turn(d, pc, noff, next_off);
+        return;
+    }
+    if ty == 16 {
+        fix_weapon_hands_ik(d, pc, noff, next_off);
+    }
+    if ty == 4
+        && noff + 0x34 <= next_off
+        && let (Some(&invert), Some(dst)) = (d.get(noff + 0x30), pc.get_mut(noff + 0x30..noff + 0x34))
+    {
+        // BFBC1's `Invert` is a byte at +0x30 (BE word 0x01000000); BFBC2 reads a u32 (0 / 1, ATREE-NODE-4)
+        dst.copy_from_slice(&u32::from(invert).to_le_bytes());
     }
     let (words, bytes) = anim_node_u16_fields(ty);
     for &f in words {
@@ -732,24 +803,77 @@ fn fix_anim_node_fields(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
 /// pre, loop, post and else nodes, +0x30 `ActivateNodeParameter` and +0x32 `ContinuousTime`. BFBC2's runtime reads
 /// the four children at +0x20 - +0x26, the parameter at +0x28 and the flags `CrossFadeEnabled` / `ContinuousTime` at
 /// +0x2A / +0x2B (ATREE-NODE-4), so left in place the floats' halves became child indices far past the tree's nodes.
-/// `CrossFadeEnabled` (BFBC2 only) is set where BFBC1 gave the node a normalized blend-out time.
+/// `CrossFadeEnabled` (BFBC2 only) stays off: DICE's own BFBC2 trees never set it (0 of the 2,511 `TripleState` nodes
+/// of `mp_common` and `sp_common`), while BFBC1 gives 383 of its 877 a normalized blend-out time, a pattern DICE's
+/// data has no counterpart for (BC1-FIX-08; BFBC2 fades by the header's blend times, ATREE-NODE-2).
 fn relayout_triple_state(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
     if noff + 0x40 > next_off || next_off > d.len() || next_off > pc.len() {
         return;
     }
-    let (Some(pre_t), Some(post_t)) = (read_be_u32(d, noff + 0x20), read_be_u32(d, noff + 0x24)) else {
-        return;
-    };
     let mut rec = [0u8; 0x20];
     for (k, dst) in rec.as_chunks_mut::<2>().0.iter_mut().take(5).enumerate() {
         if let Some(v) = read_be_u16(d, noff + 0x28 + k * 2) {
             *dst = v.to_le_bytes();
         }
     }
-    rec[0x0A] = u8::from((pre_t & 0x7FFF_FFFF) != 0 || (post_t & 0x7FFF_FFFF) != 0);
+    // +0x0A CrossFadeEnabled: 0, as in every DICE node; BFBC1's blend-out times have no BFBC2 field
     rec[0x0B] = d.get(noff + 0x32).copied().unwrap_or(0);
     if let Some(dst) = pc.get_mut(noff + 0x20..noff + 0x40) {
         dst.copy_from_slice(&rec);
+    }
+}
+
+/// `WeaponHandsIkNodeInfo` past its transforms and child (+0xC4): +0x114 / +0x115 two flag bytes (0x01 0x01 in DICE's
+/// and BFBC1's nodes alike, so a u32 swap moved them to +0x116 / +0x117), and +0x110 a pointer to a (pointer, count)
+/// array of 0x20-byte records whose +0x10 is a u16 (6 in DICE's 0x170-byte nodes, BE `00060000` in BFBC1's).
+fn fix_weapon_hands_ik(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
+    if noff + 0x118 > next_off {
+        return;
+    }
+    for o in [noff + 0x114, noff + 0x115, noff + 0x116, noff + 0x117] {
+        if let (Some(&b), Some(dst)) = (d.get(o), pc.get_mut(o)) {
+            *dst = b;
+        }
+    }
+    let base = read_be_u32(d, 4).unwrap_or(0);
+    let off = |p: u32| (p >= base).then(|| 0x14 + (p - base) as usize);
+    let Some(outer) = read_be_u32(d, noff + 0x110).filter(|&p| p != 0).and_then(off) else {
+        return;
+    };
+    let (Some(start), Some(count)) = (
+        read_be_u32(d, outer).and_then(off),
+        read_be_u32(d, outer + 4).map(|c| c as usize),
+    ) else {
+        return;
+    };
+    if outer + 8 > next_off || start < noff + 0x118 || start.saturating_add(count.saturating_mul(0x20)) > next_off {
+        return;
+    }
+    for e in (start..start + count * 0x20).step_by(0x20) {
+        if let (Some(v), Some(dst)) = (read_be_u16(d, e + 0x10), pc.get_mut(e + 0x10..e + 0x12)) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// BFBC1's `TurnNodeInfo` names three children (`Idle`, `TurnLeft`, `TurnRight`, +0x20 - +0x24), three parameters
+/// (speed, angle, time, +0x26 - +0x2A) and a float (+0x2C, 90.0). BFBC2's (0xF3E770) has four turn animations at
+/// +0x20 - +0x26 (`TurnLeft`, `TurnRight`, `TurnLeftLong`, `TurnRightLong`: the short pair below 45 degrees of the
+/// angle parameter at +0x2A, the long pair above), the speed, angle and time parameters at +0x28 - +0x2C. Left as it
+/// was, BFBC1's speed parameter index became the fourth child and the float the time parameter. BFBC1 has no long
+/// turns, so the long slots name its `Idle` (distinct from the short pair, whose weights the long branch clears).
+fn relayout_turn(d: &[u8], pc: &mut [u8], noff: usize, next_off: usize) {
+    if noff + 0x30 > next_off || next_off > d.len() || next_off > pc.len() {
+        return;
+    }
+    let w = |o: usize| read_be_u16(d, noff + o).unwrap_or(0xFFFF);
+    let (idle, left, right) = (w(0x20), w(0x22), w(0x24));
+    let (speed, angle, time) = (w(0x26), w(0x28), w(0x2A));
+    let words = [left, right, idle, idle, speed, angle, time, 0];
+    if let Some(dst) = pc.get_mut(noff + 0x20..noff + 0x30) {
+        for (chunk, v) in dst.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+            *chunk = v.to_le_bytes();
+        }
     }
 }
 
@@ -950,7 +1074,7 @@ mod tests {
             ],
             [1, 1, 0xFFFF, 0xFFFF, 3]
         );
-        assert_eq!((pc[20 + n0 + 0x2A], pc[20 + n0 + 0x2B]), (1, 0));
+        assert_eq!((pc[20 + n0 + 0x2A], pc[20 + n0 + 0x2B]), (0, 0));
         assert!(pc[20 + n0 + 0x2C..20 + n0 + 0x40].iter().all(|&b| b == 0));
         // AutoEndingLoop: the words in place (not exchanged in pairs), the byte at +0x26
         assert_eq!(
@@ -959,6 +1083,72 @@ mod tests {
         );
         assert_eq!(pc[20 + n1 + 0x26], 1);
         assert_eq!((u16_at(n1 + 0x14), u16_at(n1 + 0x16)), (1, 0));
+    }
+
+    #[test]
+    #[allow(clippy::indexing_slicing)]
+    fn anim_tree_info_ports_bfbc1_arrays_pairs_turn_and_invert() {
+        const BASE: u32 = 0x1000_0000;
+        let be16 = |a: &mut Vec<u8>, o: usize, v: u16| a[o..o + 2].copy_from_slice(&v.to_be_bytes());
+        let be32 = |a: &mut Vec<u8>, o: usize, v: u32| a[o..o + 4].copy_from_slice(&v.to_be_bytes());
+        let mut a = vec![0u8; 0x140];
+        be32(&mut a, 0, BASE + 0x10);
+        be32(&mut a, 4, 4);
+        let (n0, n1, n2, n3) = (0x20usize, 0x70usize, 0xA0usize, 0xE0usize);
+        for (k, n) in [n0, n1, n2, n3].into_iter().enumerate() {
+            be32(&mut a, 0x10 + 4 * k, BASE + n as u32);
+        }
+        // If: one bool condition (parameter 5, value 1) at +0x40, one header pair (2, 7) at +0x48
+        be32(&mut a, n0, 2);
+        be32(&mut a, n0 + 4, BASE + (n0 + 0x48) as u32);
+        be32(&mut a, n0 + 8, 1);
+        be32(&mut a, n0 + 0x20, BASE + (n0 + 0x40) as u32);
+        be32(&mut a, n0 + 0x24, 1);
+        be16(&mut a, n0 + 0x3C, 1);
+        be16(&mut a, n0 + 0x3E, 0xFFFF);
+        be16(&mut a, n0 + 0x40, 5);
+        a[n0 + 0x42] = 1;
+        be32(&mut a, n0 + 0x48, 2);
+        be32(&mut a, n0 + 0x4C, 7);
+        // BFBC1 Turn: Idle 0x0B, TurnLeft 0x0C, TurnRight 0x0D; speed 5, angle 8, time 9; 90.0
+        be32(&mut a, n1, 22);
+        for (k, v) in [0x0Bu16, 0x0C, 0x0D, 5, 8, 9].into_iter().enumerate() {
+            be16(&mut a, n1 + 0x20 + 2 * k, v);
+        }
+        be32(&mut a, n1 + 0x2C, 90.0f32.to_bits());
+        // WeightFactor: child 3, Invert as BFBC1's byte
+        be32(&mut a, n2, 4);
+        be16(&mut a, n2 + 0x20, 3);
+        a[n2 + 0x30] = 1;
+        // RandomSelector: one random node (10.0 s, 20.0 s, node 7, 1) at +0x40
+        be32(&mut a, n3, 23);
+        be32(&mut a, n3 + 0x28, BASE + (n3 + 0x40) as u32);
+        be32(&mut a, n3 + 0x2C, 1);
+        be32(&mut a, n3 + 0x40, 10.0f32.to_bits());
+        be32(&mut a, n3 + 0x44, 20.0f32.to_bits());
+        be16(&mut a, n3 + 0x48, 7);
+        be32(&mut a, n3 + 0x4C, 1);
+        let mut d = Vec::new();
+        for v in [6u32, BASE, a.len() as u32, 0, 0] {
+            d.extend(v.to_be_bytes());
+        }
+        d.extend(&a);
+        let pc = convert_anim_tree_info(&d).unwrap_or_default();
+        let u16_at = |o: usize| u16::from_le_bytes([pc[20 + o], pc[21 + o]]);
+        let u32_at = |o: usize| u32::from_le_bytes([pc[20 + o], pc[21 + o], pc[22 + o], pc[23 + o]]);
+        // If: Then / Else in place, the condition's parameter and value byte, the pair as two u32
+        assert_eq!((u16_at(n0 + 0x3C), u16_at(n0 + 0x3E)), (1, 0xFFFF));
+        assert_eq!((u16_at(n0 + 0x40), pc[20 + n0 + 0x42], pc[20 + n0 + 0x43]), (5, 1, 0));
+        assert_eq!((u32_at(n0 + 0x48), u32_at(n0 + 0x4C)), (2, 7));
+        // Turn: left, right, then BFBC1's idle in the long slots; speed, angle, time
+        let turn: Vec<u16> = (0..7).map(|k| u16_at(n1 + 0x20 + 2 * k)).collect();
+        assert_eq!(turn, [0x0C, 0x0D, 0x0B, 0x0B, 5, 8, 9]);
+        // WeightFactor: Invert a u32 1
+        assert_eq!((u16_at(n2 + 0x20), u32_at(n2 + 0x30)), (3, 1));
+        // RandomSelector: the times stay floats, the node a u16, the last word a u32
+        assert_eq!(f32::from_bits(u32_at(n3 + 0x40)), 10.0);
+        assert_eq!(f32::from_bits(u32_at(n3 + 0x44)), 20.0);
+        assert_eq!((u16_at(n3 + 0x48), u32_at(n3 + 0x4C)), (7, 1));
     }
 
     #[test]

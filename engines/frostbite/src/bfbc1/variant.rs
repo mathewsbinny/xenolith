@@ -45,8 +45,13 @@ const VARIANT_NAMESPACE: [u8; 16] = [
 ];
 
 /// The suffix DICE gives a level's variant of a common partition: `sp` or `mp` and the level's number on two digits
-/// (`sp_005` -> `sp05`, `sp_04` -> `sp04`; BFBC1's `sp_06_hot_zone` -> `sp06`). `None` when the level name has no
-/// number after its prefix.
+/// (`sp_005` -> `sp05`, `sp_04` -> `sp04`; BFBC1's `sp_06_hot_zone` -> `sp06`).
+///
+/// BFBC1's Gold Rush maps have no number (`mp_harbour_day1`), and DICE has no MP level to copy one from, so
+/// (`BC1-FIX-08`) such a level is tagged by its map and day the same way: the prefix, the map's name and `d` with
+/// the day's number (`mp_harbour_day1` -> `mpharbourd1`, `mp_monastery_day2` -> `mpmonasteryd2`). The tag stays one
+/// lower-case word, so `<name>_<tag>` reads as DICE's variants do and the two days of a map never share one. `None`
+/// when the name fits neither form.
 #[must_use]
 pub fn variant_tag(level: &str) -> Option<String> {
     let lower = level.to_ascii_lowercase();
@@ -54,11 +59,21 @@ pub fn variant_tag(level: &str) -> Option<String> {
     let prefix = parts
         .next()
         .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))?;
-    let number = parts
-        .next()
-        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?;
-    let n: u32 = number.parse().ok()?;
-    Some(format!("{prefix}{n:02}"))
+    let second = parts.next().filter(|n| !n.is_empty())?;
+    if second.bytes().all(|b| b.is_ascii_digit()) {
+        let n: u32 = second.parse().ok()?;
+        return Some(format!("{prefix}{n:02}"));
+    }
+    // BFBC1 MP: `<prefix>_<map>_day<n>`
+    let day = parts.next()?.strip_prefix("day")?;
+    if parts.next().is_some()
+        || !second.bytes().all(|b| b.is_ascii_lowercase())
+        || day.is_empty()
+        || !day.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{prefix}{second}d{day}"))
 }
 
 /// What [`rename_shadowing_partitions`] did.
@@ -711,7 +726,12 @@ mod tests {
         assert_eq!(variant_tag("sp_04").as_deref(), Some("sp04"));
         assert_eq!(variant_tag("sp_06_hot_zone").as_deref(), Some("sp06"));
         assert_eq!(variant_tag("SP_01_Greenacres").as_deref(), Some("sp01"));
-        assert_eq!(variant_tag("mp_harbour_day1"), None);
+        assert_eq!(variant_tag("mp_harbour_day1").as_deref(), Some("mpharbourd1"));
+        assert_eq!(variant_tag("MP_Monastery_Day2").as_deref(), Some("mpmonasteryd2"));
+        assert_eq!(variant_tag("mp_harbour"), None);
+        assert_eq!(variant_tag("mp_harbour_dawn1"), None);
+        assert_eq!(variant_tag("mp_harbour_day1_x"), None);
+        assert_eq!(variant_tag("mp_common"), None);
         assert_eq!(variant_tag(""), None);
     }
 

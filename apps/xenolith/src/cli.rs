@@ -1502,7 +1502,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 x360_frostbite::bfbc1::deduplicate_common_entries_with_options(&lvl_arc, &com_arc, opts);
             // BC1-FIX-06B: a kept partition under a common name that is the level's own asset becomes its variant,
             // named as DICE names one (`<name>_sp06`), so it no longer hides the common partition. The level is named
-            // by --level, else by its `levels/<level>_description` entry; a level without a number keeps its names.
+            // by --level, else by its `levels/<level>_description` entry (BFBC1 MP: `_mpharbourd1`, BC1-FIX-08);
+            // a level whose name fits neither form keeps its names.
             let level_name = level_name.or_else(|| level_of_bundle(&deduped));
             let tag = level_name.as_deref().and_then(x360_frostbite::bfbc1::variant_tag);
             let variant_line = match (&tag, variants) {
@@ -1520,7 +1521,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     )
                 }
                 (None, true) => format!(
-                    "; no level variants (no level number in {})",
+                    "; no level variants (no level tag for {})",
                     level_name.as_deref().unwrap_or("an unnamed level")
                 ),
                 (_, false) => "; level variants off".to_owned(),
