@@ -106,23 +106,26 @@ pub struct Bf1943PortSummary {
 }
 
 /// The BF1943 port's data fixes made on a level's PC bundle as it is built (`bf1943-level-shaders`): the
-/// countermeasure-button firings' input action ([`fire_inputs`], BF43-FIX-09). The lines name each change.
+/// countermeasure-button firings' input action by the seats that mount them ([`fire_inputs`], BF43-FIX-09). The
+/// lines name each change and each countermeasure firing left as it is.
 ///
 /// # Errors
 /// A firing partition that does not parse or write.
 pub fn level_edits(b: &mut Bundle) -> Result<Vec<String>, String> {
-    Ok(fire_inputs::fix_bundle(b)?
-        .into_iter()
-        .map(|f| {
-            format!(
-                "fire input: {} ({}) FireInputAction {} -> {}",
-                f.entry,
-                f.guid,
-                fire_inputs::UNDEFINED,
-                fire_inputs::COUNTERMEASURE
-            )
-        })
-        .collect())
+    let rep = fire_inputs::fix_bundle(b)?;
+    let fixed = rep.fixed.into_iter().map(|f| {
+        format!(
+            "fire input: {} ({}) FireInputAction {} -> {}",
+            f.entry, f.guid, f.from, f.to
+        )
+    });
+    let left = rep.unresolved.into_iter().map(|u| {
+        format!(
+            "fire input left: {} ({}) countermeasure on {}, mounting seats {:?}",
+            u.entry, u.guid, u.action, u.seats
+        )
+    });
+    Ok(fixed.chain(left).collect())
 }
 
 /// Looks up a BF1943 level spec by name (case-insensitive).

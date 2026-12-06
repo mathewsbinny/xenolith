@@ -969,7 +969,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 i += 1;
             }
             let mut log = |m: &str| outln(m);
-            // BF43-FIX-09: the countermeasure-button firings (the planes' bombs) get BF1943's action
+            // BF43-FIX-09: the countermeasure-button firings (the planes' bombs, the Sherman's coax) get BF1943's button
             x360_frostbite_shaders::bundles::bf1943_level_with(
                 Path::new(xbox),
                 Path::new(pc),
