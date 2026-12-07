@@ -53,8 +53,8 @@ pub struct MadeSources {
 pub struct MadeOptions {
     /// BF1943+ only: the entries made from Vietnam's own partitions rather than BF1943's: the pause-menu music
     /// (`NAM_InGame_Menu_01`, Vietnam's `SoundTemplate` re-pointed at BF1943's menu wave; BF1943 has no pause track
-    /// of its own). The rebuild's BF1943+ / Pacific set carries it; BF1943 Vanilla's recipe set (BF43-SETUP-04)
-    /// decides whether it keeps it, so it can be left out here.
+    /// of its own). The rebuild's BF1943+ / Pacific set carries it. Off (BF1943 Vanilla, the user's ruling of
+    /// 2026-12-06): the pause menu silent as BF1943's, `NAM_SoundStates`' `Menu` state without a bypass sound.
     pub vietnam_donor: bool,
 }
 
