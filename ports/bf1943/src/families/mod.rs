@@ -14,6 +14,8 @@
 //! | `bf1943_objects.py --wake`, `wake_flags.py` | [`objects`] | `objects` |
 //! | `anims.py` | [`rgl`] | `weapons` |
 //! | `soldiers.py` | [`soldiers`] | `soldiers` |
+//! | `kitbags.py` | [`kitbags`] | `kits` |
+//! | `kits.py` | [`kits`] | `kits` |
 //! | `animswap.py`, `bf1943import.Importer`, `weapons.edit` | [`anims`] | (shared) |
 //!
 //! [`Ctx`] holds what every driver reads: [`Src`] (BF1943's resources by lower-case name, the first bundle holding a
@@ -32,6 +34,8 @@ pub mod geo;
 pub mod glb;
 pub mod grime;
 pub mod iron;
+pub mod kitbags;
+pub mod kits;
 pub mod melee;
 pub mod objects;
 pub mod rgl;
@@ -488,6 +492,8 @@ pub enum PyJson {
     Str(String),
     /// An `int`.
     Int(i64),
+    /// A `bool`.
+    Bool(bool),
     /// A `list`.
     List(Vec<PyJson>),
     /// A `dict`, in insertion order.
@@ -529,6 +535,7 @@ impl PyJson {
         match self {
             Self::Null => o.push_str("null"),
             Self::Int(i) => o.push_str(&i.to_string()),
+            Self::Bool(v) => o.push_str(if *v { "true" } else { "false" }),
             Self::Str(s) => py_str(o, s),
             Self::List(v) if v.is_empty() => o.push_str("[]"),
             Self::Obj(v) if v.is_empty() => o.push_str("{}"),

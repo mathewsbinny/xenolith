@@ -40,17 +40,17 @@ const KJ: &str = "characters/animtree/kitjoints";
 
 /// One soldier of `SOLDIERS`: (key, BF1943 mesh, BFBC2 template mesh partition, BF1943 pose folder, BFBC2 kit joints
 /// tree, BF1943 kit blueprint, BFBC2 campaign soldier).
-struct Soldier {
-    key: &'static str,
+pub(super) struct Soldier {
+    pub(super) key: &'static str,
     mesh: String,
     template: String,
     pose: Option<&'static str>,
     tree: Option<&'static str>,
-    kit: Option<&'static str>,
+    pub(super) kit: Option<&'static str>,
     sp: Option<&'static str>,
 }
 
-fn soldiers() -> Vec<Soldier> {
+pub(super) fn soldiers() -> Vec<Soldier> {
     let s3 = |key, mesh: &str, template: &str, pose, tree, kit, sp| Soldier {
         key,
         mesh: format!("{B3}/{mesh}"),
@@ -201,7 +201,7 @@ const DONORS: &[(&str, &[&str])] = &[
     ("nambu_pistol_main", &["1p:US_infantry_hands"]),
 ];
 /// The flat maps a role BF1943 lacks takes: (role, name, BGRA).
-const FLAT: [(&str, &str, [u8; 4]); 3] = [
+pub(super) const FLAT: [(&str, &str, [u8; 4]); 3] = [
     (
         "normal",
         "Characters/WW2/Shared/Textures/Flat_Normal",
@@ -211,7 +211,7 @@ const FLAT: [(&str, &str, [u8; 4]); 3] = [
     ("ao", "Characters/WW2/Shared/Textures/Flat_White", [255, 255, 255, 255]),
 ];
 
-fn perr(e: impl std::fmt::Display) -> Bf1943Error {
+pub(super) fn perr(e: impl std::fmt::Display) -> Bf1943Error {
     Bf1943Error::Pipeline(e.to_string())
 }
 
@@ -219,7 +219,7 @@ fn re(p: &str) -> Result<Regex, Bf1943Error> {
     Regex::new(p).map_err(perr)
 }
 
-fn latin(b: &[u8]) -> String {
+pub(super) fn latin(b: &[u8]) -> String {
     b.iter().map(|&c| char::from(c)).collect()
 }
 
@@ -241,7 +241,7 @@ fn hit(r: &LazyLock<Option<Regex>>, s: &str) -> bool {
 }
 
 /// A soldier texture's role: color / normal / spec / ao, or none (detail, dirt, camo, masks, sky: not swapped).
-fn role(name: &str) -> Option<&'static str> {
+pub(super) fn role(name: &str) -> Option<&'static str> {
     let low = name.to_lowercase();
     let b = leaf(&low);
     if b.contains("detail")
@@ -273,7 +273,7 @@ fn role(name: &str) -> Option<&'static str> {
 }
 
 /// `Characters/Beach/...` -> `Characters/WW2/...`; other names as they are.
-fn new_name(n: &str) -> String {
+pub(super) fn new_name(n: &str) -> String {
     let pre = "characters/beach/";
     if n.to_lowercase().starts_with(pre) {
         format!("Characters/WW2/{}", &n[pre.len()..])
@@ -283,7 +283,7 @@ fn new_name(n: &str) -> String {
 }
 
 /// A converted BF1943 texture's name: `new_name`, in a `Textures` folder.
-fn texture_name(n: &str) -> String {
+pub(super) fn texture_name(n: &str) -> String {
     if !n.to_lowercase().starts_with("characters/beach/") {
         return n.to_owned();
     }
@@ -973,7 +973,7 @@ fn port_mesh(
 }
 
 /// The `level-00.fbrb` of a stock level (Package over Dist).
-fn level_bundle(game: &Path, lv: &str) -> Option<String> {
+pub(super) fn level_bundle(game: &Path, lv: &str) -> Option<String> {
     let mut hit = None;
     for top in [
         game.join("Dist").join("win32").join("levels"),
@@ -991,7 +991,7 @@ fn level_bundle(game: &Path, lv: &str) -> Option<String> {
 }
 
 /// `shaderdb.load('level:<lv>', dx)`'s bytes.
-fn level_db_bytes(game: &Path, lv: &str, dx: u32) -> Result<Vec<u8>, Bf1943Error> {
+pub(super) fn level_db_bytes(game: &Path, lv: &str, dx: u32) -> Result<Vec<u8>, Bf1943Error> {
     use x360_frostbite::fbrb;
     let Some(bundle) = level_bundle(game, lv) else {
         return fail(format!(
@@ -1016,7 +1016,7 @@ fn level_db_bytes(game: &Path, lv: &str, dx: u32) -> Result<Vec<u8>, Bf1943Error
 }
 
 /// A texture reference: (sampler, cube, name).
-type TexRef = (u8, u8, String);
+pub(super) type TexRef = (u8, u8, String);
 
 /// `S.entry_textures(db, names)`: {entry: its programs' textures (both blocks), each once, sorted}.
 fn entry_textures(db: &ShaderDb<'_>, only: Option<&str>) -> Vec<(String, Vec<TexRef>)> {
@@ -1049,7 +1049,7 @@ fn entry_textures(db: &ShaderDb<'_>, only: Option<&str>) -> Vec<(String, Vec<Tex
 }
 
 /// `{sampler: name}` of a list (a later texture of a sampler wins, the sampler's first place kept).
-fn by_sampler(refs: &[TexRef]) -> Vec<(u8, String)> {
+pub(super) fn by_sampler(refs: &[TexRef]) -> Vec<(u8, String)> {
     let mut out: Vec<(u8, String)> = Vec::new();
     for (s, _, n) in refs {
         match out.iter_mut().find(|(k, _)| k == s) {

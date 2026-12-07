@@ -639,7 +639,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &mut log,
                         )
                     }
-                    // P4's soldiers (soldiers.py): the stock copy and BF1943's package only; each root also
+                    // P4's soldiers (soldiers.py; kits.py with kitbags.py, round BF43-P4K: --families kits reads the
+                    // weapons roots, bf1943_fx and soldiers from --ww2): the stock copy and BF1943's package; each root also
                     // written into --ww2 when given
                     "p4-soldiers" => {
                         let families: Vec<String> = args
