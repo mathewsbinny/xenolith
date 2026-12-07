@@ -614,13 +614,15 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             let out_bytes = pc_arc.to_bytes_zipped(true).map_err(|e| e.to_string())?;
             fs::write(outp, &out_bytes).map_err(|e| format!("write {outp}: {e}"))?;
             outln(&format!(
-                "CV12b BF1943 soldier sounds: {} waves converted ({} failed), {} dbxs copied, vietnam_rewired={}, {} referenced wave(s) ported [{}] -> {outp}",
+                "CV12b BF1943 soldier sounds: {} waves converted ({} failed), {} dbxs copied, vietnam_rewired={}, {} referenced wave(s) ported [{}], {} chain(s) rewired to a replaced wave [{}] -> {outp}",
                 rep.waves_converted,
                 rep.waves_failed,
                 rep.dbxs_copied,
                 rep.vietnam_rewired,
                 rep.referenced_waves.len(),
-                rep.referenced_waves.join(", ")
+                rep.referenced_waves.join(", "),
+                rep.rewired_chains.len(),
+                rep.rewired_chains.join(", ")
             ));
             Ok(())
         }

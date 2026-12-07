@@ -323,7 +323,54 @@ pub struct SoldierSoundReport {
     pub vietnam_rewired: bool,
     /// Wave partitions a ported chain references outside the prefixes, ported with it (BF43-FIX-14), by name.
     pub referenced_waves: Vec<String>,
+    /// PC `.dbx` partitions whose references to a ported wave partition's lost instance were moved to its
+    /// `WaveAsset` (BF43-FIX-14), by name.
+    pub rewired_chains: Vec<String>,
 }
+
+/// A partition's primary instance GUID and all its instance GUIDs, lower-case (`None` if the `.dbx` does not read).
+fn partition_instances(dbx: &[u8]) -> Option<(String, Vec<String>)> {
+    let xml = crate::dbx::to_xml(dbx).ok()?.to_ascii_lowercase();
+    let rest = &xml[xml.find("primaryinstance=\"")? + 17..];
+    let primary = rest[..rest.find('"')?].to_owned();
+    let mut all = Vec::new();
+    let mut at = xml.as_str();
+    while let Some(k) = at.find("<instance guid=\"") {
+        at = &at[k + 16..];
+        let Some(end) = at.find('"') else { break };
+        all.push(at[..end].to_owned());
+        at = &at[end..];
+    }
+    Some((primary, all))
+}
+
+/// Every `ref` in `xml` to an instance of `partition` that is not among `instances` moved to `primary` (case
+/// ignored); the number moved.
+fn retarget_refs(xml: &str, partition: &str, primary: &str, instances: &[String]) -> (String, usize) {
+    let from = format!("{partition}/");
+    let low = xml.to_ascii_lowercase();
+    let mut out = String::with_capacity(xml.len());
+    let mut at = 0usize;
+    let mut moved = 0usize;
+    while let Some(k) = low[at..].find(&from) {
+        let g0 = at + k + from.len();
+        let g1 = low[g0..].find('"').map_or(low.len(), |e| g0 + e);
+        let guid = &low[g0..g1];
+        out.push_str(&xml[at..g0]);
+        if instances.iter().any(|i| i == guid) {
+            out.push_str(&xml[g0..g1]);
+        } else {
+            out.push_str(primary);
+            moved += 1;
+        }
+        at = g1;
+    }
+    out.push_str(&xml[at..]);
+    (out, moved)
+}
+
+/// A ported wave partition: `(partition, primary instance, all instances)`, lower-case.
+type PortedWave = (String, String, Vec<String>);
 
 /// The partitions a `.dbx` references by path (`<partition>/<instance guid>`), lower-case, in first-seen order.
 #[must_use]
@@ -444,6 +491,73 @@ fn port_entry(
     true
 }
 
+/// Moves the references the PC partitions the port left in place make to a ported wave partition's instances that
+/// the partition no longer holds onto its primary instance, the `WaveAsset` (BF43-FIX-14). Idempotent: it reads the
+/// bundle as it is, so it also mends a bundle an earlier port left broken.
+fn rewire_to_ported_waves(
+    pc: &mut crate::fbrb::Bundle,
+    ported: &std::collections::HashSet<String>,
+    rep: &mut SoldierSoundReport,
+) -> Result<(), String> {
+    let is_dbx = |key: &str| {
+        std::path::Path::new(key)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
+    };
+    let wave_parts: std::collections::HashSet<String> = pc
+        .entries
+        .iter()
+        .filter(|e| e.type_name == "Wave" && !e.is_deleted())
+        .map(|e| key_and_partition(&e.name).1)
+        .filter(|p| ported.contains(p))
+        .collect();
+    let waves: Vec<PortedWave> = pc
+        .entries
+        .iter()
+        .filter(|e| !e.is_deleted())
+        .filter_map(|e| {
+            let (key, part) = key_and_partition(&e.name);
+            if !is_dbx(&key) || !wave_parts.contains(&part) {
+                return None;
+            }
+            let (primary, all) = partition_instances(&e.data)?;
+            Some((part, primary, all))
+        })
+        .collect();
+    if waves.is_empty() {
+        return Ok(());
+    }
+    for slot in &mut pc.entries {
+        let (key, part) = key_and_partition(&slot.name);
+        if slot.is_deleted() || ported.contains(&part) || !is_dbx(&key) {
+            continue;
+        }
+        let low = slot.data.to_ascii_lowercase();
+        if !waves.iter().any(|(p, _, _)| {
+            low.windows(p.len() + 1)
+                .any(|w| w.starts_with(p.as_bytes()) && w.ends_with(b"/"))
+        }) {
+            continue;
+        }
+        let Ok(mut xml) = crate::dbx::to_xml(&slot.data) else {
+            continue;
+        };
+        let mut moved = 0usize;
+        for (p, primary, all) in &waves {
+            let (next, n) = retarget_refs(&xml, p, primary, all);
+            xml = next;
+            moved += n;
+        }
+        if moved > 0 {
+            let (rebuilt, _) =
+                crate::dbxedit::reimport(&xml, &slot.data).map_err(|err| format!("rewire {}: {err}", slot.name))?;
+            slot.data = rebuilt;
+            rep.rewired_chains.push(part);
+        }
+    }
+    Ok(())
+}
+
 /// Ports BF1943's native soldier sound chains and EA-XMA waves from Xbox `levels-common-00.fbrb`
 /// into a PC `ww2_common/level-00.fbrb` bundle, retiring the Vietnam soldier sound stand-in (`CV12b`), with every
 /// wave partition those chains reference (BF43-FIX-14).
@@ -516,6 +630,13 @@ pub fn port_bf1943_soldier_sounds(
         }
     }
 
+    // BF43-FIX-14: the PC partitions the port left in place still name a replaced partition's old instance (the PC
+    // `Free_Fall_01` chain, which Wake's `DefaultSoldierSound_WW2` plays on a free fall, named the PC
+    // `FreeFall_01_Wave`'s; BF1943's wave of that name has another instance, so the engine read a null Wave and
+    // crashed when a soldier fell: off the LCVP on its carrier cradle, or dropped onto the carrier at spawn). Their
+    // references move to the new instance, which is the same kind of asset under the same name.
+    rewire_to_ported_waves(pc_ww2_common, &ported, &mut rep)?;
+
     // Rewire DefaultSoldierSound_Vietnam.dbx so all WW2 soldiers play BF1943's native soldier chains
     if let Some(&idx) = existing.get("objects/soldiers/common/defaultsoldiersound_vietnam.dbx")
         && let Some(slot) = pc_ww2_common.entries.get_mut(idx)
@@ -580,6 +701,32 @@ mod cv12b_tests {
         let part = Element::container(&mut f, "partition", &[("guid", "4F2D7937")], items);
         f.roots.push(part);
         dbx::write(&f)
+    }
+
+    #[test]
+    fn retarget_refs_moves_only_instances_the_partition_lacks() {
+        let xml = r#"<field ref="Sound/Character/FX/FreeFall_01_Wave/51ED58B4-9AF4-4400-957D-FC39C3EE8F03" name="Wave" /><field ref="sound/character/fx/freefall_01_wave/18c876d4-ea77-4452-85e8-92c29b2c665e" name="Wave" /><field ref="sound/character/fx/freefall/a182dfcb-8d1e-48d3-a41c-77dc0045fd2f" name="X" />"#;
+        let primary = "18c876d4-ea77-4452-85e8-92c29b2c665e";
+        let (out, n) = retarget_refs(
+            xml,
+            "sound/character/fx/freefall_01_wave",
+            primary,
+            &[primary.to_owned()],
+        );
+        assert_eq!(n, 1);
+        assert_eq!(out.matches(primary).count(), 2);
+        assert!(out.contains("sound/character/fx/freefall/a182dfcb-8d1e-48d3-a41c-77dc0045fd2f"));
+        // a second pass moves nothing
+        assert_eq!(
+            retarget_refs(
+                &out,
+                "sound/character/fx/freefall_01_wave",
+                primary,
+                &[primary.to_owned()]
+            )
+            .1,
+            0
+        );
     }
 
     #[test]
