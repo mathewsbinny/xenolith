@@ -650,11 +650,13 @@ pub fn bf1943_level_with(
     // the level's mesh stack (the level, then the shared bundles as the game resolves them; DICE's bundles marked)
     let mut stack = vec![MeshIndex::of(&pa)];
     let mut dice_at: Vec<usize> = Vec::new();
+    let mut dice_tex = TexIndex::default();
     for p in shared.iter().chain(dice.iter().filter(|d| !shared.contains(d))) {
         if let Ok(a) = read(p) {
             tex.add(&a);
             if dice.contains(p) {
                 dice_at.push(stack.len());
+                dice_tex.add(&a);
             }
             stack.push(MeshIndex::of(&a));
         }
@@ -685,6 +687,23 @@ pub fn bf1943_level_with(
     let mut twins = twins.clone();
     twins.extend(found.into_keys());
     drop(xa);
+    // BF43-FIX-12: BF1943's own textures that a same-named DICE texture of the stack shadowed are BF1943's again
+    // (the translation reads their headers, the level gets their converted copies below)
+    let shadowed = shadowed_textures(&xenon, &twins, &tex, &dice_tex, &extra_tex);
+    if !shadowed.is_empty() {
+        log(&format!(
+            "textures: {} of BF1943's own shadowed by a different same-named texture of the stack, BF1943's taken: {}",
+            shadowed.len(),
+            shadowed
+                .keys()
+                .map(|k| String::from_utf8_lossy(k).into_owned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (name, h) in &shadowed {
+        tex.pc.insert(name.clone(), *h);
+    }
     // the soldier entries OPFOR's pipeline translated on Dx10 (all ours there): its skinning-kind offers are proven
     let mut single_bone: HashSet<Vec<u8>> = HashSet::new();
     if let Some(e) = pa
@@ -733,7 +752,8 @@ pub fn bf1943_level_with(
         pa.entries[i].data = b;
     }
     if !textures_from.is_empty() {
-        let (added, unresolved) = close_textures(&mut pa, &held, &extra_tex);
+        let replace: HashSet<Vec<u8>> = shadowed.into_keys().collect();
+        let (added, unresolved) = close_textures(&mut pa, &held, &extra_tex, &replace);
         log(&format!(
             "textures: {added} copied into the level from the converted bundles, {} still unresolved{}",
             unresolved.len(),
@@ -750,11 +770,83 @@ pub fn bf1943_level_with(
     write(out, &pa)
 }
 
+/// BF43-FIX-12: the textures BF1943's own materials bind (the entries of its Xbox database `xenon`, DICE twins'
+/// meshes left out) under a name whose copy in the level's stack is DICE's (`dice`: the same header as DICE's bundles'
+/// copy) but other art than BF1943's: the converted copy in `from` (port-fbrb's conversion of BF1943's data) is larger
+/// in a dimension or of another aspect. BF1943's Xbox textures are DICE's PC art at half size or less where the two
+/// games share art (those keep DICE's PC copy); a larger or reshaped one is BF1943's own. The Corsair's propeller
+/// binds `Textures/Vehicles/AH60/Ah60Blackhawk_TailRotor`, which BF1943 holds as a 256x256 DXT5 three-blade disc with
+/// its alpha and DICE's `mp_common` as a 128x128 DXT1 four-blade blur with none, so the translated (alpha-blended) disc
+/// drew DICE's opaque texture: a black square with yellow blades. A name a twin's material binds too keeps DICE's copy
+/// (twins keep DICE's textures, RX-BF43-4 / -7). Returns lower name (no `.res`) -> the converted copy's header.
+#[must_use]
+pub fn shadowed_textures(
+    xenon: &[u8],
+    twins: &HashSet<Vec<u8>>,
+    stack: &TexIndex,
+    dice: &TexIndex,
+    from: &[Bundle],
+) -> BTreeMap<Vec<u8>, TexHeader> {
+    let mut out = BTreeMap::new();
+    let Ok(db) = shaderdb::parse(xenon, 9, true) else {
+        return out;
+    };
+    let groups: HashMap<&[u8], &[u16]> = db.groups.iter().map(|(g, v)| (*g, v.as_slice())).collect();
+    let (mut own, mut twin) = (BTreeSet::new(), BTreeSet::new());
+    for e in &db.entries {
+        let is_twin = twins.contains(&crate::plan::mesh_of(&e.name));
+        for &i in groups.get(e.guid).copied().unwrap_or_default() {
+            let Some(refs) = db
+                .programs
+                .get(usize::from(i))
+                .and_then(|p| shaderdb::query::program_refs(p, true))
+            else {
+                continue;
+            };
+            for b in [refs[2], refs[3]] {
+                let Some(blk) = db.params.get(b as usize) else { continue };
+                for t in shaderdb::query::block_textures(blk, true) {
+                    let low = t.name.to_ascii_lowercase();
+                    if low.contains(&b'/') {
+                        if is_twin { &mut twin } else { &mut own }.insert(low);
+                    }
+                }
+            }
+        }
+    }
+    for low in own.difference(&twin) {
+        let Some(have) = stack.pc.get(low) else { continue };
+        if dice.pc.get(low) != Some(have) {
+            continue;
+        }
+        let theirs = from.iter().find_map(|b| {
+            b.entries
+                .iter()
+                .find(|e| e.type_name == "ITexture" && strip_res(&e.name).as_bytes() == low.as_slice())
+                .and_then(|e| TexHeader::read(&e.data, true))
+        });
+        if let Some(h) = theirs
+            && (h.width > have.width
+                || h.height > have.height
+                || u64::from(h.width) * u64::from(have.height) != u64::from(h.height) * u64::from(have.width))
+        {
+            out.insert(low.clone(), h);
+        }
+    }
+    out
+}
+
 /// RX-BF43-7: the textures a level's PC databases bind (`Textures/...`, every renderer) that no bundle of its stack
 /// holds (`held`, lower, no `.res`) copied into the level from `from` (port-fbrb's conversion of the user's own
 /// console data: BF1943's `levels-common-00` and the level's `reduced-level-00`), the first copy found; returns how
-/// many were copied and the names still unresolved.
-pub fn close_textures(level: &mut Bundle, held: &HashSet<Vec<u8>>, from: &[Bundle]) -> (usize, Vec<String>) {
+/// many were copied and the names still unresolved. A name in `replace` ([`shadowed_textures`]) is copied even though
+/// the stack holds it, replacing the level's own entry of that name.
+pub fn close_textures(
+    level: &mut Bundle,
+    held: &HashSet<Vec<u8>>,
+    from: &[Bundle],
+    replace: &HashSet<Vec<u8>>,
+) -> (usize, Vec<String>) {
     let mut bound: BTreeMap<Vec<u8>, String> = BTreeMap::new();
     for e in level
         .entries
@@ -781,6 +873,9 @@ pub fn close_textures(level: &mut Bundle, held: &HashSet<Vec<u8>>, from: &[Bundl
         .map(|e| strip_res(&e.name).into_bytes())
         .collect();
     have.extend(held.iter().cloned());
+    for r in replace {
+        have.remove(r);
+    }
     let mut added = 0usize;
     let mut unresolved = Vec::new();
     for (low, name) in bound {
@@ -794,6 +889,10 @@ pub fn close_textures(level: &mut Bundle, held: &HashSet<Vec<u8>>, from: &[Bundl
         });
         match copy {
             Some(e) => {
+                // a shadowed name: the level's own copy (DICE's, carried in by the WW2 pipeline) gives way
+                level
+                    .entries
+                    .retain(|x| !(x.type_name == "ITexture" && strip_res(&x.name).as_bytes() == low.as_slice()));
                 level.entries.push(e.clone());
                 have.insert(low);
                 added += 1;
