@@ -1,5 +1,6 @@
 //! Producers P4: the BF1943 family drivers ([`crate::families`]) as made entries - the effects and sounds
-//! (`bf1943_fx`), the weapons (`bf1943_weapons`) and the vehicles (`bf1943_vehicles`), from the player's stock BFBC2
+//! (`bf1943_fx`), the weapons (`bf1943_weapons`), the vehicles (`bf1943_vehicles`) and the static objects
+//! (`bf1943_objects --wake`), from the player's stock BFBC2
 //! copy and BF1943 XBLA package, BFBC2's partition catalogue cached on disk (`dbxcatalogue::cache::in_work`).
 //!
 //! The effects driver runs first: the other drivers' references resolve to the partitions it ported. Its files are
@@ -14,7 +15,7 @@ use crate::Bf1943Error;
 use crate::families::{self, Ctx, Src};
 
 /// The families P4 makes, in the order they run.
-pub const FAMILIES: &[&str] = &["fx", "weapons", "vehicles"];
+pub const FAMILIES: &[&str] = &["fx", "weapons", "vehicles", "objects"];
 
 /// Every file under `dir`: (path relative to it with forward slashes, bytes), in path order.
 fn files_under(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Bf1943Error> {
@@ -99,17 +100,34 @@ pub fn produce_p4(
         );
         source.drop_memo();
     }
-    if want("vehicles") {
-        log("P4 vehicles: bf1943_vehicles");
+    let havok = if want("vehicles") || want("objects") {
         let exe_bytes = std::fs::read(&exe).map_err(|e| pipe(format!("{}: {e}", exe.display())))?;
-        let havok = x360_frostbite::bfbc1::load_havok_port_data(&exe_bytes)
-            .map_err(|e| pipe(format!("{}: {e}", exe.display())))?;
-        let out = families::vehicles::build_all(&ctx, &havok, &[], log)?;
+        Some(
+            x360_frostbite::bfbc1::load_havok_port_data(&exe_bytes)
+                .map_err(|e| pipe(format!("{}: {e}", exe.display())))?,
+        )
+    } else {
+        None
+    };
+    if let (true, Some(havok)) = (want("vehicles"), havok.as_ref()) {
+        log("P4 vehicles: bf1943_vehicles");
+        let out = families::vehicles::build_all(&ctx, havok, &[], log)?;
         rep.made.extend(
             out.files
                 .into_iter()
                 .filter(|(n, _)| is_entry(n))
                 .map(|(n, d)| Made::new("vehicles", n, d)),
+        );
+        source.drop_memo();
+    }
+    if let (true, Some(havok)) = (want("objects"), havok.as_ref()) {
+        log("P4 objects: bf1943_objects --wake");
+        let out = families::objects::build_all(&ctx, havok, log)?;
+        rep.made.extend(
+            out.files
+                .into_iter()
+                .filter(|(n, _)| is_entry(n))
+                .map(|(n, d)| Made::new("objects", n, d)),
         );
         source.drop_memo();
     }

@@ -71,6 +71,23 @@ fn number(v: &Value<'_>) -> Option<f64> {
     }
 }
 
+/// `granny.animations(Granny(pc))[0]['Duration']`: a PC animation file's first animation's duration.
+///
+/// # Errors
+/// A file that does not read, or no animation with a duration.
+pub fn duration(pc: &[u8], what: &str) -> Result<f64, Bf1943Error> {
+    let g = Granny::parse(pc).map_err(|e| gerr(what, e))?;
+    let root = g.root(64).map_err(|e| gerr(what, e))?;
+    object(&root)
+        .and_then(|o| field(&g, o, b"Animations"))
+        .map(list)
+        .and_then(<[Value<'_>]>::first)
+        .and_then(object)
+        .and_then(|a| field(&g, a, b"Duration"))
+        .and_then(number)
+        .map_or_else(|| fail(format!("{what}: no animation duration")), Ok)
+}
+
 /// `items(v)` read as floats (ints converted), `None` for a value that is no list.
 fn floats_of(v: Option<&Value<'_>>) -> Result<Option<Vec<f64>>, ()> {
     match v {

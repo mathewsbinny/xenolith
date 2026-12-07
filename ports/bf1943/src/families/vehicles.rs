@@ -1319,7 +1319,7 @@ impl Report {
     }
 }
 
-fn record_line(r: &dbxport::Record) -> String {
+pub(crate) fn record_line(r: &dbxport::Record) -> String {
     effectport::Record {
         path: r.path.clone(),
         action: r.action.to_owned(),
