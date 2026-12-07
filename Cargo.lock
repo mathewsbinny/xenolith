@@ -3960,6 +3960,7 @@ name = "xenolith-port-bf1943"
 version = "0.1.0"
 dependencies = [
  "frostbite-core",
+ "regex",
  "serde",
  "sha1_smol",
  "thiserror 2.0.21",

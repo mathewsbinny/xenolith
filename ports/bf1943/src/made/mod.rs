@@ -17,12 +17,16 @@
 //! | `wake_ui.py` (team names, combat-area detail) | [`teamnames`], [`flat`] | `ui` |
 //! | `wake_shaders.flat_textures` (`NoCaustics`) | [`flat`] | `terrain` |
 //! | the levels' minimap texture partitions (`wake_level` resources) | [`minimap`] | `ui` |
+//! | `wake_vo.py` (waves, line banks; P2) | [`vo`] | `vo` |
+//! | `ww2_loading.py` (loading and match-selector pictures; P3) | [`loading`] | `loading-pictures` |
 
 pub mod align;
 pub mod flat;
 pub mod gametips;
+pub mod loading;
 pub mod minimap;
 pub mod teamnames;
+pub mod vo;
 pub mod waves;
 
 use std::fmt::Write as _;
@@ -119,6 +123,26 @@ pub fn produce_p1(src: &MadeSources, opts: MadeOptions, log: &mut dyn FnMut(&str
     flat::produce(&mut rep, log);
     teamnames::produce(src, opts, &mut rep, log)?;
     minimap::produce(src, &mut rep, log)?;
+    Ok(rep)
+}
+
+/// Runs every P2 producer (the voice-over, [`vo`]).
+///
+/// # Errors
+/// As [`vo::produce`].
+pub fn produce_p2(src: &MadeSources, log: &mut dyn FnMut(&str)) -> Result<MadeReport, Bf1943Error> {
+    let mut rep = MadeReport::default();
+    vo::produce(src, &mut rep, log)?;
+    Ok(rep)
+}
+
+/// Runs every P3 producer ported so far (the loading and match-selector pictures, [`loading`]).
+///
+/// # Errors
+/// As [`loading::produce`].
+pub fn produce_p3(src: &MadeSources, log: &mut dyn FnMut(&str)) -> Result<MadeReport, Bf1943Error> {
+    let mut rep = MadeReport::default();
+    loading::produce(src, &mut rep, log)?;
     Ok(rep)
 }
 
