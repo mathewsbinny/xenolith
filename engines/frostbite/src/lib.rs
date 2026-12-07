@@ -26,6 +26,8 @@ pub mod physmat;
 pub mod picture;
 pub mod pyfmt;
 pub mod shader_db;
+pub mod shapes;
+pub mod skinmesh;
 pub mod sns;
 pub mod soundport;
 pub mod terrain;

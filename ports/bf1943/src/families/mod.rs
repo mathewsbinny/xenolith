@@ -25,9 +25,14 @@
 )]
 
 pub mod anims;
+pub mod attachments;
 pub mod fx;
+pub mod geo;
+pub mod glb;
 pub mod objects;
 pub mod rgl;
+pub mod rgrenades;
+pub mod scopes;
 pub mod tree;
 pub mod vehicles;
 pub mod weapons;
@@ -110,6 +115,24 @@ impl Src {
             memo: Mutex::new(HashMap::new()),
             dbx_read: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// The first key in the source's order (`bf1943import.Source.entries`: the bundles in walk order, each one's
+    /// entries in its order, a name counted at its first bundle) whose key and type `pred` takes.
+    ///
+    /// # Errors
+    /// A bundle that does not read.
+    pub fn first_where(&self, pred: &dyn Fn(&str, &str) -> bool) -> Result<Option<String>, Bf1943Error> {
+        for (bi, b) in self.bundles.iter().enumerate() {
+            let h = fbrb::entries_path(b).map_err(|e| Bf1943Error::Pipeline(format!("{}: {e}", b.display())))?;
+            for e in h.entries.iter().filter(|e| !e.is_deleted()) {
+                let k = e.name.to_lowercase();
+                if self.map.get(&k).is_some_and(|(i, _)| *i == bi) && pred(&k, &e.type_name) {
+                    return Ok(Some(k));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the source has the entry (lower-case key).
