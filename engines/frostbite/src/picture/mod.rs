@@ -19,6 +19,7 @@
               kept for review against the Python"
 )]
 
+pub mod decode;
 pub mod icons;
 pub mod polygon;
 pub mod resample;

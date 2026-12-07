@@ -30,12 +30,14 @@ pub mod fx;
 pub mod geo;
 pub mod glb;
 pub mod iron;
+pub mod melee;
 pub mod objects;
 pub mod rgl;
 pub mod rgrenades;
 pub mod rifles;
 pub mod scopes;
 pub mod tree;
+pub mod type38;
 pub mod vehicles;
 pub mod weapons;
 

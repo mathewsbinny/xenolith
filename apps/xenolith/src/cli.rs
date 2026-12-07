@@ -609,7 +609,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &mut log,
                         )
                     }
-                    // P4's weapon parts (scopes.py, attachments.py, weapons.py): bfo's assets/ww2 (--ww2-assets) for the CC-BY
+                    // P4's weapon parts (scopes.py, attachments.py, weapons.py, type38.py, melee.py): bfo's assets/ww2 (--ww2-assets) for the CC-BY
                     // models; the bf1943 root from --ww2 when it has one, else made (fx into --work); each root also
                     // written into --ww2 when given (the level builds read them)
                     "p4-weapons" => {

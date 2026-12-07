@@ -1053,6 +1053,24 @@ impl Skeleton {
         Ok(Self { names, rest, inv })
     }
 
+    /// Bone `i`'s name (`Bones[i]['Name']`), if there is one.
+    #[must_use]
+    pub fn name(&self, i: usize) -> Option<&str> {
+        self.names.get(i).map(String::as_str)
+    }
+
+    /// Bone `i`'s parent (`ParentIndex`; -1 for none or no such bone).
+    #[must_use]
+    pub fn parent(&self, i: usize) -> i64 {
+        self.rest.get(i).map_or(-1, |r| r.2)
+    }
+
+    /// Bone `i`'s inverse world transform (rows; the translation in the last row), if there is one.
+    #[must_use]
+    pub fn inverse_world(&self, i: usize) -> Option<[[f64; 4]; 4]> {
+        self.inv.get(i).copied()
+    }
+
     /// `index(name)`.
     ///
     /// # Errors

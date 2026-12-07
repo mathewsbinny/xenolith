@@ -1,11 +1,13 @@
 //! Producers P4, the WW2 weapon parts the rebuild models (rounds BF43-P4F, BF43-P4G): `scopes.py` (the `scopes` root:
 //! the unscoped Springfield and k98, their bayonet versions, the iron-sight weapons and trees, the Type 38's iron
 //! tree), `attachments.py` (the `meshes` root: the rifles' bayonets, rifle grenades and scopes) and `weapons.py` (the
-//! `weapons` root: the Garand / Type 5 versions, the hand grenades, the WW2-named copies, the finite firings), as made
-//! entries of the `weapons` group, in the rebuild's order.
+//! `weapons` root: the Garand / Type 5 versions, the hand grenades, the WW2-named copies, the finite firings), then
+//! (round BF43-P4H) `type38.py` (the `type38` root: the Type 38 from the CC-BY model in three versions) and `melee.py`
+//! (the `melee` root: the bayonet thrust in the knife's slot, on the bayonet rifles of `weapons`, `scopes` and
+//! `type38`), as made entries of the `weapons` group.
 //!
 //! They read the stock BFBC2 copy, BF1943's Xbox 360 package and bfo's own WW2 source files (`assets/ww2`,
-//! reassembled: the Type 30 bayonet's model). `scopes` and `weapons` read `bf1943_weapons`' root (`bf1943`): from the
+//! reassembled or as their parts: the Type 30 bayonet's and the Type 38's models). `scopes` and `weapons` read `bf1943_weapons`' root (`bf1943`): from the
 //! WW2 build folder (`--ww2`) when it has one, else made here (the effects driver first, into `work`, as P4 runs it).
 //! With a WW2 build folder each producer's root is written there too, for the producers after it (the level builds
 //! read `meshes`, `scopes`, `weapons`).
@@ -18,7 +20,7 @@ use crate::Bf1943Error;
 use crate::families::{self, Ctx, Out, Src};
 
 /// The weapon-part producers, in the rebuild's order (`scopes-meshes` is still taken for `scopes`).
-pub const WEAPON_FAMILIES: &[&str] = &["scopes", "meshes", "weapons"];
+pub const WEAPON_FAMILIES: &[&str] = &["scopes", "meshes", "weapons", "type38", "melee"];
 
 fn put_root(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), Bf1943Error> {
     if root.exists() {
@@ -41,7 +43,7 @@ fn take(
     root: &str,
     ww2: Option<&Path>,
     log: &mut dyn FnMut(&str),
-) -> Result<(), Bf1943Error> {
+) -> Result<BTreeMap<String, Vec<u8>>, Bf1943Error> {
     for l in &out.log {
         log(l);
     }
@@ -50,11 +52,48 @@ fn take(
     }
     rep.made.extend(
         out.files
-            .into_iter()
+            .iter()
             .filter(|(n, _)| n.contains('/'))
-            .map(|(n, d)| Made::new("weapons", n, d)),
+            .map(|(n, d)| Made::new("weapons", n.clone(), d.clone())),
     );
-    Ok(())
+    Ok(out.files)
+}
+
+/// A root made earlier in this run, else the WW2 build folder's.
+fn root_of(
+    made: Option<BTreeMap<String, Vec<u8>>>,
+    ww2: Option<&Path>,
+    root: &str,
+) -> Result<BTreeMap<String, Vec<u8>>, Bf1943Error> {
+    if let Some(m) = made {
+        return Ok(m);
+    }
+    match ww2.map(|w| w.join(root)).filter(|d| d.is_dir()) {
+        Some(dir) => read_root(&dir),
+        None => Err(pipe(format!(
+            "P4 melee: the {root} root is neither made in this run nor in --ww2"
+        ))),
+    }
+}
+
+/// A bfo `assets/ww2` file, whole or as its `.partNN` pieces in order.
+fn asset(assets: &Path, rel: &str) -> Result<Vec<u8>, Bf1943Error> {
+    let whole = assets.join(rel);
+    if whole.is_file() {
+        return std::fs::read(&whole).map_err(|e| pipe(format!("{}: {e}", whole.display())));
+    }
+    let mut out = Vec::new();
+    for k in 1..100 {
+        let p = std::path::PathBuf::from(format!("{}.part{k:02}", whole.display()));
+        if !p.is_file() {
+            break;
+        }
+        out.extend(std::fs::read(&p).map_err(|e| pipe(format!("{}: {e}", p.display())))?);
+    }
+    if out.is_empty() {
+        return Err(pipe(format!("{}: missing", whole.display())));
+    }
+    Ok(out)
 }
 
 /// Every file under `dir`, by its path there with forward slashes.
@@ -131,22 +170,22 @@ pub fn produce_weapons(
     let exe = src.bfbc2.join("BFBC2Game.exe");
     let cat = families::catalogue(&ix, Some(&exe), &src.bfbc2, cache, &mut |l| log(l))?;
     let ctx = Ctx::new(&source, &ix, &cat, HashSet::new())?;
-    let bf1943 = if want("scopes") || want("weapons") {
+    let bf1943 = if want("scopes") || want("weapons") || want("type38") || want("melee") {
         Some(bf1943_root(&source, &ctx, ww2, work, log)?)
     } else {
         None
     };
     let ported = bf1943.as_ref().map(|f| families::scopes::Ported::of_files(&ctx, f));
+    let (mut scopes_root, mut weapons_root, mut type38_root) = (None, None, None);
     if let (true, Some(p)) = (want("scopes"), ported.as_ref()) {
         log("P4 scopes: the unscoped Springfield and k98, their bayonet versions, the iron sights (scopes.py)");
         let mut out = Out::default();
         families::iron::build_scopes(&ctx, p, &mut out)?;
-        take(&mut rep, out, "scopes", ww2, log)?;
+        scopes_root = Some(take(&mut rep, out, "scopes", ww2, log)?);
     }
     if want("meshes") {
         log("P4 meshes: the rifles' bayonets, rifle grenades and scopes (attachments.py)");
-        let glb_path = assets.join(families::attachments::TYPE30_GLB);
-        let glb = std::fs::read(&glb_path).map_err(|e| pipe(format!("{}: {e}", glb_path.display())))?;
+        let glb = asset(assets, families::attachments::TYPE30_GLB)?;
         let mut out = Out::default();
         families::attachments::build(&ctx, &glb, &mut out)?;
         take(&mut rep, out, "meshes", ww2, log)?;
@@ -155,7 +194,24 @@ pub fn produce_weapons(
         log("P4 weapons: the WW2 rifles' and copies' weapon partitions (weapons.py)");
         let mut out = Out::default();
         families::rifles::build(&ctx, &|n| p.read(n), &mut out)?;
-        take(&mut rep, out, "weapons", ww2, log)?;
+        weapons_root = Some(take(&mut rep, out, "weapons", ww2, log)?);
+    }
+    if let (true, Some(p)) = (want("type38"), ported.as_ref()) {
+        log("P4 type38: the Arisaka Type 38 on the ported k98, iron / scoped / bayonet (type38.py)");
+        let model = asset(assets, families::type38::TYPE38_GLB)?;
+        let bayonet = asset(assets, families::attachments::TYPE30_GLB)?;
+        let mut out = Out::default();
+        families::type38::build(&ctx, &|n| p.read(n), &model, &bayonet, &src.bfbc2, &mut out)?;
+        type38_root = Some(take(&mut rep, out, "type38", ww2, log)?);
+    }
+    if let (true, Some(p)) = (want("melee"), ported.as_ref()) {
+        log("P4 melee: the bayonet thrust in the knife's slot (melee.py)");
+        let w = root_of(weapons_root, ww2, "weapons")?;
+        let s = root_of(scopes_root, ww2, "scopes")?;
+        let t = root_of(type38_root, ww2, "type38")?;
+        let mut out = Out::default();
+        families::melee::build(&ctx, &|n| p.read(n), &w, &s, &t, &mut out)?;
+        take(&mut rep, out, "melee", ww2, log)?;
     }
     Ok(rep)
 }

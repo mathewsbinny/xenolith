@@ -11,6 +11,7 @@ pub mod bundle_port;
 pub mod dbxcatalogue;
 pub mod dbxport;
 pub mod dbxvalues;
+pub mod decimate;
 pub mod effectport;
 pub mod eigh3;
 pub mod emitteratlas;
