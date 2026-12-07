@@ -9,13 +9,23 @@
 //! | Python (`src/tools/ww2`) | here | group |
 //! |---|---|---|
 //! | `bf1943_weapons.py` | [`weapons`] | `weapons` |
+//! | `bf1943_fx.py` (and `wake_level.port_sounds`) | [`fx`] | `fx`, `sounds` |
+//! | `bf1943_vehicles.py` | [`vehicles`] | `vehicles` |
 //! | `animswap.py`, `bf1943import.Importer`, `weapons.edit` | [`anims`] | (shared) |
 //!
 //! [`Ctx`] holds what every driver reads: [`Src`] (BF1943's resources by lower-case name, the first bundle holding a
 //! name wins: `bf1943import.Source`), the game copy's index, the catalogue, `dbxport`'s tables, the soldier
 //! skeletons' bone tables, and the partitions the effects driver ported (`bf1943_fx.ported()`).
 
+#![allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "resource keys compared as the Python compared them: lower-case keys, or the bundles' own spelling"
+)]
+
 pub mod anims;
+pub mod fx;
+pub mod tree;
+pub mod vehicles;
 pub mod weapons;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,6 +54,8 @@ pub struct Src {
     bundles: Vec<PathBuf>,
     map: HashMap<String, (usize, effectport::Entry)>,
     memo: Mutex<HashMap<String, Vec<u8>>>,
+    /// The bundles whose partitions were all read into `memo` (on the first partition read from each).
+    dbx_read: Mutex<HashSet<usize>>,
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Bf1943Error> {
@@ -92,6 +104,7 @@ impl Src {
             bundles,
             map,
             memo: Mutex::new(HashMap::new()),
+            dbx_read: Mutex::new(HashSet::new()),
         })
     }
 
@@ -151,6 +164,30 @@ impl Src {
             return fail(format!("{key}: not in the BF1943 source"));
         };
         let path = self.bundles.get(*bi).map_or_else(PathBuf::new, Clone::clone);
+        // a partition: every partition of its bundle in the same pass (one bundle pass instead of one per partition:
+        // the porters walk partitions by the hundred, and a bundle read decompresses up to the entry)
+        if key.ends_with(".dbx") && self.dbx_read.lock().is_ok_and(|mut s| s.insert(*bi)) {
+            let mut keys: Vec<(&str, &str)> = self
+                .map
+                .iter()
+                .filter(|(k, (b, _))| b == bi && k.ends_with(".dbx"))
+                .map(|(k, (_, e))| (k.as_str(), e.name.as_str()))
+                .collect();
+            keys.sort_unstable();
+            let names: Vec<&str> = keys.iter().map(|(_, n)| *n).collect();
+            let data = fbrb::read_path_uncached(&path, &names)
+                .map_err(|er| Bf1943Error::Pipeline(format!("{}: {er}", path.display())))?;
+            let mut m = self
+                .memo
+                .lock()
+                .map_err(|_| Bf1943Error::Pipeline("source lock".into()))?;
+            for ((k, _), d) in keys.into_iter().zip(data) {
+                m.entry(k.to_owned()).or_insert(d);
+            }
+            if let Some(d) = m.get(key) {
+                return Ok(d.clone());
+            }
+        }
         let d = fbrb::read_path_uncached(&path, &[e.name.as_str()])
             .map_err(|er| Bf1943Error::Pipeline(format!("{}: {er}", path.display())))?
             .into_iter()
@@ -166,6 +203,9 @@ impl Src {
     pub fn drop_memo(&self) {
         if let Ok(mut m) = self.memo.lock() {
             m.clear();
+        }
+        if let Ok(mut s) = self.dbx_read.lock() {
+            s.clear();
         }
     }
 }
@@ -298,8 +338,18 @@ pub struct Out {
 }
 
 impl Out {
-    /// `animswap.write(out, name, data)`.
+    /// `animswap.write(out, name, data)`: a name written before in another case keeps its first spelling (a
+    /// Windows folder's).
     pub fn write(&mut self, name: &str, data: Vec<u8>) {
+        let other = if self.files.contains_key(name) {
+            None
+        } else {
+            self.files.keys().find(|k| k.eq_ignore_ascii_case(name)).cloned()
+        };
+        if let Some(k) = other {
+            self.files.insert(k, data);
+            return;
+        }
         self.files.insert(name.to_owned(), data);
     }
 
@@ -376,4 +426,129 @@ pub fn catalogue(
 #[must_use]
 pub fn ww2_guid(name: &str, old: &str) -> String {
     crate::made::uuid5_url(&format!("opfor-ww2:{name}:{}", old.to_uppercase()))
+}
+
+/// The game copy's index as the effect and sound porters ask it (`ix.where` / `ix.read`).
+pub struct StockIx<'a>(pub &'a Index);
+
+impl effectport::Stock for StockIx<'_> {
+    fn locate(&self, low: &str) -> Option<(&str, &str)> {
+        self.0.locate(low)
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.0.rows().map(|r| r.0).collect()
+    }
+
+    fn read(&self, name: &str) -> effectport::Res<Option<Vec<u8>>> {
+        Ok(self.0.read(name))
+    }
+}
+
+/// A value as Python's `json.dump` writes it (key order kept; the drivers' manifests and work reports).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyJson {
+    /// `None`.
+    Null,
+    /// A `str`.
+    Str(String),
+    /// An `int`.
+    Int(i64),
+    /// A `list`.
+    List(Vec<PyJson>),
+    /// A `dict`, in insertion order.
+    Obj(Vec<(String, PyJson)>),
+}
+
+impl PyJson {
+    /// `Str` of anything string-like.
+    #[must_use]
+    pub fn s(v: impl Into<String>) -> Self {
+        Self::Str(v.into())
+    }
+
+    /// `Str`, or `Null` for `None`.
+    #[must_use]
+    pub fn opt(v: Option<&String>) -> Self {
+        v.map_or(Self::Null, |s| Self::Str(s.clone()))
+    }
+
+    /// A list of strings.
+    #[must_use]
+    pub fn strs<S: AsRef<str>>(v: &[S]) -> Self {
+        Self::List(v.iter().map(|s| Self::Str(s.as_ref().to_owned())).collect())
+    }
+
+    /// `json.dump(v, f, indent=indent)` (`ensure_ascii`), as written in text mode on Windows (CRLF).
+    #[must_use]
+    pub fn dump(&self, indent: usize) -> String {
+        let mut o = String::new();
+        self.put(&mut o, indent, 0);
+        o.replace('\n', "\r\n")
+    }
+
+    fn put(&self, o: &mut String, ind: usize, depth: usize) {
+        let pad = |o: &mut String, d: usize| {
+            o.push('\n');
+            o.extend(std::iter::repeat_n(' ', ind * d));
+        };
+        match self {
+            Self::Null => o.push_str("null"),
+            Self::Int(i) => o.push_str(&i.to_string()),
+            Self::Str(s) => py_str(o, s),
+            Self::List(v) if v.is_empty() => o.push_str("[]"),
+            Self::Obj(v) if v.is_empty() => o.push_str("{}"),
+            Self::List(v) => {
+                o.push('[');
+                for (i, x) in v.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    pad(o, depth + 1);
+                    x.put(o, ind, depth + 1);
+                }
+                pad(o, depth);
+                o.push(']');
+            }
+            Self::Obj(v) => {
+                o.push('{');
+                for (i, (k, x)) in v.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    pad(o, depth + 1);
+                    py_str(o, k);
+                    o.push_str(": ");
+                    x.put(o, ind, depth + 1);
+                }
+                pad(o, depth);
+                o.push('}');
+            }
+        }
+    }
+}
+
+/// A string as `json.dumps` writes it with `ensure_ascii`.
+fn py_str(o: &mut String, s: &str) {
+    use std::fmt::Write as _;
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str(r#"\""#),
+            '\\' => o.push_str(r"\\"),
+            '\n' => o.push_str(r"\n"),
+            '\r' => o.push_str(r"\r"),
+            '\t' => o.push_str(r"\t"),
+            '\u{8}' => o.push_str(r"\b"),
+            '\u{c}' => o.push_str(r"\f"),
+            c if (c as u32) < 0x20 || (c as u32) > 0x7e => {
+                let mut b = [0u16; 2];
+                for u in c.encode_utf16(&mut b) {
+                    let _ = write!(o, r"\u{u:04x}");
+                }
+            }
+            c => o.push(c),
+        }
+    }
+    o.push('"');
 }

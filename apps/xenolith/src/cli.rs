@@ -53,7 +53,7 @@ Game-scoped subcommands (legacy flat aliases still supported):
   xenolith shadow-check <lvl> <common>         Level partitions hiding common ones, and the references left null
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
   xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
-  xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--list <tsv>]
+  xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--producers p1,p2,p3,p4] [--families ...] [--catalogue <file>] [--work <dir>] [--list <tsv>]
                                                Make the WW2-rebuild entries of bfo's BF1943 recipes (P1) into a made store
 ";
 
@@ -530,7 +530,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "bf1943-made" => {
-            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--producers p1,p2,p3] [--list <file.tsv>]";
+            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--producers p1,p2,p3,p4] [--families fx,weapons,vehicles] [--catalogue <dbx_catalogue.bin>] [--work <dir>] [--list <file.tsv>]";
             let flag = |name: &str| {
                 args.iter()
                     .position(|a| a == name)
@@ -560,7 +560,28 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                     "p1" => xenolith_port_bf1943::made::produce_p1(&src, opts, &mut log),
                     "p2" => xenolith_port_bf1943::made::produce_p2(&src, &mut log),
                     "p3" => xenolith_port_bf1943::made::produce_p3(&src, &mut log),
-                    other => return Err(format!("bf1943-made: unknown producer set `{other}` (p1, p2, p3)")),
+                    // P4, the family drivers: only when asked (they take minutes, and the catalogue)
+                    "p4" => {
+                        let families: Vec<String> = args
+                            .iter()
+                            .position(|a| a == "--families")
+                            .and_then(|i| args.get(i + 1))
+                            .map_or_else(Vec::new, |v| {
+                                v.split(',')
+                                    .map(|f| f.trim().to_ascii_lowercase())
+                                    .filter(|f| !f.is_empty())
+                                    .collect()
+                            });
+                        let work = flag("--work").unwrap_or_else(|| store.with_extension("work"));
+                        xenolith_port_bf1943::made::p4::produce_p4(
+                            &src,
+                            flag("--catalogue").as_deref(),
+                            &work,
+                            &families,
+                            &mut log,
+                        )
+                    }
+                    other => return Err(format!("bf1943-made: unknown producer set `{other}` (p1, p2, p3, p4)")),
                 }
                 .map_err(|e| e.to_string())?;
                 rep.made.extend(r.made);

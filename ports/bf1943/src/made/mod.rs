@@ -19,12 +19,14 @@
 //! | the levels' minimap texture partitions (`wake_level` resources) | [`minimap`] | `ui` |
 //! | `wake_vo.py` (waves, line banks; P2) | [`vo`] | `vo` |
 //! | `ww2_loading.py` (loading and match-selector pictures; P3) | [`loading`] | `loading-pictures` |
+//! | `bf1943_fx.py`, `bf1943_weapons.py`, `bf1943_vehicles.py` (the family drivers; P4) | [`p4`] | `fx`, `sounds`, `weapons`, `vehicles` |
 
 pub mod align;
 pub mod flat;
 pub mod gametips;
 pub mod loading;
 pub mod minimap;
+pub mod p4;
 pub mod teamnames;
 pub mod vo;
 pub mod waves;

@@ -398,13 +398,16 @@ pub fn plan_json(mesh: &str, r: &x360_frostbite_shaders::meshport::Ported) -> se
     }
     let renamed: serde_json::Map<String, serde_json::Value> =
         r.renamed.iter().map(|(a, b)| (a.clone(), b.clone().into())).collect();
+    // plan['textures'] = sorted(textures): the names in code-point order
+    let mut textures: Vec<&String> = r.textures.iter().map(|(n, _)| n).collect();
+    textures.sort();
     serde_json::json!({
         "mesh": mesh,
         "kind": r.kind,
         "skinned_to_soldier": r.soldier,
         "parts": parts,
         "materials": r.materials,
-        "textures": r.textures.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "textures": textures,
         "renamed": renamed,
     })
 }

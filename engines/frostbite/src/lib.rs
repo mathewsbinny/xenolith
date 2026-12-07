@@ -21,6 +21,7 @@ pub mod mesh;
 pub mod meshconv;
 pub mod meshdata;
 pub mod pe;
+pub mod physmat;
 pub mod picture;
 pub mod pyfmt;
 pub mod shader_db;

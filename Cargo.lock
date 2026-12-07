@@ -3964,6 +3964,7 @@ dependencies = [
  "frostbite-core",
  "regex",
  "serde",
+ "serde_json",
  "sha1_smol",
  "thiserror 2.0.21",
  "x360-frostbite",
