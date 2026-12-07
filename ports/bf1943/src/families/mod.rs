@@ -13,6 +13,7 @@
 //! | `bf1943_vehicles.py` | [`vehicles`] | `vehicles` |
 //! | `bf1943_objects.py --wake`, `wake_flags.py` | [`objects`] | `objects` |
 //! | `anims.py` | [`rgl`] | `weapons` |
+//! | `soldiers.py` | [`soldiers`] | `soldiers` |
 //! | `animswap.py`, `bf1943import.Importer`, `weapons.edit` | [`anims`] | (shared) |
 //!
 //! [`Ctx`] holds what every driver reads: [`Src`] (BF1943's resources by lower-case name, the first bundle holding a

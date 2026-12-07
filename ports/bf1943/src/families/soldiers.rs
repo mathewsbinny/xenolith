@@ -9,7 +9,17 @@
 //! (`shaders_soldiers.json`: each material's entry cloned from DICE's campaign soldiers on `sp_01`) and
 //! `soldiers.json` for `kits.py`.
 
+#![allow(
+    clippy::indexing_slicing,
+    clippy::many_single_char_names,
+    clippy::similar_names,
+    clippy::type_complexity,
+    reason = "vertex columns indexed by row and component, fixed 4 x 4 arrays, and the Python reference's names, kept \
+              for review against it"
+)]
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -510,11 +520,7 @@ impl Cols {
             v.push(if *kind == ColKind::U8 {
                 Col::U(data.clone())
             } else {
-                Col::F(
-                    data.chunks_exact(4)
-                        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                        .collect(),
-                )
+                Col::F(data.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
             });
         }
         Self { comps, v }
@@ -613,8 +619,7 @@ fn edit_block(m: &mut MeshHeader, members: &[usize], cols: &mut Cols, e: &EditCt
         let i0 = e.names.iter().position(|n| *n == first_part);
         let mat = i0
             .and_then(|i| e.mats.get(i))
-            .map(|s| s.to_lowercase())
-            .unwrap_or_default();
+            .map_or_else(String::new, |s| s.to_lowercase());
         let scale = if HEADS.iter().any(|h| leaf(&mat).contains(h)) {
             DETAIL_HEAD
         } else {
@@ -650,7 +655,7 @@ fn edit_block(m: &mut MeshHeader, members: &[usize], cols: &mut Cols, e: &EditCt
         if c != 4 {
             return fail(format!("{what}: a grey value of {c} components"));
         }
-        for row in d.chunks_exact_mut(4) {
+        for row in d.as_chunks_mut::<4>().0 {
             row.copy_from_slice(&[0.0, 0.0, 0.0, 1.0]);
         }
     }
@@ -871,10 +876,11 @@ fn port_mesh(
         .collect();
     let rename = |n: &str| -> String {
         let out = new_name(n);
-        if materials.contains(n) && !out.to_lowercase().contains("/shaders/") {
-            if let Some((a, b)) = out.rsplit_once('/') {
-                return format!("{a}/Shaders/{b}");
-            }
+        if materials.contains(n)
+            && !out.to_lowercase().contains("/shaders/")
+            && let Some((a, b)) = out.rsplit_once('/')
+        {
+            return format!("{a}/Shaders/{b}");
         }
         out
     };
@@ -939,8 +945,7 @@ fn port_mesh(
             .lods
             .get(lod)
             .and_then(|l| l.sets.first())
-            .map(|(_, shs)| shs.iter().map(|x| latin(x)).collect())
-            .unwrap_or_default();
+            .map_or_else(Vec::new, |(_, shs)| shs.iter().map(|x| latin(x)).collect());
         let ec = EditCtx {
             lod,
             kinds: &kinds,
@@ -1233,8 +1238,7 @@ fn shader_list(
         lparts
             .iter()
             .find(|(x, _)| *x == k)
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default()
+            .map_or_else(String::new, |(_, p)| p.clone())
     };
     for (s, v) in plans {
         let new = &v.mesh;
@@ -1250,8 +1254,7 @@ fn shader_list(
                 .lods
                 .get(*lod)
                 .and_then(|l| l.sets.first())
-                .map(|(_, shs)| shs.iter().map(|x| latin(x)).collect())
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |(_, shs)| shs.iter().map(|x| latin(x)).collect());
             let lf = format!("{new}_lod{lod}_data.res");
             let lb = out.get(&lf).cloned().unwrap_or_default();
             let hm = meshdata::parse_mesh(&lb, false).map_err(|e| perr(format!("{lf}: {e:?}")))?;
@@ -1294,8 +1297,7 @@ fn shader_list(
             let mine: Vec<(u8, String)> = bf_tex
                 .iter()
                 .find(|(k, _)| k.ends_with(&suf) && k.starts_with(&pre))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |(_, v)| v.clone());
             let mut donor = None;
             let wants: &[&str] = DONORS.iter().find(|(k, _)| *k == lf_).map_or(&[], |(_, v)| v);
             'want: for want in wants {
@@ -1338,8 +1340,7 @@ fn shader_list(
             let dtex = entry_textures(db9, Some(&donor))
                 .into_iter()
                 .next()
-                .map(|(_, v)| by_sampler(&v))
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |(_, v)| by_sampler(&v));
             let mut have: Vec<(&str, String)> = Vec::new();
             for (_, t) in &mine {
                 if let Some(rl) = role(t)
@@ -1585,9 +1586,10 @@ pub fn build(ctx: &Ctx<'_>, game: &Path, out: &mut Out) -> Result<(), Bf1943Erro
             let pl = leaf(path);
             let real = plan.materials.iter().find(|mm| leaf(&mm.to_lowercase()) == pl);
             let target = real.cloned().unwrap_or_else(|| new_name(path)).to_lowercase();
-            body.push_str(&format!(
+            let _ = write!(
+                body,
                 "\n{ind}\t<complex>\n{ind}\t\t<field name=\"Name\">{nm}</field>\n{ind}\t\t<field ref=\"{target}/{g}\" name=\"Shader\" />\n{ind}\t</complex>"
-            ));
+            );
         }
         let arr = re(&format!(
             r#"(?s)<array name="SurfaceShaders">\s*<complex>.*?\n{}</array>"#,
