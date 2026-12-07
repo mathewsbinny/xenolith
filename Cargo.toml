@@ -43,6 +43,7 @@ x360-containers = { path = "platform/x360-containers" }
 x360-xma = { path = "platform/x360-xma" }
 x360-xenos-shader = { path = "platform/x360-xenos-shader" }
 x360-xenos-texture = { path = "platform/x360-xenos-texture" }
+xenolith-ledger = { path = "platform/xenolith-ledger" }
 x360-havok = { path = "middleware/havok" }
 x360-granny = { path = "middleware/granny" }
 frostbite-core = { path = "engines/frostbite-core" }

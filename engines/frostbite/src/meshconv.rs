@@ -716,7 +716,8 @@ pub fn relayout(b: &[u8], old: &[&[u8]], new: &[&[u8]]) -> Res<Vec<u8>> {
 }
 
 /// `pair_by_kind(ec, ep, leftovers=True)`: the console element for each PC element (the k-th of a kind the k-th).
-fn pair_by_kind(ec: &[Element], ep: &[Element]) -> Option<Vec<usize>> {
+#[must_use]
+pub fn pair_by_kind(ec: &[Element], ep: &[Element]) -> Option<Vec<usize>> {
     let mut pools: Vec<((u8, u8, u8), std::collections::VecDeque<usize>)> = Vec::new();
     for (i, &(f, u, _, s)) in ec.iter().enumerate() {
         let k = (pc_format(f), u, s);
@@ -772,6 +773,11 @@ fn emit(
     let start = vb.len();
     let ps: Vec<crate::mesh::Pair> = pairs
         .iter()
+        // only vertex stream 0 is in a MeshData file (round BF43-FRESH, DICE's data): no `standard` layout of
+        // BFBC2's Xbox shader databases (7,021), BF1943's (1,630) or BFBC2's PC part layouts (26,846) has an element
+        // in another stream; those are the instancing variants' per-instance rows (usage 8/9/10 in stream 1, one in
+        // stream 2) the engine binds at draw time. Written into the vertex at their stream-1 offsets they would
+        // overwrite stream 0's position and normal, so they are left out (the suite's copy writes them).
         .filter(|(c, _)| c.3 == 0)
         .map(|(c, p)| crate::mesh::Pair {
             fc: c.0,

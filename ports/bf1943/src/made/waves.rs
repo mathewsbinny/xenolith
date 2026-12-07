@@ -16,7 +16,9 @@
 //! The pause menu: `ww2_common`'s level bundle carries Vietnam's pause-menu music (`NAM_InGame_Menu_01`, a
 //! `SoundTemplate` on `NAM_Ambient_Menu_Abstract_Wave`); its WW2 copy plays BF1943's menu music (BF1943 has no pause
 //! track of its own): the one wave reference re-pointed, imported as DbxEdit's `import --like` does. Vietnam-derived:
-//! behind [`super::MadeOptions::vietnam_donor`].
+//! behind [`super::MadeOptions::vietnam_donor`]. Without it (BF1943 Vanilla) the pause menu is silent, as BF1943's
+//! (its in-match bundles hold no music wave): `NAM_SoundStates`' `Menu` state gets DICE's null `BypassSound`
+//! ([`silent_menu_state`]).
 
 use std::path::Path;
 
@@ -209,6 +211,39 @@ pub fn pause_menu(stock_pause: &[u8], menu_wave_ref: &str) -> Result<Vec<u8>, St
     Ok(bin)
 }
 
+/// Vietnam's sound states (stock `nam_common` level bundle; `ww2_common`'s copy as it is in the BF1943+ set).
+pub const SOUND_STATES: &str = "Sound/NAM_SoundStates.dbx";
+
+/// The sound states with the `Menu` state's `BypassSound` null (DICE's `Default` state has it so): the in-match
+/// pause menu plays no music, as BF1943's pause menu.
+///
+/// # Errors
+/// Not exactly one `Menu` state naming the pause music, an import that guesses.
+pub fn silent_menu_state(stock_states: &[u8]) -> Result<Vec<u8>, String> {
+    let x = dbx::to_xml(stock_states).map_err(|e| e.to_string())?;
+    let pat = format!("ref=\"{}/", PAUSE.trim_end_matches(".dbx").to_ascii_lowercase());
+    let hits: Vec<usize> = x.match_indices(&pat).map(|(i, _)| i).collect();
+    let [at] = hits.as_slice() else {
+        return Err(format!("{} pause-music references (expected one)", hits.len()));
+    };
+    let tail = x.get(*at..).ok_or("reference")?;
+    let len = tail
+        .get(5..)
+        .and_then(|r| r.find('"'))
+        .ok_or("unterminated reference")?
+        + 6;
+    if !tail.get(len..).is_some_and(|r| r.starts_with(" name=\"BypassSound\"")) {
+        return Err("the pause music is not a BypassSound".into());
+    }
+    let mut y = x.clone();
+    y.replace_range(*at..*at + len, "ref=\"null\"");
+    let (bin, r) = dbxedit::reimport(&y, stock_states).map_err(|e| e.to_string())?;
+    if !r.guesses.is_empty() {
+        return Err(format!("types guessed: {:?}", r.guesses));
+    }
+    Ok(bin)
+}
+
 /// Makes the music waves.
 ///
 /// # Errors
@@ -267,6 +302,13 @@ pub fn produce(
         let pause = read_entry(&nam, PAUSE)?;
         let d = pause_menu(&pause, &r).map_err(|e| pipe(format!("{PAUSE}: {e}")))?;
         rep.made.push(Made::new("menu-music", PAUSE, d));
+    } else {
+        // BF1943 Vanilla: the pause menu silent, as BF1943's is (no music wave in its in-match bundles; the user's
+        // ruling 2026-12-06): Vietnam's Menu sound state plays no bypass sound, as DICE's Default state
+        let nam = stock(src, "levels/nam_common/level-00.fbrb");
+        let states = read_entry(&nam, SOUND_STATES)?;
+        let d = silent_menu_state(&states).map_err(|e| pipe(format!("{SOUND_STATES}: {e}")))?;
+        rep.made.push(Made::new("menu-music", SOUND_STATES, d));
     }
     log(&format!("  waves: {} entries made", rep.made.len() - n0));
     Ok(())
