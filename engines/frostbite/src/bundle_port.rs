@@ -154,6 +154,26 @@ pub struct BundlePortReport {
     pub by_kind: BTreeMap<String, usize>,
     /// Non-fatal `(entry_path, reason)` warnings for skipped entries.
     pub warnings: Vec<(String, String)>,
+    /// Entries left out of the PC bundle because BFBC2 PC's own copy must serve ([`PC_OWNED_PARTITIONS`]).
+    pub dropped: Vec<String>,
+}
+
+/// Console partitions a ported bundle never carries: BFBC2 PC ships the same partition (the same partition and
+/// instance GUIDs) in `mp_common`, and a level stacks its own bundles over `mp_common`, so a ported copy would replace
+/// DICE's PC data for every seat in that level.
+///
+/// - `Objects/Soldiers/Common/DefaultHaloAimer.dbx` (partition `1F8A5AB4-5677-446C-A995-88588A409DBF`, FIX-01): the
+///   console games' copy is the pad aimer (BF1943 2 instances, yaw / pitch 4 / 1.5; BFBC1 4.5 / 1.5) where BFBC2
+///   PC's has 7 instances (yaw 50 / 105, pitch 50 / 60). Over `mp_common` it would set the mouse turn rate to the
+///   pad's and leave 5 of DICE's 7 aimer instances unresolved. The pad's tuning is applied at run time from the
+///   player's own console data instead (bfo `extract-console-aimer`, the host's pad aimer).
+pub const PC_OWNED_PARTITIONS: &[&str] = &["objects/soldiers/common/defaulthaloaimer.dbx"];
+
+/// Whether `name` (a bundle entry name) is one of [`PC_OWNED_PARTITIONS`] (any case, either slash).
+#[must_use]
+pub fn is_pc_owned_partition(name: &str) -> bool {
+    let n = name.replace('\\', "/").to_ascii_lowercase();
+    PC_OWNED_PARTITIONS.contains(&n.as_str())
 }
 
 enum EntryStatus {
@@ -544,6 +564,10 @@ pub fn port_archive(arc: &Bundle, opts: &PortOptions<'_>) -> (Bundle, BundlePort
     };
     let mut entries = Vec::with_capacity(results.len());
     for (entry, status) in results {
+        if is_pc_owned_partition(&entry.name) {
+            report.dropped.push(entry.name);
+            continue;
+        }
         match status {
             EntryStatus::Converted(kind) => {
                 report.converted += 1;
@@ -1149,6 +1173,57 @@ mod tests {
         assert_eq!(f32::from_bits(u32_at(n3 + 0x40)), 10.0);
         assert_eq!(f32::from_bits(u32_at(n3 + 0x44)), 20.0);
         assert_eq!((u16_at(n3 + 0x48), u32_at(n3 + 0x4C)), (7, 1));
+    }
+
+    /// FIX-01: a console bundle's `DefaultHaloAimer` (DICE's partition GUID, the pad's values) is left out of the PC
+    /// bundle so `mp_common`'s serves; the game's other aimers (BF1943's beach and knife copies) are kept.
+    #[test]
+    fn console_default_halo_aimer_is_never_emitted() {
+        let mut f = DbxFile::default();
+        let part = Element::container(
+            &mut f,
+            "partition",
+            &[("guid", "1F8A5AB4-5677-446C-A995-88588A409DBF")],
+            Vec::new(),
+        );
+        f.roots.push(part);
+        let aimer = dbx::write(&f).unwrap_or_default();
+        let arc = Bundle::new(vec![
+            BundleEntry::new(
+                "Objects/soldiers/common/defaulthaloaimer.dbx",
+                "<non-resource>",
+                aimer.clone(),
+            ),
+            BundleEntry::new(
+                "Objects/soldiers/common/beach/defaulthaloaimer.dbx",
+                "<non-resource>",
+                aimer.clone(),
+            ),
+            BundleEntry::new(
+                "Objects/soldiers/common/defaultknifehaloaimer.dbx",
+                "<non-resource>",
+                aimer,
+            ),
+        ]);
+        for game in [GameProfile::Bf1943, GameProfile::Bfbc1, GameProfile::Bfbc2] {
+            let (out, report) = port_archive(&arc, &PortOptions::for_game(game, SourcePlatform::Xbox360));
+            assert_eq!(
+                report.dropped,
+                ["Objects/soldiers/common/defaulthaloaimer.dbx"],
+                "{game:?}"
+            );
+            let names: Vec<&str> = out.entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "Objects/soldiers/common/beach/defaulthaloaimer.dbx",
+                    "Objects/soldiers/common/defaultknifehaloaimer.dbx"
+                ],
+                "{game:?}"
+            );
+        }
+        assert!(is_pc_owned_partition("Objects\\Soldiers\\Common\\DefaultHaloAimer.dbx"));
+        assert!(!is_pc_owned_partition("Objects/Soldiers/Common/DefaultHaloAimer.res"));
     }
 
     #[test]

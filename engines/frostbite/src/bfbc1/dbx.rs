@@ -175,13 +175,15 @@ impl DbxSchemaRules {
             ("GameSharedResources.VehicleEntityData".into(), "UpsideDownAngel".into()),
             "UpsideDownAngle".into(),
         );
-        field_renames.insert(
-            (
-                "GameSharedResources.PlayerEntryComponentData".into(),
-                "InputActionMaps".into(),
-            ),
-            "InputConceptDefinition".into(),
-        );
+        // The field is `PlayerEntryComponentData`'s, so its subclasses carry it too (BC1-PORT-04: BFBC1's firing
+        // passenger seats are `SoldierEntryComponentData`, its laser-guided bomb / cruise missile / artillery shell
+        // seats `RemoteEntryComponentData`; DICE's BFBC2 instances of both name `InputConceptDefinition`).
+        for ty in ENTRY_COMPONENT_TYPES {
+            field_renames.insert(
+                ((*ty).into(), "InputActionMaps".into()),
+                "InputConceptDefinition".into(),
+            );
+        }
 
         let mut wrap_as_array = BTreeMap::new();
         wrap_as_array.insert("Mesh1p".into(), "Meshes1p".into());
@@ -1319,20 +1321,89 @@ fn push_ref_item(f: &mut EditDbx, arr: NodeId, guid: &str) {
     }
 }
 
-/// Injects Frostbite 1.5's required `InputMapping` (`GameSharedResources.InputActionMappingsData`)
-/// reference onto BFBC1 `PlayerEntryComponentData` instances that lack it.
-///
-/// In Frostbite 1.0 (BFBC1), `PlayerEntryComponentData` only had `InputActionMaps` (renamed to
-/// `InputConceptDefinition`). Frostbite 1.5 added `InputMapping` at offset `+0xC0`; leaving it
-/// NULL crashes `0x0062EDEF` (`0x007E5FE4 -> 0x0062ED80`) and breaks vehicle/soldier input.
-/// All four target `InputActionMappingsData` partitions exist with identical GUIDs in both
-/// `sp_common` and `mp_common`.
-fn upgrade_player_entry_input_mapping(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
-    const SOLDIER_MAP: &str = "input/inputmappings/bfbc2soldierinputmapping/ea5c6c02-95a6-44d3-9c9c-3338661d2075";
-    const VEHICLE_MAP: &str = "input/inputmappings/bfbc2vehicleinputmapping/b37cb2d9-4357-48b6-a31f-9eeff349ea62";
-    const AIR_MAP: &str = "input/inputmappings/bfbc2airinputmapping/a67cdf7a-94e4-435d-b072-85a622ddb7ed";
-    const GUNNER_MAP: &str = "input/inputmappings/bfbc2gunnerinputmapping/330b0df6-c990-44a2-8a91-61ee6aff294c";
+/// The entry component classes that carry `PlayerEntryComponentData`'s input fields (BFBC1 and BFBC2 alike).
+pub const ENTRY_COMPONENT_TYPES: &[&str] = &[
+    "GameSharedResources.PlayerEntryComponentData",
+    "GameSharedResources.SoldierEntryComponentData",
+    "GameSharedResources.RemoteEntryComponentData",
+];
 
+/// BFBC2 PC's concept partitions (`InputConceptDefinition` targets), as DICE's seats name them.
+pub const SOLDIER_CONCEPTS: &str = "input/bfbc2soldierinputconcepts/5780a065-4637-4fe3-9466-f8e589382cb9";
+/// BFBC2 PC's vehicle concept partition.
+pub const VEHICLE_CONCEPTS: &str = "input/bfbc2vehicleinputconcepts/9c6433f0-a3ac-4c41-b29c-90f890ae5e05";
+/// BFBC2 PC's air concept partition.
+pub const AIR_CONCEPTS: &str = "input/bfbc2airinputconcepts/b1785db2-a92e-4586-a3ba-990960197678";
+/// BFBC2 PC's soldier mapping (`InputMapping` target).
+pub const SOLDIER_MAP: &str = "input/inputmappings/bfbc2soldierinputmapping/ea5c6c02-95a6-44d3-9c9c-3338661d2075";
+/// BFBC2 PC's land vehicle driver mapping.
+pub const VEHICLE_MAP: &str = "input/inputmappings/bfbc2vehicleinputmapping/b37cb2d9-4357-48b6-a31f-9eeff349ea62";
+/// BFBC2 PC's helicopter pilot mapping.
+pub const AIR_MAP: &str = "input/inputmappings/bfbc2airinputmapping/a67cdf7a-94e4-435d-b072-85a622ddb7ed";
+/// BFBC2 PC's gunner / stationary weapon mapping.
+pub const GUNNER_MAP: &str = "input/inputmappings/bfbc2gunnerinputmapping/330b0df6-c990-44a2-8a91-61ee6aff294c";
+/// BFBC2 PC's UAV mapping: DICE's only remote-controlled seat (`Objects/Vehicles/Air/UAV/UAV`'s
+/// `RemoteEntryComponentData`, `BFBC2AirInputConcepts` + this). It is in `mp_common` only; DICE's SP level that has a
+/// UAV (`sp_005`) carries its own copy of the partition, because `sp_common` lacks it.
+pub const UAV_MAP: &str = "input/inputmappings/bfbc2uavinputmapping/6b83c4bc-ab3f-4219-ad58-986b84dbcdd4";
+
+/// The BFBC2 PC concept partition and mapping for a seat whose input reference names one of BFBC1's console input
+/// partitions (`objects/vehicles/common/input/<name>input/<guid>`, `objects/weapons/common/input/...`,
+/// `objects/soldiers/common/defaultsoldierinput/<guid>`), as DICE's BFBC2 seats of the same kind name them
+/// (BC1-PORT-04, INPUT-INV G3):
+/// - soldiers (`defaultsoldierinput`) and firing passengers (`soldiervehicleinput`): Soldier + Soldier (DICE's
+///   `SoldierEntryComponentData` seats in the Humvee, Cobra, Vodnik, quad bike);
+/// - helicopters (`helivehicleinput`, and any jet / plane): Air + Air;
+/// - gunners and artillery (`gunnervehicleinput`, `artilleryvehicleinput`, turrets, stationary weapons): Vehicle +
+///   Gunner (DICE's gunner seats and stationary KORD / XM312 / TOW2);
+/// - steered projectiles (`laserguidedbombinput`, `cruisemissileinput`, `artilleryshellinput`): Air + UAV, the
+///   pair of DICE's only remote-controlled seat, the UAV;
+/// - every other console partition (cars, tanks, boats): Vehicle + Vehicle.
+///
+/// Those console partitions are console data (Xbox action names, no `ConceptIdentifier`), and the game applies a user
+/// input map only to the partition it was saved for (0x59F5E0, from the seat set-up 0x5AEA90 / 0x7E5CE0), so a seat
+/// left on one has no keyboard, mouse or pad binding. `None` for a reference that is not a BFBC1 console partition.
+#[must_use]
+pub fn bfbc1_seat_input(concept_ref: &str) -> Option<(&'static str, &'static str)> {
+    let l = concept_ref.to_ascii_lowercase();
+    if !l.starts_with("objects/") || !(l.contains("/input/") || l.contains("/defaultsoldierinput")) {
+        return None;
+    }
+    // the partition's own name: the path segment before the instance GUID, when there is one
+    let mut parts = l.rsplit('/');
+    let last = parts.next().unwrap_or_default();
+    let name = if last.len() == 36 && last.bytes().filter(|b| *b == b'-').count() == 4 {
+        parts.next().unwrap_or_default()
+    } else {
+        last
+    };
+    let has = |keys: &[&str]| keys.iter().any(|k| name.contains(k));
+    Some(if has(&["soldier"]) {
+        (SOLDIER_CONCEPTS, SOLDIER_MAP)
+    } else if has(&["bomb", "missile", "shell"]) {
+        (AIR_CONCEPTS, UAV_MAP)
+    } else if has(&["heli", "jet", "plane"]) {
+        (AIR_CONCEPTS, AIR_MAP)
+    } else if has(&["gunner", "artillery", "turret", "stationary"]) {
+        (VEHICLE_CONCEPTS, GUNNER_MAP)
+    } else {
+        (VEHICLE_CONCEPTS, VEHICLE_MAP)
+    })
+}
+
+/// Points every BFBC1 seat at BFBC2 PC's input data (BC1-PORT-04) and injects Frostbite 1.5's required
+/// `InputMapping` (`GameSharedResources.InputActionMappingsData`) reference where it is missing.
+///
+/// In Frostbite 1.0 (BFBC1), `PlayerEntryComponentData` (and its subclasses `SoldierEntryComponentData` and
+/// `RemoteEntryComponentData`) only had `InputActionMaps` (renamed to `InputConceptDefinition`), naming a console input
+/// partition. A seat on a BFBC1 console partition is repointed at BFBC2's PC concept partition and given its mapping
+/// ([`bfbc1_seat_input`]), the mapping written right after the concept as DICE's seats have it. Frostbite 1.5 added
+/// `InputMapping` at offset `+0xC0`; leaving it NULL crashes `0x0062EDEF` (`0x007E5FE4 -> 0x0062ED80`). Any other seat
+/// lacking a mapping gets one by its concept's name as before. The soldier, vehicle, air and gunner mappings exist with
+/// identical GUIDs in both `sp_common` and `mp_common`; the UAV mapping only in `mp_common` ([`UAV_MAP`]).
+///
+/// Idempotent: a seat already on a BFBC2 partition with a mapping is left as it is.
+fn upgrade_player_entry_input_mapping(f: &mut EditDbx, report: &mut DbxUpgradeReport) {
     for root in f.roots().to_vec() {
         for inst in kids(f, root) {
             if f.tag(inst) != b"instance" {
@@ -1341,34 +1412,56 @@ fn upgrade_player_entry_input_mapping(f: &mut EditDbx, report: &mut DbxUpgradeRe
             let Some(ty) = attr(f, inst, "type") else {
                 continue;
             };
-            if !matches!(
-                ty.as_str(),
-                "GameSharedResources.PlayerEntryComponentData" | "PlayerEntryComponentData"
-            ) {
-                continue;
-            }
-            let existing = child(f, inst, "InputMapping");
-            if let Some(ex) = existing
-                && f.kind(ex) == dbx::TEXT
+            let short = ty.strip_prefix("GameSharedResources.").unwrap_or(&ty);
+            if !ENTRY_COMPONENT_TYPES
+                .iter()
+                .any(|t| t.strip_prefix("GameSharedResources.") == Some(short))
             {
                 continue;
             }
-            let concept_ref = child(f, inst, "InputConceptDefinition")
+            let concept = child(f, inst, "InputConceptDefinition");
+            let concept_ref = concept
                 .and_then(|c| attr(f, c, "ref"))
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            let mapping_ref = if concept_ref.contains("soldier") {
-                SOLDIER_MAP
-            } else if concept_ref.contains("heli") || concept_ref.contains("air") {
-                AIR_MAP
-            } else if concept_ref.contains("gunner")
-                || concept_ref.contains("turret")
-                || concept_ref.contains("stationary")
-            {
-                GUNNER_MAP
+            let console = bfbc1_seat_input(&concept_ref);
+            if let (Some(c), Some((pc_concept, _))) = (concept, console) {
+                set_attr(f, c, "ref", pc_concept);
+                report.refs_updated += 1;
+            }
+            let existing = child(f, inst, "InputMapping");
+            let mapping_ref = if let Some((_, m)) = console {
+                m
             } else {
-                VEHICLE_MAP
+                if let Some(ex) = existing
+                    && f.kind(ex) == dbx::TEXT
+                {
+                    continue;
+                }
+                if concept_ref.contains("soldier") {
+                    SOLDIER_MAP
+                } else if concept_ref.contains("heli") || concept_ref.contains("air") {
+                    AIR_MAP
+                } else if concept_ref.contains("gunner")
+                    || concept_ref.contains("turret")
+                    || concept_ref.contains("stationary")
+                {
+                    GUNNER_MAP
+                } else {
+                    VEHICLE_MAP
+                }
             };
+            if let Some(ex) = existing
+                && f.kind(ex) == dbx::TEXT
+            {
+                // a console seat that already had a mapping: the seat's own kind decides it
+                if attr(f, ex, "ref").is_some_and(|r| r.eq_ignore_ascii_case(mapping_ref)) {
+                    continue;
+                }
+                set_attr(f, ex, "ref", mapping_ref);
+                report.refs_updated += 1;
+                continue;
+            }
             let node = f.new_node(
                 b"field",
                 dbx::TEXT,
@@ -1376,14 +1469,16 @@ fn upgrade_player_entry_input_mapping(f: &mut EditDbx, report: &mut DbxUpgradeRe
                 b"",
                 Vec::new(),
             );
-            if let Some(ex) = existing {
-                if let Ok(list) = f.children_mut(inst)
+            if let Ok(list) = f.children_mut(inst) {
+                if let Some(ex) = existing
                     && let Some(slot) = list.iter_mut().find(|id| **id == ex)
                 {
                     *slot = node;
+                } else if let Some(at) = concept.and_then(|c| list.iter().position(|id| *id == c)) {
+                    list.insert(at + 1, node);
+                } else {
+                    list.push(node);
                 }
-            } else if let Ok(list) = f.children_mut(inst) {
-                list.push(node);
             }
             report.fields_injected += 1;
         }
