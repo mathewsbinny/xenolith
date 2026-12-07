@@ -44,7 +44,7 @@ use x360_frostbite::skinmesh::{self, SkinnedLod};
 use x360_frostbite::texcheck;
 use x360_frostbite::texwrite;
 
-use super::anims::{self, M3, Read, Skeleton, V3, dbxedit_run, reference_with, xml};
+use super::anims::{self, M3, Read, Skeleton, V3, dbxedit_run, mm, mv, quat_matrix, reference_with, xml};
 use super::attachments::{blueprint, ng};
 use super::geo::{self, Geo};
 use super::iron::TYPE38_IRON_TREE;
@@ -122,42 +122,6 @@ fn mean0(rows: &[V3]) -> V3 {
     let n = rows.len() as f64;
     let s = rows.iter().fold([0.0; 3], |s, r| add3(s, *r));
     [s[0] / n, s[1] / n, s[2] / n]
-}
-
-/// `a @ b` of 3 x 3 matrices as OpenBLAS `dgemm` computes it: `fma(a2, b2, fma(a1, b1, a0 * b0))`.
-fn mm(a: &M3, b: &M3) -> M3 {
-    std::array::from_fn(|i| {
-        std::array::from_fn(|j| a[i][2].mul_add(b[2][j], a[i][1].mul_add(b[1][j], a[i][0] * b[0][j])))
-    })
-}
-
-/// `a @ v` as OpenBLAS `dgemv` computes it: `fma(a2, v2, fma(a0, v0, a1 * v1))`.
-fn mv(a: &M3, v: &V3) -> V3 {
-    std::array::from_fn(|i| a[i][2].mul_add(v[2], a[i][0].mul_add(v[0], a[i][1] * v[1])))
-}
-
-/// `winchester1897._quat(q)`: the unit quaternion's rotation matrix (its length `np.linalg.norm`: `ddot`).
-fn quat_matrix(q: &[f64]) -> M3 {
-    let n = ddot(q, q).sqrt();
-    let g = |i: usize| q.get(i).copied().unwrap_or(0.0) / n;
-    let (x, y, z, w) = (g(0), g(1), g(2), g(3));
-    [
-        [
-            1.0 - 2.0 * (y * y + z * z),
-            2.0 * (x * y - z * w),
-            2.0 * (x * z + y * w),
-        ],
-        [
-            2.0 * (x * y + z * w),
-            1.0 - 2.0 * (x * x + z * z),
-            2.0 * (y * z - x * w),
-        ],
-        [
-            2.0 * (x * z - y * w),
-            2.0 * (y * z + x * w),
-            1.0 - 2.0 * (x * x + y * y),
-        ],
-    ]
 }
 
 fn eye() -> M3 {

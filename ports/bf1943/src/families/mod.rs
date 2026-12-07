@@ -29,6 +29,7 @@ pub mod attachments;
 pub mod fx;
 pub mod geo;
 pub mod glb;
+pub mod grime;
 pub mod iron;
 pub mod melee;
 pub mod objects;

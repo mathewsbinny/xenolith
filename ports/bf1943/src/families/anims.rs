@@ -16,6 +16,7 @@ use x360_frostbite::dbx;
 use x360_frostbite::dbxedit::{self, editor};
 use x360_frostbite::granny::edit::{self as gedit, Curve, Key, Spec, Track};
 use x360_frostbite::granny::format::{Granny, Object, Scalar, Value};
+use x360_frostbite::shapes::ddot;
 
 use super::{Ctx, Out, fail, ww2_guid};
 use crate::Bf1943Error;
@@ -948,33 +949,36 @@ pub fn quat_matrix(q: &[f64]) -> M3 {
     ]
 }
 
-/// `np.linalg.norm(q)` of a short vector: `sqrt(dot(q, q))`.
+/// `np.linalg.norm(q)` of a short vector: `sqrt(dot(q, q))`, the dot as `OpenBLAS` `ddot` (an FMA chain from
+/// `q0 * q0`).
 #[must_use]
 pub fn py_dot_norm(q: &[f64]) -> f64 {
-    q.iter().fold(0.0, |s, x| s + x * x).sqrt()
+    ddot(q, q).sqrt()
 }
 
+/// `a @ b` of 3 x 3 matrices as `OpenBLAS` `dgemm` computes it on the oracle machine (`NumPy` 2.5, `OpenBLAS` 0.3.34),
+/// either operand transposed or not: `fma(a2, b2, fma(a1, b1, a0 * b0))`.
 #[allow(clippy::indexing_slicing, reason = "fixed 3x3 arrays, indices below 3")]
-/// `a @ b`.
 #[must_use]
 pub fn mm(a: &M3, b: &M3) -> M3 {
-    let mut r = [[0.0; 3]; 3];
-    for (i, row) in r.iter_mut().enumerate() {
-        for (j, v) in row.iter_mut().enumerate() {
-            *v = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
-        }
-    }
-    r
+    std::array::from_fn(|i| {
+        std::array::from_fn(|j| a[i][2].mul_add(b[2][j], a[i][1].mul_add(b[1][j], a[i][0] * b[0][j])))
+    })
 }
 
-/// `a @ v`.
+/// `a @ v` as `OpenBLAS` `dgemv` computes it (`a` row-major, not transposed): `fma(a2, v2, fma(a0, v0, a1 * v1))`.
+#[allow(clippy::indexing_slicing, reason = "fixed 3x3 arrays, indices below 3")]
 #[must_use]
 pub fn mv(a: &M3, v: &V3) -> V3 {
-    [
-        a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
-        a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
-        a[2][0] * v[0] + a[2][1] * v[1] + a[2][2] * v[2],
-    ]
+    std::array::from_fn(|i| a[i][2].mul_add(v[2], a[i][0].mul_add(v[0], a[i][1] * v[1])))
+}
+
+/// `a.T @ v` as `OpenBLAS` `dgemv` computes it for a transposed matrix: `fma(a2, v2, fma(a1, v1, a0 * v0))` down
+/// each column of `a`.
+#[allow(clippy::indexing_slicing, reason = "fixed 3x3 arrays, indices below 3")]
+#[must_use]
+pub fn tmv(a: &M3, v: &V3) -> V3 {
+    std::array::from_fn(|j| a[2][j].mul_add(v[2], a[1][j].mul_add(v[1], a[0][j] * v[0])))
 }
 
 /// `a.T`.
@@ -1150,7 +1154,7 @@ fn hands(sk: &Skeleton, data: &[u8]) -> Result<[(M3, V3); 2], Bf1943Error> {
     let grt = tr(&gr);
     let one = |h: &str| -> Result<(M3, V3), Bf1943Error> {
         let (r, t) = get(h)?;
-        Ok((mm(&grt, &r), mv(&grt, &[t[0] - gt[0], t[1] - gt[1], t[2] - gt[2]])))
+        Ok((mm(&grt, &r), tmv(&gr, &[t[0] - gt[0], t[1] - gt[1], t[2] - gt[2]])))
     };
     Ok([one("LeftHand")?, one("RightHand")?])
 }
@@ -1237,4 +1241,55 @@ pub fn bake_hands_ik(
         n += 1;
     }
     Ok((out, n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: M3 = [[0.1, -0.7, 0.3], [1.3, 0.2, -0.9], [0.05, 0.77, 0.4]];
+    const BM: M3 = [[0.9, 0.11, -0.2], [0.33, -1.4, 0.6], [0.7, 0.25, 1.1]];
+    const V: V3 = [0.31, -0.62, 0.93];
+
+    #[test]
+    fn products_pinned_to_numpy() {
+        // NumPy 2.5.4 / OpenBLAS 0.3.34 on the oracle machine: `a @ b`, `a @ v`, `a.T @ v`
+        let mm_bits: [u64; 9] = [
+            0x3fb1_a9fb_e76c_8b43,
+            0x3ff1_0e56_0418_9374,
+            0xbfbc_28f5_c28f_5c24,
+            0x3fe3_645a_1cac_0833,
+            0xbfd7_2b02_0c49_ba5e,
+            0xbff2_147a_e147_ae15,
+            0x3fe2_87fc_b923_a29d,
+            0xbfef_1eb8_51eb_851f,
+            0x3fec_8b43_9581_0626,
+        ];
+        let got: Vec<u64> = mm(&A, &BM).iter().flatten().map(|v| v.to_bits()).collect();
+        assert_eq!(got, mm_bits);
+        let v_bits: [u64; 3] = [0x3fe7_ced9_1687_2b02, 0xbfe1_db22_d0e5_6042, 0xbfb7_03af_b7e9_0ff5];
+        assert_eq!(mv(&A, &V).map(f64::to_bits), v_bits);
+        let t_bits: [u64; 3] = [0xbfe7_4fdf_3b64_5a1d, 0x3fd8_01a3_6e2e_b1c5, 0x3ff0_5e35_3f7c_ed92];
+        assert_eq!(tmv(&A, &V).map(f64::to_bits), t_bits);
+    }
+
+    #[test]
+    fn quat_matrix_pinned_to_numpy() {
+        // `weapon_preview._quat([0.3, -0.5, 0.7, 0.41])`; `np.linalg.norm` is `ddot`
+        let q = [0.3, -0.5, 0.7, 0.41];
+        assert_eq!(py_dot_norm(&q).to_bits(), 0x3fef_f836_c223_e2ab);
+        let bits: [u64; 9] = [
+            0xbfde_e67a_c13c_d028,
+            0xbfec_0570_020d_493a,
+            0x3f84_84dc_4574_eea0,
+            0x3fd1_91c3_01df_52d1,
+            0xbfc4_c33c_f78f_c2d8,
+            0xbfee_5462_6377_3db0,
+            0x3fea_9c4d_aa13_a59c,
+            0xbfdd_1c7e_e8f1_191d,
+            0x3fd4_65ab_ec67_84ae,
+        ];
+        let got: Vec<u64> = quat_matrix(&q).iter().flatten().map(|v| v.to_bits()).collect();
+        assert_eq!(got, bits);
+    }
 }

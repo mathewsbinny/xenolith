@@ -19,11 +19,12 @@ use std::collections::HashMap;
 
 use x360_frostbite::granny::edit::Key;
 
-use super::anims::{self, M3, Skeleton, V3, edit_with, mm, mv, py_dot_norm, reference_with, tr, xml};
+use super::anims::{self, M3, Skeleton, V3, edit_with, mm, mv, py_dot_norm, reference_with, tmv, tr, xml};
 use super::rifles::{self, BEACH, GARAND_WEAPON};
 use super::scopes::{Ported, RIFLES};
 use super::{Ctx, Out, SOLDIER, fail};
 use crate::Bf1943Error;
+use x360_frostbite::shapes::ddot;
 
 const H: &str = "animations/weapons/handheld";
 /// The Type 38's iron tree (`type38.py`'s iron and bayonet versions): the k98's, its own sight line.
@@ -117,8 +118,9 @@ fn iron_zoom() -> [(String, String); 4] {
     ]
 }
 
+/// `a @ b` of two 3-vectors: `OpenBLAS` `ddot`.
 fn dot(a: &V3, b: &V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    ddot(a, b)
 }
 
 fn col(m: &M3, j: usize) -> V3 {
@@ -239,8 +241,8 @@ pub fn sighted(
     let (hi, ri) = (sk.index("Hips")?, sk.index("grannyRootBone")?);
     let ((rr, rt), (_, th)) = (w[ri], w[hi]);
     let rth = mv(&r, &th);
-    let v = mv(
-        &tr(&rr),
+    let v = tmv(
+        &rr,
         &[rth[0] + t[0] - rt[0], rth[1] + t[1] - rt[1], rth[2] + t[2] - rt[2]],
     );
     let shifted = anims::shift(
@@ -268,10 +270,7 @@ pub fn sighted(
     };
     let (_, front) = sight_points(sight);
     let pw = mv(&a, &[0.0, front[1], front[2]]);
-    let c = mv(
-        &tr(&rc),
-        &[pw[0] + b[0] - tc[0], pw[1] + b[1] - tc[1], pw[2] + b[2] - tc[2]],
-    );
+    let c = tmv(&rc, &[pw[0] + b[0] - tc[0], pw[1] + b[1] - tc[1], pw[2] + b[2] - tc[2]]);
     let cos = ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
     Ok((c[0].hypot(c[1]) * 1000.0, cos.acos().to_degrees()))
 }

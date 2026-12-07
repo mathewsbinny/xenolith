@@ -4,7 +4,8 @@
 //! `weapons` root: the Garand / Type 5 versions, the hand grenades, the WW2-named copies, the finite firings), then
 //! (round BF43-P4H) `type38.py` (the `type38` root: the Type 38 from the CC-BY model in three versions) and `melee.py`
 //! (the `melee` root: the bayonet thrust in the knife's slot, on the bayonet rifles of `weapons`, `scopes` and
-//! `type38`), as made entries of the `weapons` group.
+//! `type38`), as made entries of the `weapons` group. Round BF43-P4I: `grime.py --apply` weathers the `type38` root's
+//! `Type38_D` as the rebuild does (its `.orig` and `.grime.json` beside it).
 //!
 //! They read the stock BFBC2 copy, BF1943's Xbox 360 package and bfo's own WW2 source files (`assets/ww2`,
 //! reassembled or as their parts: the Type 30 bayonet's and the Type 38's models). `scopes` and `weapons` read `bf1943_weapons`' root (`bf1943`): from the
@@ -202,6 +203,8 @@ pub fn produce_weapons(
         let bayonet = asset(assets, families::attachments::TYPE30_GLB)?;
         let mut out = Out::default();
         families::type38::build(&ctx, &|n| p.read(n), &model, &bayonet, &src.bfbc2, &mut out)?;
+        log("P4 type38: the grime pass on Type38_D (grime.py --apply)");
+        families::grime::apply_type38(&|n| ctx.stock(n), &mut out)?;
         type38_root = Some(take(&mut rep, out, "type38", ww2, log)?);
     }
     if let (true, Some(p)) = (want("melee"), ported.as_ref()) {
