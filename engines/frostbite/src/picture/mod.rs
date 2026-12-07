@@ -19,7 +19,11 @@
               kept for review against the Python"
 )]
 
+pub mod icons;
+pub mod polygon;
 pub mod resample;
+pub mod side;
+pub mod weapon;
 
 /// An 8-bit picture: `h` rows of `w` pixels of `ch` channels, row-major (a NumPy `(h, w, ch)` `uint8` array).
 #[derive(Debug, Clone, PartialEq, Eq)]
