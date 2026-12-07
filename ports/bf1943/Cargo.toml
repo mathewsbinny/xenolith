@@ -14,6 +14,7 @@ sha1_smol.workspace = true
 regex.workspace = true
 x360-frostbite-shaders.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

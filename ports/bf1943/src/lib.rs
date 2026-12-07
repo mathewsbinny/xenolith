@@ -6,6 +6,7 @@
 //! single pure-Rust workspace crate in `xenolith/ports/bf1943` backed by `x360-frostbite`,
 //! `x360-frostbite-shaders`, and `xenolith-ledger`.
 
+pub mod families;
 pub mod fire_inputs;
 pub mod leveldesc;
 pub mod loadscreen;
