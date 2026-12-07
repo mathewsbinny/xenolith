@@ -755,6 +755,16 @@ fn sources(
             }
         }
     }
+    // XENOLITH_HLSL_KEEP=<folder>: every translated pair is written there (`vs_<md5>.hlsl` / `ps_<md5>.hlsl`, the
+    // pixel shader named by its vertex shader's md5), for reading a translation that compiles but draws wrong
+    if let Some(dir) = std::env::var_os("XENOLITH_HLSL_KEEP") {
+        let id: String = md5(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let pid: String = md5(p.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        let d = std::path::Path::new(&dir);
+        let sm = if it.vs.sm3 { "sm3" } else { "sm4" };
+        let _ = std::fs::write(d.join(format!("{sm}_vs_{id}.hlsl")), &v);
+        let _ = std::fs::write(d.join(format!("{sm}_ps_{pid}_for_{id}.hlsl")), &p);
+    }
     Ok((v, p))
 }
 
