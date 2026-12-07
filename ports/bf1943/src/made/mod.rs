@@ -28,6 +28,7 @@ pub mod loading;
 pub mod minimap;
 pub mod p4;
 pub mod p4levels;
+pub mod p4soldiers;
 pub mod p4weapons;
 pub mod teamnames;
 pub mod vo;

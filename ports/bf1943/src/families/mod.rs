@@ -37,6 +37,7 @@ pub mod rgl;
 pub mod rgrenades;
 pub mod rifles;
 pub mod scopes;
+pub mod soldiers;
 pub mod tree;
 pub mod type38;
 pub mod vehicles;

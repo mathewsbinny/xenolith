@@ -1063,6 +1063,24 @@ impl Skeleton {
         self.names.get(i).map(String::as_str)
     }
 
+    /// The number of bones.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether the skeleton has no bones.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Bone `i`'s rest transform (`Transform`: position, orientation x, y, z, w) and parent.
+    #[must_use]
+    pub fn rest(&self, i: usize) -> Option<(V3, &[f64], i64)> {
+        self.rest.get(i).map(|(p, o, par)| (*p, o.as_slice(), *par))
+    }
+
     /// Bone `i`'s parent (`ParentIndex`; -1 for none or no such bone).
     #[must_use]
     pub fn parent(&self, i: usize) -> i64 {

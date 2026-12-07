@@ -168,7 +168,10 @@ pub fn check(
 }
 
 /// DbxEdit's `xml` of a partition as Python's text-mode read gives it back (`\r\n` and lone `\r` as `\n`).
-fn dbxedit_xml(data: &[u8], what: &str) -> Result<String, Bf1943Error> {
+///
+/// # Errors
+/// A partition DbxEdit's export refuses.
+pub fn dbxedit_xml(data: &[u8], what: &str) -> Result<String, Bf1943Error> {
     let x = dbxedit::convert(data).map_err(|e| perr(format!("{what}: {}", e.message)))?;
     Ok(x.replace("\r\n", "\n").replace('\r', "\n"))
 }

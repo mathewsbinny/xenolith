@@ -23,7 +23,7 @@ use crate::families::{self, Ctx, Out, Src};
 /// The weapon-part producers, in the rebuild's order (`scopes-meshes` is still taken for `scopes`).
 pub const WEAPON_FAMILIES: &[&str] = &["scopes", "meshes", "weapons", "type38", "melee"];
 
-fn put_root(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), Bf1943Error> {
+pub(super) fn put_root(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), Bf1943Error> {
     if root.exists() {
         std::fs::remove_dir_all(root).map_err(|e| pipe(format!("{}: {e}", root.display())))?;
     }
@@ -98,7 +98,7 @@ fn asset(assets: &Path, rel: &str) -> Result<Vec<u8>, Bf1943Error> {
 }
 
 /// Every file under `dir`, by its path there with forward slashes.
-fn read_root(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, Bf1943Error> {
+pub(super) fn read_root(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>, Bf1943Error> {
     let mut files = BTreeMap::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {

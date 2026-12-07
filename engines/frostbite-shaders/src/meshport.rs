@@ -329,10 +329,18 @@ pub fn rename_meshset(
     if prefixes.is_empty() {
         return Vec::new();
     }
+    rename_meshset_with(s, &|n| rename_name(n, prefixes))
+}
+
+/// [`rename_meshset`] with a function of a name (`meshport.renamer` of a callable).
+pub fn rename_meshset_with(
+    s: &mut x360_frostbite::meshdata::MeshSet,
+    rename: &dyn Fn(&str) -> String,
+) -> Vec<(String, String)> {
     let mut done: Vec<(String, String)> = Vec::new();
     let mut r = |b: &[u8]| -> Vec<u8> {
         let old: String = b.iter().map(|&c| char::from(c)).collect();
-        let new = rename_name(&old, prefixes);
+        let new = rename(&old);
         if new != old {
             done.push((old, new.clone()));
         }
@@ -548,7 +556,31 @@ impl<'a> Porter<'a> {
         donors: &[String],
         rename: &[(String, String)],
     ) -> Result<Ported, PortError> {
+        if rename.is_empty() {
+            return self.port_renamed(name, bare, donors, None);
+        }
+        self.port_renamed(name, bare, donors, Some(&|n: &str| rename_name(n, rename)))
+    }
+
+    /// `Porter.port(name, donors=..., rename=...)` with `rename` a function of a name (`None`: names kept).
+    ///
+    /// # Errors
+    /// The reference's exception where it raises.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::many_single_char_names,
+        reason = "Porter.port, step for step (its names)"
+    )]
+    pub fn port_renamed(
+        &mut self,
+        name: &str,
+        bare: bool,
+        donors: &[String],
+        rename: Option<&dyn Fn(&str) -> String>,
+    ) -> Result<Ported, PortError> {
         use x360_frostbite::meshdata::{self, Kind};
+        let keep = |n: &str| n.to_owned();
+        let rename: &dyn Fn(&str) -> String = rename.unwrap_or(&keep);
         let low = name.to_lowercase();
         let Some((kind, _)) = self.src.entry(&format!("{low}.res")) else {
             return perr("PortError", format!("{name}: no mesh set in the BF1943 source"));
@@ -647,7 +679,7 @@ impl<'a> Porter<'a> {
                 }
             }
         }
-        let mut renamed = rename_meshset(&mut s, rename);
+        let mut renamed = rename_meshset_with(&mut s, rename);
         let mut materials: Vec<String> = s
             .lods
             .iter()
@@ -665,7 +697,7 @@ impl<'a> Porter<'a> {
                 continue;
             };
             if t == "XenonTexture" {
-                let rn = rename_name(&n, rename);
+                let rn = rename(&n);
                 match x360_frostbite::texture::convert(&self.data(&key)?) {
                     Ok(pc) => {
                         match textures.iter_mut().find(|(x, _)| *x == rn) {
@@ -680,7 +712,7 @@ impl<'a> Porter<'a> {
                 }
             } else if t == "GrannyAnimation" && key.ends_with("skeletonpose.res") && !key[folder.len()..].contains('/')
             {
-                let rn = rename_name(&n, rename);
+                let rn = rename(&n);
                 match x360_frostbite::granny::convert::to_pc(&self.data(&key)?, bones.as_ref()) {
                     Ok(pc) => {
                         match poses.iter_mut().find(|(x, _)| *x == rn) {
@@ -695,7 +727,7 @@ impl<'a> Porter<'a> {
                 }
             }
         }
-        let new_name = rename_name(name, rename);
+        let new_name = rename(name);
         out.lod_names = (0..out.lods.len()).map(|i| format!("{new_name}_lod{i}_data")).collect();
         out.meshset_name.clone_from(&new_name);
         if new_name != name {
