@@ -27,6 +27,26 @@ use thiserror::Error;
 use crate::pyrepr::float_repr;
 use crate::xenos::{Alu, Cf, CfKind, CfType, Dest, Fetch, FetchKind, File, Instr, InstrKind, Operand, Shader};
 
+/// [`Interface::pc_emitter_depth`]: the engine-written view-projection rows a console emitter's vertex shader takes
+/// `g_kz` / `g_kw` from.
+const EMITTER_ROWS: [&str; 4] = [
+    "g_parentViewProjTransformLeft",
+    "g_parentViewProjTransformUp",
+    "g_parentViewProjTransformFwd",
+    "g_parentViewProjTransformTrans",
+];
+/// [`Interface::pc_emitter_depth`]: `g_kz` / `g_kw` from [`EMITTER_ROWS`] (clip z = kz * clip w + kw).
+const EMITTER_KZKW: &str =
+    "// SHD-01: the projection's kz / kw (clip z = kz * clip w + kw) from the clip z and w rows of the
+// view-projection the PC engine writes (it writes no g_kz / g_kw: 0x00BBA3A0)
+float4 xprojKz() {
+    float3 w = float3(g_parentViewProjTransformLeft.w, g_parentViewProjTransformUp.w, g_parentViewProjTransformFwd.w);
+    float3 z = float3(g_parentViewProjTransformLeft.z, g_parentViewProjTransformUp.z, g_parentViewProjTransformFwd.z);
+    return (dot(z, w) / max(dot(w, w), 1e-30)).xxxx;
+}
+float4 xprojKw() {
+    return (g_parentViewProjTransformTrans.z - xprojKz().x * g_parentViewProjTransformTrans.w).xxxx;
+}";
 /// `FLT_MAX`.
 pub const FLT_MAX: &str = "3.402823466e+38";
 const SHADOW: &str = "outdoorLightShadowmapTexture";
@@ -214,6 +234,14 @@ pub struct Interface {
     /// lets it sink the `ddx` into the branch, X4014); a fetch whose coordinate is not linear in the interpolators
     /// keeps `tex2D`.
     pub grad_from_base: bool,
+    /// SHD-01 (default on): the console emitters' depth unprojection on the PC's terms. A console emitter
+    /// unprojects with the projection's `g_kz` / `g_kw` (view z = `g_kw / (d - g_kz)`, the vertex shader from the
+    /// particle's own clip z / w, the pixel shader from the resolved depth buffer as `g_kw / ((1 - g_kz) - d)`);
+    /// BFBC2's PC engine never writes either (0x00BBA3A0 registers every other emitter constant, not these) and binds
+    /// `DepthBuffer` as linear view depth. So the vertex shader takes `g_kz` / `g_kw` from the clip z and w rows of
+    /// the view-projection the engine does write (`g_parentViewProjTransform*`: clip z = kz * clip w + kw), and the
+    /// pixel shader reads `g_kz` = `g_kw` = 1 with the depth texel `z` as `-1 / z`, so its own formula gives `z` back.
+    pub pc_emitter_depth: bool,
 }
 
 impl Interface {
@@ -242,6 +270,7 @@ impl Interface {
             absent_inputs: Vec::new(),
             derived_inputs: Vec::new(),
             grad_from_base: false,
+            pc_emitter_depth: true,
         }
     }
 }
@@ -495,6 +524,9 @@ struct Emitter<'a> {
     gst: HashMap<(u32, u8), Grad>,
     gps: Grad,
     grad_used: BTreeSet<(u32, u8)>,
+    /// [`Interface::pc_emitter_depth`] in a pixel shader that names `g_kz` / `g_kw`: its `DepthBuffer` texel `z`
+    /// is read as `-1 / z`.
+    console_depth: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -523,7 +555,37 @@ impl<'a> Emitter<'a> {
             gst: HashMap::new(),
             gps: Grad::uniform(Some("0.0".into())),
             grad_used: BTreeSet::new(),
+            console_depth: false,
         }
+    }
+
+    /// [`Interface::pc_emitter_depth`]: the expression for a console emitter's `g_kz` / `g_kw` (none for any other
+    /// name, or a vertex shader without the engine's view-projection rows to take them from).
+    fn emitter_depth_constant(&mut self, nm: &str) -> Option<String> {
+        if !self.iface.pc_emitter_depth || !matches!(nm, "g_kz" | "g_kw") {
+            return None;
+        }
+        if self.ps {
+            // the depth texel z is read as -1 / z (fetch): kw / ((1 - kz) - d) = 1 / (0 + 1 / z) = z
+            self.console_depth = true;
+            return Some("float4(1.0, 1.0, 1.0, 1.0)".to_owned());
+        }
+        if !EMITTER_ROWS
+            .iter()
+            .all(|r| self.iface.named_vs.values().any(|v| v == r))
+        {
+            return None;
+        }
+        for r in EMITTER_ROWS {
+            let decl = format!("float4 {r};");
+            if !self.named.contains(&decl) {
+                self.named.push(decl);
+            }
+        }
+        if !self.statics.iter().any(|s| s == EMITTER_KZKW) {
+            self.statics.push(EMITTER_KZKW.to_owned());
+        }
+        Some(if nm == "g_kz" { "xprojKz()" } else { "xprojKw()" }.to_owned())
     }
 
     /// Opens an `if` (`line` ends in `{`).
@@ -784,6 +846,10 @@ impl<'a> Emitter<'a> {
                             return Err(terr(format!("engine-named constant '{nm}': not a usable name")));
                         }
                         _ => return Err(TranslateError::Unsupported("an engine-named constant Python must name")),
+                    }
+                    if let Some(e) = self.emitter_depth_constant(nm) {
+                        self.cmap.insert(reg + k, e);
+                        continue;
                     }
                     let decl = format!("float4 {nm};");
                     if !self.named.contains(&decl) {
@@ -1408,6 +1474,11 @@ impl<'a> Emitter<'a> {
             } else {
                 format!("({e}).{fix}")
             };
+        }
+        if self.console_depth && tex == DEPTH_TEXTURE {
+            // Interface::pc_emitter_depth: the PC's linear view depth z as the value the console's unprojection
+            // (with g_kz = g_kw = 1) turns back into z
+            e = format!("(-1.0 / max(({e}), 1e-6))");
         }
         self.w(format!("float4 f{address} = {e};"));
         self.fetch_write(ins, &format!("f{address}"));
