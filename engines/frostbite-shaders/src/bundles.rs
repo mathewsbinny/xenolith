@@ -776,7 +776,7 @@ pub fn bf1943_level_with(
 /// in a dimension or of another aspect. BF1943's Xbox textures are DICE's PC art at half size or less where the two
 /// games share art (those keep DICE's PC copy); a larger or reshaped one is BF1943's own. The Corsair's propeller
 /// binds `Textures/Vehicles/AH60/Ah60Blackhawk_TailRotor`, which BF1943 holds as a 256x256 DXT5 three-blade disc with
-/// its alpha and DICE's mp_common as a 128x128 DXT1 four-blade blur with none, so the translated (alpha-blended) disc
+/// its alpha and DICE's `mp_common` as a 128x128 DXT1 four-blade blur with none, so the translated (alpha-blended) disc
 /// drew DICE's opaque texture: a black square with yellow blades. A name a twin's material binds too keeps DICE's copy
 /// (twins keep DICE's textures, RX-BF43-4 / -7). Returns lower name (no `.res`) -> the converted copy's header.
 #[must_use]
