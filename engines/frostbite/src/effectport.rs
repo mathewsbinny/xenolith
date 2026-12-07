@@ -1335,9 +1335,22 @@ pub fn port_many(
     let bc2 = bc2_partitions(ix);
     let mut files = Files::default();
     let mut report = Report::default();
-    for (n, e) in effects.iter().enumerate() {
-        let plan = plans.get(e.as_str()).cloned();
-        let (f, r) = port(src, ix, e, level, ctx, Some(&shared), plan, schema, &mut seen, &bc2)?;
+    // Each effect's port reads `seen` only as a memo of `types_of`, complete for every planned key by now: the
+    // effects port side by side (each worker on its own copy of the memo) and are merged in their order, so the
+    // files, the report and the first error are the sequential loop's (round BF43-P4F: the material grid's 12-19
+    // minutes a level).
+    let ported: Vec<Res<(Files, Report)>> = effects
+        .par_iter()
+        .map_init(
+            || seen.clone(),
+            |seen, e| {
+                let plan = plans.get(e.as_str()).cloned();
+                port(src, ix, e, level, ctx, Some(&shared), plan, schema, seen, &bc2)
+            },
+        )
+        .collect();
+    for (n, (e, got)) in effects.iter().zip(ported).enumerate() {
+        let (f, r) = got?;
         let k = f.len();
         files.update(f);
         report.records.extend(r.records);
