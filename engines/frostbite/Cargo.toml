@@ -25,6 +25,8 @@ x360-xenos-texture.workspace = true
 x360-havok.workspace = true
 x360-granny.workspace = true
 sha1_smol.workspace = true
+serde_json.workspace = true
+xenolith-ledger.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

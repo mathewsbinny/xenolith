@@ -16,10 +16,11 @@
 //! changed under the pass.
 //!
 //! [`view`]: the tables as the port asks them (`bc2_native.DbxCatalogue`'s copy; the suite's `dbxparity` builds it so).
-//! The suite's own cache file of the pass (`cache`) is not carried over: a caller keeps the pass's result itself.
+//! [`cache`]: the catalogue's own cache file (one file, keyed by the game copy's content).
 
 #![allow(clippy::many_single_char_names)] // the reference's names (d, e, c, p, t), kept to read side by side
 
+pub mod cache;
 pub mod view;
 
 use std::collections::HashMap;

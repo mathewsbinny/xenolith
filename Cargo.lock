@@ -3845,6 +3845,7 @@ dependencies = [
  "proptest",
  "rayon",
  "regex",
+ "serde_json",
  "sha1_smol",
  "thiserror 2.0.21",
  "x360-containers",
@@ -3853,6 +3854,7 @@ dependencies = [
  "x360-xenos-shader",
  "x360-xenos-texture",
  "x360-xma",
+ "xenolith-ledger",
 ]
 
 [[package]]
