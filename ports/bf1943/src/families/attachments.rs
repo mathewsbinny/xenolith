@@ -395,18 +395,7 @@ pub fn projectile(ix: &Index, name: &str, fuze_at: f64) -> R {
         .as_ref()
         .map(|v| v.iter().map(|x| x.map(f64::from)).collect())
         .unwrap_or_default();
-    let cnt = p.len() as f64;
-    let mean: [f64; 3] = std::array::from_fn(|c| p.iter().fold(0.0, |s, v| s + v[c]) / cnt);
-    let c: Vec<[f64; 3]> = p
-        .iter()
-        .map(|v| [v[0] - mean[0], v[1] - mean[1], v[2] - mean[2]])
-        .collect();
-    let mut cov = [0.0f64; 9];
-    for i in 0..3 {
-        for j in 0..3 {
-            cov[i * 3 + j] = c.iter().fold(0.0, |s, v| s + v[i] * v[j]);
-        }
-    }
+    let (c, cov) = centred_cov(&p);
     let mut axis = eigh3::principal_axis(&cov);
     if axis[2] <= 0.0 {
         axis = axis.map(|x| -x);
@@ -1046,4 +1035,126 @@ pub fn build(ctx: &Ctx<'_>, type30_glb: &[u8], out: &mut Out) -> Result<(), Bf19
     }
     out.write("shaders_scope_glass.json", glass_clone_list(&glassed));
     Ok(())
+}
+
+/// `c = p - p.mean(0); c.T @ c`: the centred points and their scatter matrix (row-major) as NumPy computes them (the
+/// mean over axis 0 row by row; the product as OpenBLAS `dsyrk`: FMA chains in blocks of points). Pinned against
+/// NumPy's own bits in the tests and matched on random sets up to 3,000 points (round BF43-P4G).
+#[must_use]
+pub fn centred_cov(p: &[[f64; 3]]) -> (Vec<[f64; 3]>, [f64; 9]) {
+    let cnt = p.len() as f64;
+    let mean: [f64; 3] = std::array::from_fn(|c| p.iter().fold(0.0, |s, v| s + v[c]) / cnt);
+    let c: Vec<[f64; 3]> = p
+        .iter()
+        .map(|v| [v[0] - mean[0], v[1] - mean[1], v[2] - mean[2]])
+        .collect();
+    // OpenBLAS dsyrk (NumPy's `a.T @ a`): the points in blocks along k (GEMM_Q 384; a rest under twice that halved,
+    // the first half the larger), each block's sum an FMA chain from 0, added in order to a zeroed C
+    let mut blocks = Vec::new();
+    let mut ls = 0;
+    while ls < c.len() {
+        let mut ml = c.len() - ls;
+        if ml >= 2 * 384 {
+            ml = 384;
+        } else if ml > 384 {
+            ml = ml.div_ceil(2);
+        }
+        blocks.push(ls..ls + ml);
+        ls += ml;
+    }
+    let mut cov = [0.0f64; 9];
+    for i in 0..3 {
+        for j in 0..3 {
+            // C zeroed (beta 0), then each block's sum added to it: a -0 sum stays +0
+            let mut tot = 0.0f64;
+            for r in &blocks {
+                tot += c[r.clone()].iter().fold(0.0f64, |s, v| v[i].mul_add(v[j], s));
+            }
+            cov[i * 3 + j] = tot;
+        }
+    }
+    (c, cov)
+}
+
+#[cfg(test)]
+mod cov_tests {
+    use super::centred_cov;
+
+    fn bits(v: &[f64]) -> Vec<u64> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// NumPy 2.5.4's `c.T @ c` (`c = a - a.mean(0)`) on edge cases, to the bit.
+    #[test]
+    fn cov_pinned_to_numpy() {
+        let offset = [
+            [1e6 + 0.1, 1e6 + 0.2, 1e6 + 0.3],
+            [1e6 - 0.3, 1e6 + 0.7, 1e6 - 0.1],
+            [1e6 + 0.25, 1e6 - 0.5, 1e6 + 0.125],
+            [1e6, 1e6, 1e6 + 1e-9],
+        ];
+        assert_eq!(
+            bits(&centred_cov(&offset).1),
+            vec![
+                0x3fc4_b851_eb92_e148,
+                0xbfd4_7ae1_47b3_851e,
+                0x3fb6_51eb_8510_7ae2,
+                0xbfd4_7ae1_47b3_851e,
+                0x3fe7_ae14_7ad8_51ec,
+                0xbfba_e147_ae75_1eb8,
+                0x3fb6_51eb_8510_7ae2,
+                0xbfba_e147_ae75_1eb8,
+                0x3fb6_d70a_3cc2_8f5d
+            ]
+        );
+        assert_eq!(bits(&centred_cov(&[[0.5, -0.25, 3.0]]).1), vec![0; 9]);
+        assert_eq!(
+            bits(&centred_cov(&[[1e-200, 2e-200, 0.0], [-1e-200, 0.0, 3e-200]]).1),
+            vec![0; 9]
+        );
+        // past one dsyrk block (384 points): 384, then the rest halved (197, 196)
+        let many: Vec<[f64; 3]> = (0..777)
+            .map(|i: i32| {
+                [
+                    f64::from((i * 37) % 101) * 0.013 - 0.6,
+                    f64::from((i * i) % 53) * 0.021 + 1.0,
+                    f64::from((i * 7) % 29) * -0.05 + 0.3,
+                ]
+            })
+            .collect();
+        assert_eq!(
+            bits(&centred_cov(&many).1),
+            vec![
+                0x405b_ef23_7f38_af2d,
+                0x3ff4_7668_a1bb_72cd,
+                0x3fd6_e136_22e1_c3f4,
+                0x3ff4_7668_a1bb_72cd,
+                0x4056_7c42_748c_eb18,
+                0xc008_1559_5920_7268,
+                0x3fd6_e136_22e1_c3f4,
+                0xc008_1559_5920_7268,
+                0x4061_0466_5fa7_041c
+            ]
+        );
+        let spread: Vec<[f64; 3]> = (0..17)
+            .map(|i| {
+                let f = f64::from(i);
+                [f * 0.1, f64::from((i * i) % 7) * 0.3, -f * 0.7 + 0.05]
+            })
+            .collect();
+        assert_eq!(
+            bits(&centred_cov(&spread).1),
+            vec![
+                0x4010_51eb_851e_b852,
+                0x3fd5_1eb8_51eb_851e,
+                0xc03c_8f5c_28f5_c290,
+                0x3fd5_1eb8_51eb_851e,
+                0x400a_98ff_65cc_3299,
+                0xc002_7ae1_47ae_147b,
+                0xc03c_8f5c_28f5_c290,
+                0xc002_7ae1_47ae_147b,
+                0x4068_fd70_a3d7_0a3c
+            ]
+        );
+    }
 }

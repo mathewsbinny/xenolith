@@ -88,6 +88,27 @@ pub fn duration(pc: &[u8], what: &str) -> Result<f64, Bf1943Error> {
         .map_or_else(|| fail(format!("{what}: no animation duration")), Ok)
 }
 
+/// `[an['Duration'] for an in granny.animations(Granny(pc))]`: every animation's duration.
+///
+/// # Errors
+/// A file that does not read, or an animation without a duration.
+pub fn durations(pc: &[u8], what: &str) -> Result<Vec<f64>, Bf1943Error> {
+    let g = Granny::parse(pc).map_err(|e| gerr(what, e))?;
+    let root = g.root(64).map_err(|e| gerr(what, e))?;
+    let anims = object(&root)
+        .and_then(|o| field(&g, o, b"Animations"))
+        .map_or(&[][..], list);
+    anims
+        .iter()
+        .map(|a| {
+            object(a)
+                .and_then(|a| field(&g, a, b"Duration"))
+                .and_then(number)
+                .map_or_else(|| fail(format!("{what}: an animation without a duration")), Ok)
+        })
+        .collect()
+}
+
 /// `granny.shift(g, bone, rest, by, ramp)` on a PC animation: the bone's position track in every animation moved by
 /// `by`, or so that its last key is at `rest`; the resource with its CRC recomputed (`g.to_bytes()`).
 ///
@@ -156,56 +177,133 @@ pub fn shift(
                 let Some((puts, _)) = gedit::shift_plan(&c, delta, ramp) else {
                     return fail(format!("{what}: {bone}: the shift plan refuses this curve"));
                 };
-                let mut arrays: HashMap<&str, (u32, u64)> = HashMap::new();
-                for p in &puts {
-                    let (sec, base) = cd.at;
-                    let member = g
-                        .member_offset(cd.tref, p.name.as_bytes())
-                        .map_err(|e| gerr(what, e))?
-                        .map_or_else(|| fail(format!("{what}: no member {}", p.name)), Ok)?;
-                    let (sec, off) = match p.element {
-                        None => (sec, base + member),
-                        Some(el) => {
-                            let a = if let Some(a) = arrays.get(p.name) {
-                                *a
-                            } else {
-                                let Some(r) = g.ptr(sec, base + member + 4) else {
-                                    return fail(format!("{what}: {} has no elements", p.name));
-                                };
-                                let a = (r.0, u64::from(r.1));
-                                arrays.insert(p.name, a);
-                                a
-                            };
-                            (a.0, a.1 + el)
-                        }
-                    };
-                    let at = g.section_at.get(sec as usize).copied().unwrap_or(0) + off;
-                    let mut bytes = Vec::new();
-                    #[allow(
-                        clippy::cast_possible_truncation,
-                        clippy::cast_sign_loss,
-                        reason = "struct.pack of the plan's values"
-                    )]
-                    for v in &p.values {
-                        match p.fmt {
-                            "<3f" | "<f" => bytes.extend_from_slice(&(*v as f32).to_le_bytes()),
-                            "<H" => bytes.extend_from_slice(&(*v as u16).to_le_bytes()),
-                            "<B" => bytes.push(*v as u8),
-                            f => return fail(format!("{what}: put format {f}")),
-                        }
-                    }
-                    let at = usize::try_from(at).unwrap_or(usize::MAX);
-                    let Some(w) = out.get_mut(at..at.saturating_add(bytes.len())) else {
-                        return fail(format!("{what}: a put past the end"));
-                    };
-                    w.copy_from_slice(&bytes);
-                }
+                apply_puts(&g, cd, &puts, &mut out, what)?;
             }
         }
     }
     if !found {
         return fail(format!("{what}: no track {bone}"));
     }
+    let crc_from = usize::try_from(g.crc_from).unwrap_or(usize::MAX);
+    gedit::with_crc(&out, g.gr2, crc_from, g.total as usize).map_or_else(|| fail(format!("{what}: the CRC")), Ok)
+}
+
+/// `_apply(g, curve, puts)`: a plan's puts written into `out` (the resource's bytes), each place found as the
+/// reference finds it (`g.field`; `g.array_at` once per array).
+fn apply_puts(
+    g: &Granny<'_>,
+    cd: &Object<'_>,
+    puts: &[gedit::Put],
+    out: &mut [u8],
+    what: &str,
+) -> Result<(), Bf1943Error> {
+    let mut arrays: HashMap<&str, (u32, u64)> = HashMap::new();
+    for p in puts {
+        let (sec, base) = cd.at;
+        let member = g
+            .member_offset(cd.tref, p.name.as_bytes())
+            .map_err(|e| gerr(what, e))?
+            .map_or_else(|| fail(format!("{what}: no member {}", p.name)), Ok)?;
+        let (sec, off) = match p.element {
+            None => (sec, base + member),
+            Some(el) => {
+                let a = if let Some(a) = arrays.get(p.name) {
+                    *a
+                } else {
+                    let Some(r) = g.ptr(sec, base + member + 4) else {
+                        return fail(format!("{what}: {} has no elements", p.name));
+                    };
+                    let a = (r.0, u64::from(r.1));
+                    arrays.insert(p.name, a);
+                    a
+                };
+                (a.0, a.1 + el)
+            }
+        };
+        let at = g.section_at.get(sec as usize).copied().unwrap_or(0) + off;
+        let mut bytes = Vec::new();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "struct.pack of the plan's values"
+        )]
+        for v in &p.values {
+            match p.fmt {
+                "<3f" | "<f" => bytes.extend_from_slice(&(*v as f32).to_le_bytes()),
+                "<H" => bytes.extend_from_slice(&(*v as u16).to_le_bytes()),
+                "<B" => bytes.push(*v as u8),
+                f => return fail(format!("{what}: put format {f}")),
+            }
+        }
+        let at = usize::try_from(at).unwrap_or(usize::MAX);
+        let Some(w) = out.get_mut(at..at.saturating_add(bytes.len())) else {
+            return fail(format!("{what}: a put past the end"));
+        };
+        w.copy_from_slice(&bytes);
+    }
+    Ok(())
+}
+
+/// The first animation's first `bone` track's orientation curve: its keys (`curve_keys`).
+///
+/// # Errors
+/// A resource that does not read, no such track.
+pub fn orientation_keys(data: &[u8], bone: &str, what: &str) -> Result<Vec<Key>, Bf1943Error> {
+    let g = Granny::parse(data).map_err(|e| gerr(what, e))?;
+    let root = g.root(64).map_err(|e| gerr(what, e))?;
+    let Some(t) = first_track(&g, &root, bone) else {
+        return fail(format!("{what}: no track {bone}"));
+    };
+    curve_of(&g, t, b"OrientationCurve", what)
+}
+
+fn first_track<'v, 'a>(g: &Granny<'_>, root: &'v Value<'a>, bone: &str) -> Option<&'v Object<'a>> {
+    let an = object(root)
+        .and_then(|o| field(g, o, b"Animations"))
+        .map(list)
+        .and_then(<[Value<'_>]>::first)
+        .and_then(object)?;
+    field(g, an, b"TrackGroups")
+        .map_or(&[][..], list)
+        .iter()
+        .filter_map(object)
+        .flat_map(|tg| {
+            field(g, tg, b"TransformTracks")
+                .map_or(&[][..], list)
+                .iter()
+                .filter_map(object)
+        })
+        .find(|t| text(g, field(g, t, b"Name")).as_deref() == Some(bone))
+}
+
+/// `granny.set_orientations(g, curve, quats)` on the first animation's first `bone` track's orientation curve (a
+/// quantized one: one quaternion per key, the knots kept), then `g.to_bytes()` (the CRC recomputed).
+///
+/// # Errors
+/// A resource that does not read, no such track, or a curve the plan does not take (the reference raises).
+pub fn set_orientations(data: &[u8], bone: &str, quats: &[[f64; 4]], what: &str) -> Result<Vec<u8>, Bf1943Error> {
+    let g = Granny::parse(data).map_err(|e| gerr(what, e))?;
+    let root = g.root(64).map_err(|e| gerr(what, e))?;
+    let Some(t) = first_track(&g, &root, bone) else {
+        return fail(format!("{what}: no track {bone}"));
+    };
+    let cdv = field(&g, t, b"OrientationCurve")
+        .and_then(object)
+        .and_then(|c| field(&g, c, b"CurveData"));
+    let Some(cd) = cdv.and_then(object) else {
+        return fail(format!("{what}: {bone} has no orientation curve"));
+    };
+    let Some(c) = curve(&g, cdv)? else {
+        return fail(format!("{what}: {bone}: no curve"));
+    };
+    let Some((puts, _)) = gedit::orientation_plan(&c, quats) else {
+        return fail(format!(
+            "{what}: curve format {}: writing orientations is not supported",
+            String::from_utf8_lossy(&c.kind)
+        ));
+    };
+    let mut out = data.to_vec();
+    apply_puts(&g, cd, &puts, &mut out, what)?;
     let crc_from = usize::try_from(g.crc_from).unwrap_or(usize::MAX);
     gedit::with_crc(&out, g.gr2, crc_from, g.total as usize).map_or_else(|| fail(format!("{what}: the CRC")), Ok)
 }
@@ -550,6 +648,20 @@ fn cap1(re: &LazyLock<Option<Regex>>, x: &str, what: &str) -> Result<String, Bf1
 /// # Errors
 /// A partition DbxEdit does not read, a command it refuses, or a replace that finds nothing.
 pub fn dbxedit_run(data: &[u8], commands: &[String], what: &str) -> Result<Vec<u8>, Bf1943Error> {
+    dbxedit_run_with(data, commands, &[], what)
+}
+
+/// DbxEdit's `edit` with `replace=`, `partguid=`, `setfield=` and `copyfield=` (its source by the path the command
+/// names, from `sources`); a command that finds nothing stops the edit (exit code 1).
+///
+/// # Errors
+/// A partition DbxEdit does not read, a command it refuses or that finds nothing.
+pub fn dbxedit_run_with(
+    data: &[u8],
+    commands: &[String],
+    sources: &[(&str, &[u8])],
+    what: &str,
+) -> Result<Vec<u8>, Bf1943Error> {
     let mut f = dbxedit::read(data).map_err(|e| gerr(what, format!("{e:?}")))?;
     for c in commands {
         let c = c.trim();
@@ -563,12 +675,48 @@ pub fn dbxedit_run(data: &[u8], commands: &[String], what: &str) -> Result<Vec<u
             }
         } else if let Some(g) = c.strip_prefix("partguid=") {
             editor::set_partition_guid(&mut f, g).map_err(|e| gerr(what, format!("{e:?}")))?;
+        } else if let Some(rest) = c.strip_prefix("setfield=") {
+            let p: Vec<&str> = rest.splitn(3, '|').collect();
+            let [guid, field, value] = p.as_slice() else {
+                return fail(format!("{what}: {c}: IndexOutOfRangeException"));
+            };
+            if !editor::set_field(&mut f, guid, field, value).map_err(|e| gerr(what, format!("{e:?}")))? {
+                return fail(format!("{what}: setfield: no settable field {field} in {guid}"));
+            }
+        } else if let Some(rest) = c.strip_prefix("set=") {
+            let mut p = rest.split('|');
+            let (Some(name), Some(text)) = (p.next(), p.next()) else {
+                return fail(format!("{what}: {c}: IndexOutOfRangeException"));
+            };
+            let v = match text {
+                "true" => 1,
+                "false" => 0,
+                _ => text.parse::<u8>().map_err(|_| gerr(what, format!("{c}: not a byte")))?,
+            };
+            if editor::set_byte(&mut f, name, v).map_err(|e| gerr(what, format!("{e:?}")))? == 0 {
+                return fail(format!("{what}: no bool/byte field {name}"));
+            }
+        } else if let Some(rest) = c.strip_prefix("copyfield=") {
+            let p: Vec<&str> = rest.split('|').collect();
+            let [path, sg, field, guid, ..] = p.as_slice() else {
+                return fail(format!("{what}: {c}: IndexOutOfRangeException"));
+            };
+            let Some((_, src)) = sources.iter().find(|(n, _)| n == path) else {
+                return fail(format!("{what}: copyfield: no source {path}"));
+            };
+            let src = dbxedit::read(src).map_err(|e| gerr(path, format!("{e:?}")))?;
+            if !editor::copy_field(&mut f, &src, sg, field, guid).map_err(|e| gerr(what, format!("{e:?}")))? {
+                return fail(format!("{what}: copyfield {field}: NOT FOUND"));
+            }
         } else {
             return fail(format!("{what}: unknown command {c}"));
         }
     }
     dbxedit::serialize(&f).map_err(|e| gerr(what, format!("{e:?}")))
 }
+
+/// A partition reader: the game copy (`ix.read`), or `scopes.Ported` over it.
+pub type Read<'r> = dyn Fn(&str) -> Result<Vec<u8>, Bf1943Error> + 'r;
 
 /// `weapons.edit(ix, src_name, new_name, cmds, work, out)`: the stock partition `src_name` as `new_name` (its guids
 /// new, its own name replaced), then `cmds`; written into `out` as `<new_name>.dbx` and returned.
@@ -582,7 +730,22 @@ pub fn edit(
     cmds: &[String],
     out: &mut Out,
 ) -> Result<Vec<u8>, Bf1943Error> {
-    let data = ctx.stock(&format!("{src_name}.dbx"))?;
+    edit_with(&|n| ctx.stock(n), src_name, new_name, cmds, &[], out)
+}
+
+/// [`edit`] over any reader (`weapons.edit(P, ...)` with `scopes.Ported`), `copyfield=` sources by path.
+///
+/// # Errors
+/// The partition missing, or DbxEdit refusing.
+pub fn edit_with(
+    read: &Read<'_>,
+    src_name: &str,
+    new_name: &str,
+    cmds: &[String],
+    sources: &[(&str, &[u8])],
+    out: &mut Out,
+) -> Result<Vec<u8>, Bf1943Error> {
+    let data = read(&format!("{src_name}.dbx"))?;
     let x = xml(&data, src_name)?;
     let part = cap1(&PARTITION, &x, src_name)?;
     let own = NAME_FIELD.as_ref().and_then(|r| {
@@ -609,14 +772,17 @@ pub fn edit(
         }
     }
     head.extend(cmds.iter().cloned());
-    let d = dbxedit_run(&data, &head, new_name)?;
+    let d = dbxedit_run_with(&data, &head, sources, new_name)?;
     out.write(&format!("{new_name}.dbx"), d.clone());
     Ok(d)
 }
 
-/// `primary(ix, name)`: the partition's primary instance guid.
-fn primary(ctx: &Ctx<'_>, name: &str) -> Result<String, Bf1943Error> {
-    cap1(&PRIMARY, &xml(&ctx.stock(&format!("{name}.dbx"))?, name)?, name)
+/// `primary(P, name)` over any reader.
+///
+/// # Errors
+/// The partition missing.
+pub fn primary_with(read: &Read<'_>, name: &str) -> Result<String, Bf1943Error> {
+    cap1(&PRIMARY, &xml(&read(&format!("{name}.dbx"))?, name)?, name)
 }
 
 /// `animswap.ref(ix, name, new)`: a partition's reference text, stock or its clone under `new`.
@@ -624,11 +790,27 @@ fn primary(ctx: &Ctx<'_>, name: &str) -> Result<String, Bf1943Error> {
 /// # Errors
 /// The stock partition missing.
 pub fn reference(ctx: &Ctx<'_>, name: &str, new: Option<&str>) -> Result<String, Bf1943Error> {
-    let g = primary(ctx, name)?;
+    reference_with(&|n| ctx.stock(n), name, new)
+}
+
+/// `animswap.ref(P, name, new)` over any reader.
+///
+/// # Errors
+/// The partition missing.
+pub fn reference_with(read: &Read<'_>, name: &str, new: Option<&str>) -> Result<String, Bf1943Error> {
+    let g = primary_with(read, name)?;
     Ok(match new {
         None => format!("{}/{}", name.to_lowercase(), g.to_lowercase()),
         Some(n) => format!("{}/{}", n.to_lowercase(), ww2_guid(n, &g).to_lowercase()),
     })
+}
+
+/// `re.search(r'type="Animation\.(\w+)"', x).group(1)`: an animation partition's kind.
+///
+/// # Errors
+/// No match.
+pub fn anim_kind(x: &str, what: &str) -> Result<String, Bf1943Error> {
+    cap1(&ANIM_KIND, x, what)
 }
 
 // ------------------------------------------------------------------------------------------------ animswap
@@ -735,12 +917,15 @@ pub fn clone_trees(
 
 // ------------------------------------------------------------------------------------------------ the hands IK bake
 
-type M3 = [[f64; 3]; 3];
-type V3 = [f64; 3];
+/// A 3 x 3 matrix, rows.
+pub type M3 = [[f64; 3]; 3];
+/// A 3-vector.
+pub type V3 = [f64; 3];
 
 /// `weapon_preview._quat(q)`: the rotation matrix of a quaternion (x, y, z, w), made unit length first.
 #[allow(clippy::many_single_char_names, reason = "the Python reference's names")]
-fn quat_matrix(q: &[f64]) -> M3 {
+#[must_use]
+pub fn quat_matrix(q: &[f64]) -> M3 {
     let n = py_dot_norm(q);
     let g = |i: usize| q.get(i).copied().unwrap_or(0.0) / n;
     let (x, y, z, w) = (g(0), g(1), g(2), g(3));
@@ -764,12 +949,15 @@ fn quat_matrix(q: &[f64]) -> M3 {
 }
 
 /// `np.linalg.norm(q)` of a short vector: `sqrt(dot(q, q))`.
-fn py_dot_norm(q: &[f64]) -> f64 {
+#[must_use]
+pub fn py_dot_norm(q: &[f64]) -> f64 {
     q.iter().fold(0.0, |s, x| s + x * x).sqrt()
 }
 
 #[allow(clippy::indexing_slicing, reason = "fixed 3x3 arrays, indices below 3")]
-fn mm(a: &M3, b: &M3) -> M3 {
+/// `a @ b`.
+#[must_use]
+pub fn mm(a: &M3, b: &M3) -> M3 {
     let mut r = [[0.0; 3]; 3];
     for (i, row) in r.iter_mut().enumerate() {
         for (j, v) in row.iter_mut().enumerate() {
@@ -779,7 +967,9 @@ fn mm(a: &M3, b: &M3) -> M3 {
     r
 }
 
-fn mv(a: &M3, v: &V3) -> V3 {
+/// `a @ v`.
+#[must_use]
+pub fn mv(a: &M3, v: &V3) -> V3 {
     [
         a[0][0] * v[0] + a[0][1] * v[1] + a[0][2] * v[2],
         a[1][0] * v[0] + a[1][1] * v[1] + a[1][2] * v[2],
@@ -787,7 +977,9 @@ fn mv(a: &M3, v: &V3) -> V3 {
     ]
 }
 
-fn tr(a: &M3) -> M3 {
+/// `a.T`.
+#[must_use]
+pub fn tr(a: &M3) -> M3 {
     [
         [a[0][0], a[1][0], a[2][0]],
         [a[0][1], a[1][1], a[2][1]],
@@ -795,15 +987,36 @@ fn tr(a: &M3) -> M3 {
     ]
 }
 
-/// The soldier skeleton (`weapon_preview.Skeleton`): each bone's name, rest position and orientation, parent.
-struct Skeleton {
+/// The soldier skeleton (`weapon_preview.Skeleton`): each bone's name, rest position and orientation, parent, and
+/// its inverse world transform (4 x 4, rows; the translation in the last row).
+pub struct Skeleton {
     names: Vec<String>,
     rest: Vec<(V3, Vec<f64>, i64)>,
+    inv: Vec<[[f64; 4]; 4]>,
+}
+
+fn flat_floats(v: Option<&Value<'_>>, out: &mut Vec<f64>) {
+    match v {
+        Some(Value::List(l)) => {
+            for x in l {
+                flat_floats(Some(x), out);
+            }
+        }
+        Some(Value::Floats(f)) => out.extend_from_slice(f),
+        #[allow(clippy::cast_precision_loss, reason = "Python's float(int)")]
+        Some(Value::Ints(i)) => out.extend(i.iter().map(|&x| x as f64)),
+        Some(x) => out.extend(number(x)),
+        None => {}
+    }
 }
 
 impl Skeleton {
+    /// The skeleton of a skeleton resource (`ske01`).
+    ///
+    /// # Errors
+    /// A resource that does not read, or no skeleton in it.
     #[allow(clippy::many_single_char_names, reason = "the Python reference's names")]
-    fn of(ske: &[u8]) -> Result<Self, Bf1943Error> {
+    pub fn of(ske: &[u8]) -> Result<Self, Bf1943Error> {
         let g = Granny::parse(ske).map_err(|e| gerr("ske01", e))?;
         let root = g.root(64).map_err(|e| gerr("ske01", e))?;
         let sk = object(&root)
@@ -814,7 +1027,7 @@ impl Skeleton {
         let Some(sk) = sk else {
             return fail("ske01: no skeleton");
         };
-        let (mut names, mut rest) = (Vec::new(), Vec::new());
+        let (mut names, mut rest, mut inv) = (Vec::new(), Vec::new(), Vec::new());
         for b in field(&g, sk, b"Bones").map_or(&[][..], list).iter().filter_map(object) {
             let name = text(&g, field(&g, b, b"Name")).unwrap_or_default();
             let Some(Value::Transform(_, v)) = field(&g, b, b"Transform") else {
@@ -826,13 +1039,25 @@ impl Skeleton {
                 Some(Value::Scalar(Scalar::Int(i))) => *i,
                 _ => -1,
             };
+            let mut iw = Vec::new();
+            flat_floats(field(&g, b, b"InverseWorldTransform"), &mut iw);
+            if iw.len() != 16 {
+                return fail(format!("ske01: bone {name}: {} inverse world values", iw.len()));
+            }
+            inv.push(std::array::from_fn(|r| {
+                std::array::from_fn(|c| iw.get(4 * r + c).copied().unwrap_or(0.0))
+            }));
             names.push(name);
             rest.push((p, o, par));
         }
-        Ok(Self { names, rest })
+        Ok(Self { names, rest, inv })
     }
 
-    fn index(&self, name: &str) -> Result<usize, Bf1943Error> {
+    /// `index(name)`.
+    ///
+    /// # Errors
+    /// No such bone.
+    pub fn index(&self, name: &str) -> Result<usize, Bf1943Error> {
         self.names
             .iter()
             .position(|n| n == name)
@@ -841,7 +1066,8 @@ impl Skeleton {
 
     /// `pose(tracks, t)`: each bone's world (R, T).
     #[allow(clippy::many_single_char_names, reason = "the Python reference's names")]
-    fn pose(&self, tracks: &HashMap<String, (Vec<Key>, Vec<Key>)>, t: f64) -> Vec<(M3, V3)> {
+    #[must_use]
+    pub fn pose(&self, tracks: &HashMap<String, (Vec<Key>, Vec<Key>)>, t: f64) -> Vec<(M3, V3)> {
         let mut out: Vec<(M3, V3)> = Vec::with_capacity(self.rest.len());
         for (name, (p0, o0, par)) in self.names.iter().zip(&self.rest) {
             let mut p = *p0;
@@ -870,6 +1096,24 @@ impl Skeleton {
             }
         }
         out
+    }
+}
+
+impl Skeleton {
+    /// `skin(world, bone)`: the 3 x 4 rows taking bind (model) space to the posed world for one bone, as (the 3 x 3
+    /// part `r @ iw[:3, :3].T`, the column `r @ iw[3, :3] + t`).
+    #[must_use]
+    pub fn skin(&self, world: &[(M3, V3)], bone: usize) -> (M3, V3) {
+        let iw = self.inv.get(bone).copied().unwrap_or_default();
+        let (r, t) = world.get(bone).copied().unwrap_or_default();
+        let a: M3 = [
+            [iw[0][0], iw[1][0], iw[2][0]],
+            [iw[0][1], iw[1][1], iw[2][1]],
+            [iw[0][2], iw[1][2], iw[2][2]],
+        ];
+        let a = mm(&r, &a);
+        let row = mv(&r, &[iw[3][0], iw[3][1], iw[3][2]]);
+        (a, [row[0] + t[0], row[1] + t[1], row[2] + t[2]])
     }
 }
 

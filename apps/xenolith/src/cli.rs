@@ -609,8 +609,9 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &mut log,
                         )
                     }
-                    // P4's modelled weapon parts (attachments.py ...): bfo's assets/ww2 (--ww2-assets) for the CC-BY
-                    // models; each root also written into --ww2 when given (the level builds read them)
+                    // P4's weapon parts (scopes.py, attachments.py, weapons.py): bfo's assets/ww2 (--ww2-assets) for the CC-BY
+                    // models; the bf1943 root from --ww2 when it has one, else made (fx into --work); each root also
+                    // written into --ww2 when given (the level builds read them)
                     "p4-weapons" => {
                         let families: Vec<String> = args
                             .iter()
@@ -627,11 +628,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                                 "bf1943-made p4-weapons: --ww2-assets <bfo assets/ww2, reassembled> needed".into(),
                             );
                         };
+                        let work = flag("--work").unwrap_or_else(|| store.with_extension("work"));
                         xenolith_port_bf1943::made::p4weapons::produce_weapons(
                             &src,
                             flag("--catalogue").as_deref(),
                             &assets,
                             flag("--ww2").as_deref(),
+                            &work,
                             &families,
                             &mut log,
                         )

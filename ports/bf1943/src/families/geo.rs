@@ -230,31 +230,69 @@ pub fn dgemm4(a: &[[f64; 4]; 4], b: &[[f64; 4]; 4]) -> [[f64; 4]; 4] {
     })
 }
 
-/// `np.linalg.inv` of a 3 x 3 matrix as LAPACK's `dgesv` gives it (LU with partial pivoting, the multipliers
-/// scaled by the pivot's reciprocal, then the two triangular solves on the identity); `None` when singular.
+/// `np.linalg.inv` of a 3 x 3 matrix as NumPy's OpenBLAS `dgesv` computes it, to the bit (pinned in the tests, and
+/// matched on 2,005 of 2,005 random matrices against NumPy 2.5.4, round BF43-P4G):
+/// - `dgetf2` (left-looking): each column takes the earlier pivots, then the unit-lower solve of its upper part (a dot
+///   product, then subtracted), then `dgemv`'s small-matrix tail on the rest (the products summed with FMA from 0,
+///   then `y += -1 * sum`); the pivot is the first largest magnitude, the multipliers scaled by its reciprocal;
+/// - `dgetrs`: the identity's rows pivoted, then the `dtrsm` kernels on the 3 rows as blocks of 2 and 1 - forward
+///   (rows 0-1 solved in-block with FMA, row 2 less a GEMM sum), backward (row 2 first, rows 0-1 less a GEMM product,
+///   then solved in-block), each diagonal applied as its reciprocal.
+///
+/// `None` when singular (a zero pivot: NumPy raises).
 #[must_use]
 pub fn inv3(m: &M3) -> Option<M3> {
     let mut a = *m;
     let mut piv = [0usize; 3];
-    for k in 0..3 {
-        let mut p = k;
-        for i in k + 1..3 {
-            if a[i][k].abs() > a[p][k].abs() {
+    for j in 0..3 {
+        for i in 0..j {
+            let p = piv[i];
+            if p != i {
+                let t = a[i][j];
+                a[i][j] = a[p][j];
+                a[p][j] = t;
+            }
+        }
+        for i in 1..j {
+            let mut s = 0.0f64;
+            for k in 0..i {
+                s = a[i][k].mul_add(a[k][j], s);
+            }
+            a[i][j] -= s;
+        }
+        for i in j..3 {
+            let mut t = 0.0f64;
+            for k in 0..j {
+                t = a[i][k].mul_add(a[k][j], t);
+            }
+            a[i][j] = (-1.0f64).mul_add(t, a[i][j]);
+        }
+        let mut p = j;
+        for i in j + 1..3 {
+            if a[i][j].abs() > a[p][j].abs() {
                 p = i;
             }
         }
-        piv[k] = p;
-        if a[p][k] == 0.0 {
+        piv[j] = p;
+        if p != j {
+            for k in 0..=j {
+                let t = a[j][k];
+                a[j][k] = a[p][k];
+                a[p][k] = t;
+            }
+        }
+        let d = a[j][j];
+        if d == 0.0 {
             return None;
         }
-        a.swap(k, p);
-        let r = 1.0 / a[k][k];
-        for i in k + 1..3 {
-            a[i][k] *= r;
-        }
-        for i in k + 1..3 {
-            for j in k + 1..3 {
-                a[i][j] = (-a[i][k]).mul_add(a[k][j], a[i][j]);
+        if d.abs() >= f64::MIN_POSITIVE {
+            let r = 1.0 / d;
+            for i in j + 1..3 {
+                a[i][j] *= r;
+            }
+        } else {
+            for i in j + 1..3 {
+                a[i][j] /= d;
             }
         }
     }
@@ -262,25 +300,110 @@ pub fn inv3(m: &M3) -> Option<M3> {
     for k in 0..3 {
         b.swap(k, piv[k]);
     }
+    let mut out = [[0.0f64; 3]; 3];
     for c in 0..3 {
-        for i in 0..3 {
-            for j in 0..i {
-                b[i][c] = (-a[i][j]).mul_add(b[j][c], b[i][c]);
-            }
-        }
-        for i in (0..3).rev() {
-            for j in i + 1..3 {
-                b[i][c] = (-a[i][j]).mul_add(b[j][c], b[i][c]);
-            }
-            b[i][c] *= 1.0 / a[i][i];
-        }
+        // forward, unit lower: rows 0-1 in-block, row 2 less the GEMM sum
+        let b0 = b[0][c];
+        let b1 = (-b0).mul_add(a[1][0], b[1][c]);
+        let acc = a[2][1].mul_add(b1, a[2][0] * b0);
+        let b2 = b[2][c] - acc;
+        // backward, upper: row 2, rows 0-1 less the GEMM product, then in-block
+        let x2 = b2 * (1.0 / a[2][2]);
+        let c0 = b0 - a[0][2] * x2;
+        let c1 = b1 - a[1][2] * x2;
+        let x1 = c1 * (1.0 / a[1][1]);
+        let x0 = (-x1).mul_add(a[0][1], c0) * (1.0 / a[0][0]);
+        out[0][c] = x0;
+        out[1][c] = x1;
+        out[2][c] = x2;
     }
-    Some(b)
+    Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn inv_bits(m: [[f64; 3]; 3]) -> Option<Vec<u64>> {
+        inv3(&m).map(|r| r.iter().flatten().map(|x| x.to_bits()).collect())
+    }
+
+    /// NumPy 2.5.4's `np.linalg.inv` (LAPACK dgesv) on edge cases, to the bit: pivoting, an ill-conditioned matrix,
+    /// mixed magnitudes, repeating fractions, signed zeros; a singular one raises (None here).
+    #[test]
+    fn inv3_pinned_to_numpy() {
+        assert_eq!(
+            inv_bits([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]]),
+            Some(vec![
+                0,
+                0,
+                0x3ff0_0000_0000_0000,
+                0x3ff0_0000_0000_0000,
+                0,
+                0,
+                0,
+                0x3ff0_0000_0000_0000,
+                0
+            ])
+        );
+        assert_eq!(
+            inv_bits([[1.0, 1.0, 1.0], [1.0, 1.0 + 1e-12, 1.0], [1.0, 1.0, 1.0 + 2e-12]]),
+            Some(vec![
+                0x4275_d3a5_3fa6_a058,
+                0xc26d_19eb_155f_08a4,
+                0xc25d_1abe_d3dc_3017,
+                0xc26d_19eb_155f_08a4,
+                0x426d_19eb_155f_08a4,
+                0,
+                0xc25d_1abe_d3dc_3017,
+                0,
+                0x425d_1abe_d3dc_3017
+            ])
+        );
+        assert_eq!(
+            inv_bits([[1e-8, 2.0, 3.0], [4.0, 5e8, 6.0], [7.0, 8.0, 9e-3]]),
+            Some(vec![
+                0xbf3c_1628_aac8_e455,
+                0xbe23_9e91_b735_06da,
+                0x3fc2_4924_9516_fd44,
+                0xbe31_2a46_de7a_cd81,
+                0x3e21_2e0b_ed17_407a,
+                0xbe13_a256_c42c_26f8,
+                0x3fd5_5555_5832_1b01,
+                0xbe16_e80f_e497_e780,
+                0x3df3_a256_c5d1_cac9
+            ])
+        );
+        assert_eq!(
+            inv_bits([[3.0, 1.0, 2.0], [1.0, 3.0, 1.0], [2.0, 1.0, 3.0]]),
+            Some(vec![
+                0x3fe3_b13b_13b1_3b13,
+                0xbfb3_b13b_13b1_3b12,
+                0xbfd8_9d89_d89d_89d9,
+                0xbfb3_b13b_13b1_3b13,
+                0x3fd8_9d89_d89d_89d8,
+                0xbfb3_b13b_13b1_3b14,
+                0xbfd8_9d89_d89d_89d9,
+                0xbfb3_b13b_13b1_3b14,
+                0x3fe3_b13b_13b1_3b14
+            ])
+        );
+        assert_eq!(
+            inv_bits([[-0.0, -2.0, 1.0], [0.5, 0.0, -3.0], [7.0, 0.25, 0.0]]),
+            Some(vec![
+                0x3f92_3b40_91da_048f,
+                0x3f78_4f00_c278_0613,
+                0x3fc2_3b40_91da_048f,
+                0xbfdf_e7b0_ff3d_87fa,
+                0xbfc5_4520_aa29_0551,
+                0x3f88_4f00_c278_0613,
+                0x3f68_4f00_c278_0613,
+                0xbfd5_4520_aa29_0551,
+                0x3f98_4f00_c278_0613
+            ])
+        );
+        assert_eq!(inv_bits([[1.0, 2.0, 3.0], [2.0, 4.0, 6.0], [0.0, 0.0, 1.0]]), None);
+    }
 
     #[test]
     fn linspace_as_numpy() {

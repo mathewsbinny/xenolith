@@ -365,16 +365,19 @@ pub const RIFLES: [(&str, &str, [f64; 4], &str); 2] = [
     ),
 ];
 
-/// `scopes.Ported`: BFBC2's partitions with `bf1943_weapons`' ported ones (the `bf1943` root) in front.
+/// `scopes.Ported`: BFBC2's partitions with `bf1943_weapons`' ported ones (the `bf1943` root) in front, by name in
+/// any case.
 pub struct Ported<'a> {
-    files: HashMap<String, std::path::PathBuf>,
+    files: HashMap<String, Vec<u8>>,
     ctx: &'a Ctx<'a>,
 }
 
 impl<'a> Ported<'a> {
-    /// The root `dir` (`work\ww2\bf1943`) over the game copy.
-    #[must_use]
-    pub fn new(ctx: &'a Ctx<'a>, dir: &Path) -> Self {
+    /// The root folder `dir` (the WW2 build folder's `bf1943`) over the game copy.
+    ///
+    /// # Errors
+    /// A file of the root that does not read.
+    pub fn new(ctx: &'a Ctx<'a>, dir: &Path) -> Result<Self, Bf1943Error> {
         let mut files = HashMap::new();
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
@@ -384,10 +387,18 @@ impl<'a> Ported<'a> {
                 if p.is_dir() {
                     stack.push(p);
                 } else if let Ok(rel) = p.strip_prefix(dir) {
-                    files.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase(), p.clone());
+                    let data = std::fs::read(&p).map_err(|e| Bf1943Error::Pipeline(format!("{}: {e}", p.display())))?;
+                    files.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase(), data);
                 }
             }
         }
+        Ok(Self { files, ctx })
+    }
+
+    /// The root as `bf1943_weapons` made it in this run (`families::weapons::build_all`'s files) over the game copy.
+    #[must_use]
+    pub fn of_files(ctx: &'a Ctx<'a>, root: &std::collections::BTreeMap<String, Vec<u8>>) -> Self {
+        let files = root.iter().map(|(k, v)| (k.to_lowercase(), v.clone())).collect();
         Self { files, ctx }
     }
 
@@ -397,7 +408,7 @@ impl<'a> Ported<'a> {
     /// Neither has it.
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Bf1943Error> {
         match self.files.get(&name.to_lowercase()) {
-            Some(p) => std::fs::read(p).map_err(|e| Bf1943Error::Pipeline(format!("{}: {e}", p.display()))),
+            Some(d) => Ok(d.clone()),
             None => self.ctx.stock(name),
         }
     }
@@ -651,11 +662,10 @@ pub fn bayonet_mesh(
 ///
 /// # Errors
 /// See the steps.
-pub fn build_meshes(ctx: &Ctx<'_>, ported: &Path, out: &mut Out) -> Result<(), Bf1943Error> {
+pub fn build_meshes(ctx: &Ctx<'_>, p: &Ported<'_>, out: &mut Out) -> Result<(), Bf1943Error> {
     let layouts = console_layouts(ctx.src)?;
-    let p = Ported::new(ctx, ported);
     for &(_, mesh, band, new) in &RIFLES {
-        let (lods, counts) = unscoped(&Rifle::new(ctx.src, &layouts, mesh), band, &p)?;
+        let (lods, counts) = unscoped(&Rifle::new(ctx.src, &layouts, mesh), band, p)?;
         let n = lods.len();
         for (lod, b) in lods.into_iter().enumerate() {
             out.write(&format!("{new}_lod{lod}_data.res"), b);
@@ -663,10 +673,10 @@ pub fn build_meshes(ctx: &Ctx<'_>, ported: &Path, out: &mut Out) -> Result<(), B
         out.say(format!("{new}: {n} LODs, scope triangles cut per LOD {counts:?}"));
     }
     for key in ["springfield", "k98"] {
-        bayonet_mesh(ctx, &layouts, &p, key, out)?;
+        bayonet_mesh(ctx, &layouts, p, key, out)?;
     }
     for &(_, mesh, _, new) in &RIFLES {
-        mesh_asset(&p, mesh, new, out)?;
+        mesh_asset(p, mesh, new, out)?;
     }
     Ok(())
 }
