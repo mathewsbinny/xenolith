@@ -530,7 +530,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "bf1943-made" => {
-            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--list <file.tsv>]";
+            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--producers p1,p2] [--list <file.tsv>]";
             let flag = |name: &str| {
                 args.iter()
                     .position(|a| a == name)
@@ -547,7 +547,24 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 vietnam_donor: !args.iter().any(|a| a == "--no-vietnam-donor"),
             };
             let mut log = |m: &str| outln(m);
-            let rep = xenolith_port_bf1943::made::produce_p1(&src, opts, &mut log).map_err(|e| e.to_string())?;
+            // --producers p1,p2 (default: all ported producers)
+            let wanted = args
+                .iter()
+                .position(|a| a == "--producers")
+                .and_then(|i| args.get(i + 1))
+                .map_or_else(|| "p1,p2".to_owned(), Clone::clone)
+                .to_ascii_lowercase();
+            let mut rep = xenolith_port_bf1943::made::MadeReport::default();
+            for p in wanted.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let r = match p {
+                    "p1" => xenolith_port_bf1943::made::produce_p1(&src, opts, &mut log),
+                    "p2" => xenolith_port_bf1943::made::produce_p2(&src, &mut log),
+                    other => return Err(format!("bf1943-made: unknown producer set `{other}` (p1, p2)")),
+                }
+                .map_err(|e| e.to_string())?;
+                rep.made.extend(r.made);
+                rep.refused.extend(r.refused);
+            }
             let n = xenolith_port_bf1943::made::write_store(&rep.made, &store).map_err(|e| e.to_string())?;
             if let Some(list) = flag("--list") {
                 use std::fmt::Write as _;
@@ -564,7 +581,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 outln(&format!("  refused {} {}: {}", r.group, r.name, r.reason));
             }
             outln(&format!(
-                "bf1943-made (P1): {} entries made ({n} new in {}), {} refused",
+                "bf1943-made ({wanted}): {} entries made ({n} new in {}), {} refused",
                 rep.made.len(),
                 store.display(),
                 rep.refused.len()

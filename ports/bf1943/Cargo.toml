@@ -11,6 +11,7 @@ publish.workspace = true
 x360-frostbite = { workspace = true, default-features = false }
 frostbite-core.workspace = true
 sha1_smol.workspace = true
+regex.workspace = true
 x360-frostbite-shaders.workspace = true
 serde.workspace = true
 thiserror.workspace = true
