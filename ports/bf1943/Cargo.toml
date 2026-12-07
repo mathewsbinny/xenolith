@@ -16,6 +16,8 @@ x360-frostbite-shaders.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+xenolith-ledger.workspace = true
+rayon.workspace = true
 
 [lints]
 workspace = true

@@ -27,6 +27,7 @@ pub mod gametips;
 pub mod loading;
 pub mod minimap;
 pub mod p4;
+pub mod p4levels;
 pub mod teamnames;
 pub mod vo;
 pub mod waves;

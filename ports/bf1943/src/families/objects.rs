@@ -170,9 +170,18 @@ fn parent(p: &str) -> &str {
 /// # Errors
 /// A partition that does not read.
 pub fn wake_objects(ctx: &Ctx<'_>) -> Result<Vec<String>, Bf1943Error> {
+    level_objects(ctx, LEVEL)
+}
+
+/// [`wake_objects`] for any BF1943 level (`bf1943_objects.wake_objects` with its `LEVEL` bound:
+/// `ww2_level_build.new_objects`).
+///
+/// # Errors
+/// A partition that does not read.
+pub fn level_objects(ctx: &Ctx<'_>, level_name: &str) -> Result<Vec<String>, Bf1943Error> {
     let bc2 = effectport::bc2_partitions(&StockIx(ctx.ix));
-    let level = anims::xml(&ctx.src.data(&format!("{LEVEL}.dbx"))?, LEVEL)?;
-    let mut todo: Vec<String> = all(&REF, &level).into_iter().filter(|p| p != LEVEL).collect();
+    let level = anims::xml(&ctx.src.data(&format!("{level_name}.dbx"))?, level_name)?;
+    let mut todo: Vec<String> = all(&REF, &level).into_iter().filter(|p| p != level_name).collect();
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     while let Some(p) = todo.pop() {
@@ -778,12 +787,29 @@ pub fn build_flags(ctx: &Ctx<'_>, out: &mut Out, parts: &[String]) -> Result<Opt
 ///
 /// # Errors
 /// A source or template missing; a partition's or physics' failure is reported, and fails the run.
-#[allow(clippy::too_many_lines, reason = "bf1943_objects.build, step for step")]
 pub fn build(
     ctx: &Ctx<'_>,
     havok: &HavokExeData,
     blueprints: &[String],
     out: &mut Out,
+) -> Result<Map<String, Value>, Bf1943Error> {
+    build_existing(ctx, havok, blueprints, out, &[])
+}
+
+/// [`build`] with `existing`: the partitions other builds already wrote and their guids (`build(..., existing=)`,
+/// another level's run: `ww2_level_build.step_objects`), in the order the Python's dict had them - references to
+/// them resolve, and they are the port's `ours` before the partitions this run ports.
+///
+/// # Errors
+/// As [`build`].
+#[allow(clippy::too_many_lines, reason = "bf1943_objects.build, step for step")]
+#[allow(clippy::implicit_hasher, reason = "the guid sets dbxport's `guids_of` gives")]
+pub fn build_existing(
+    ctx: &Ctx<'_>,
+    havok: &HavokExeData,
+    blueprints: &[String],
+    out: &mut Out,
+    existing: &[(String, HashSet<String>)],
 ) -> Result<Map<String, Value>, Bf1943Error> {
     let mut blueprints: Vec<String> = blueprints.to_vec();
     if blueprints.iter().any(|b| b.to_lowercase() == HUT) {
@@ -897,16 +923,21 @@ pub fn build(
     let lods = keep;
     ported.extend(lods.iter().cloned());
     let fx = &ctx.fx;
+    let existing_names: HashSet<&str> = existing.iter().map(|(k, _)| k.as_str()).collect();
     let resolve = |part: &str| -> Result<bool, dbxport::Fail> {
         let p = part.to_lowercase();
         let in_src = ctx.src.has(&format!("{p}.dbx"));
         Ok(ported.contains(&p)
+            || existing_names.contains(p.as_str())
             || fx.contains(&p)
             || six.locate(&format!("{p}.dbx")).is_some()
             || (is(&SHADER_DIR, &p) && !in_src && !bc2.contains(&p))
             || (shader_names.contains(&p) && !in_src && !bc2.contains(&p)))
     };
     let mut ours = Ours::new();
+    for (k, g) in existing {
+        ours.insert(k.clone(), g.clone());
+    }
     let mut ps: Vec<&String> = ported.iter().collect();
     ps.sort();
     for p in ps {

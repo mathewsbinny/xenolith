@@ -53,7 +53,7 @@ Game-scoped subcommands (legacy flat aliases still supported):
   xenolith shadow-check <lvl> <common>         Level partitions hiding common ones, and the references left null
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
   xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
-  xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--producers p1,p2,p3,p4] [--families ...] [--catalogue <file>] [--work <dir>] [--list <tsv>]
+  xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--producers p1,p2,p3,p4,p4-levels] [--families ...] [--ww2 <dir>] [--levels ...] [--catalogue <file>] [--work <dir>] [--list <tsv>]
                                                Make the WW2-rebuild entries of bfo's BF1943 recipes (P1) into a made store
 ";
 
@@ -530,7 +530,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "bf1943-made" => {
-            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--producers p1,p2,p3,p4] [--families fx,weapons,vehicles] [--catalogue <dbx_catalogue.bin>] [--work <dir>] [--list <file.tsv>]";
+            const USE: &str = "usage: xenolith bf1943-made --bfbc2 <stock BFBC2 folder> --xbla <extracted dist/xenon> --ported <port-fbrb dist/xenon> --store <made store> [--no-vietnam-donor] [--producers p1,p2,p3,p4,p4-levels] [--families fx,weapons,vehicles] [--ww2 <WW2 build folder>] [--levels <lv,...>] [--catalogue <dbx_catalogue.bin>] [--work <dir>] [--list <file.tsv>]";
             let flag = |name: &str| {
                 args.iter()
                     .position(|a| a == name)
@@ -581,7 +581,39 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &mut log,
                         )
                     }
-                    other => return Err(format!("bf1943-made: unknown producer set `{other}` (p1, p2, p3, p4)")),
+                    // P4's level builds (emitter atlas, material grid, ports, the other levels' fx / objects): over
+                    // the WW2 build folder --ww2 (its roots are read and the producers' own written there)
+                    "p4-levels" => {
+                        let list = |f: &str| -> Vec<String> {
+                            args.iter()
+                                .position(|a| a == f)
+                                .and_then(|i| args.get(i + 1))
+                                .map_or_else(Vec::new, |v| {
+                                    v.split(',')
+                                        .map(|x| x.trim().to_ascii_lowercase())
+                                        .filter(|x| !x.is_empty())
+                                        .collect()
+                                })
+                        };
+                        let Some(w) = flag("--ww2") else {
+                            return Err("bf1943-made p4-levels: --ww2 <the WW2 build folder> needed".into());
+                        };
+                        let work = flag("--work").unwrap_or_else(|| store.with_extension("work"));
+                        xenolith_port_bf1943::made::p4levels::produce_levels(
+                            &src,
+                            flag("--catalogue").as_deref(),
+                            &w,
+                            &work,
+                            &list("--families"),
+                            &list("--levels"),
+                            &mut log,
+                        )
+                    }
+                    other => {
+                        return Err(format!(
+                            "bf1943-made: unknown producer set `{other}` (p1, p2, p3, p4, p4-levels)"
+                        ));
+                    }
                 }
                 .map_err(|e| e.to_string())?;
                 rep.made.extend(r.made);

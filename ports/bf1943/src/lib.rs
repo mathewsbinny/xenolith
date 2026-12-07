@@ -8,6 +8,7 @@
 
 pub mod families;
 pub mod fire_inputs;
+pub mod levelbuild;
 pub mod leveldesc;
 pub mod loadscreen;
 pub mod made;

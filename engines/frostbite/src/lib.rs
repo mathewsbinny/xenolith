@@ -13,6 +13,7 @@ pub mod dbxport;
 pub mod dbxvalues;
 pub mod effectport;
 pub mod eigh3;
+pub mod emitteratlas;
 pub mod havok_port;
 pub mod hkclasses;
 pub mod menu_export;
