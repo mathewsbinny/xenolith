@@ -48,7 +48,9 @@ fn is_entry(name: &str) -> bool {
 
 /// Runs the P4 families of `wanted` (all of [`FAMILIES`] when empty). `cache`: the catalogue cache file
 /// (`dbxcatalogue::cache::in_work(install)`; built there on the first run). `work`: a folder for the effects
-/// driver's output (its manifest is read back when the effects are not wanted this run).
+/// driver's output (its manifest is read back when the effects are not wanted this run). `ww2`: the WW2 build
+/// folder, if any: the vehicles', objects' and animations' roots are written there whole (`bf1943_vehicles`,
+/// `bf1943_objects`, `anims`, their work reports included), as the rebuild leaves them (round BF43-P4L).
 ///
 /// # Errors
 /// A source that does not open, the catalogue's build refused, any driver's failure.
@@ -56,9 +58,16 @@ pub fn produce_p4(
     src: &MadeSources,
     cache: Option<&Path>,
     work: &Path,
+    ww2: Option<&Path>,
     wanted: &[String],
     log: &mut dyn FnMut(&str),
 ) -> Result<MadeReport, Bf1943Error> {
+    let root = |name: &str, files: &std::collections::BTreeMap<String, Vec<u8>>| -> Result<(), Bf1943Error> {
+        match ww2 {
+            Some(w) => super::p4weapons::put_root(&w.join(name), files),
+            None => Ok(()),
+        }
+    };
     let want = |f: &str| wanted.is_empty() || wanted.iter().any(|w| w == f);
     let mut rep = MadeReport::default();
     let source = Src::open(&src.xbla)?;
@@ -112,6 +121,7 @@ pub fn produce_p4(
     if let (true, Some(havok)) = (want("vehicles"), havok.as_ref()) {
         log("P4 vehicles: bf1943_vehicles");
         let out = families::vehicles::build_all(&ctx, havok, &[], log)?;
+        root("bf1943_vehicles", &out.files)?;
         rep.made.extend(
             out.files
                 .into_iter()
@@ -123,6 +133,7 @@ pub fn produce_p4(
     if let (true, Some(havok)) = (want("objects"), havok.as_ref()) {
         log("P4 objects: bf1943_objects --wake");
         let out = families::objects::build_all(&ctx, havok, log)?;
+        root("bf1943_objects", &out.files)?;
         rep.made.extend(
             out.files
                 .into_iter()
@@ -134,6 +145,7 @@ pub fn produce_p4(
     if want("anims") {
         log("P4 anims: the rifle grenade animations (anims.py)");
         let out = families::rgl::build_anims(&ctx)?;
+        root("anims", &out.files)?;
         rep.made
             .extend(out.files.into_iter().map(|(n, d)| Made::new("weapons", n, d)));
     }

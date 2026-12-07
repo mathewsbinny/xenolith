@@ -87,7 +87,9 @@ pub struct Img {
 }
 
 impl Img {
-    fn new(h: usize, w: usize, c: usize) -> Self {
+    /// A black picture.
+    #[must_use]
+    pub fn new(h: usize, w: usize, c: usize) -> Self {
         Self {
             h,
             w,
@@ -96,7 +98,9 @@ impl Img {
         }
     }
 
-    fn at(&self, y: usize, x: usize, k: usize) -> f64 {
+    /// Channel `k` of texel (y, x).
+    #[must_use]
+    pub fn at(&self, y: usize, x: usize, k: usize) -> f64 {
         self.v[(y * self.w + x) * self.c + k]
     }
 
@@ -303,7 +307,7 @@ fn tiled(src: &Img, h: usize, w: usize) -> Img {
 }
 
 /// `blur(a, r)`: a box blur of radius `r` (edge-padded, through the cumulative sums).
-fn blur(a: &Img, r: usize) -> Img {
+pub(super) fn blur(a: &Img, r: usize) -> Img {
     let k = 2 * r + 1;
     let (ph, pw, c) = (a.h + 2 * r, a.w + 2 * r, a.c);
     // the padded sums, with a zero row and column in front
@@ -741,6 +745,49 @@ pub fn apply_type38(read: &Stock<'_>, out: &mut super::Out) -> Result<Option<f64
     out.write(&format!("{TYPE38}D.res.grime.json"), w.record);
     out.write(&format!("{TYPE38}D.res"), w.data);
     out.say(format!("grime: Type38_D weathered (strength {:.2})", w.strength));
+    Ok(Some(w.strength))
+}
+
+/// `weather_file(..., apply=True, stylize=True)` on one custom item of a root `out` as its tool wrote it (`grime.py
+/// --apply` on a fresh build): `<d>.orig` written (the tool's own map), then `<d>` weathered with its record
+/// `<d>.grime.json` beside it, or left as it is when the map needs no grime. `n` / `s`: the item's normal and
+/// specular maps in the root, if any. Returns the strength, if weathered.
+///
+/// # Errors
+/// A map missing from the root, a reference or source missing from the game copy, or a map not decoded.
+pub fn apply_item(
+    read: &Stock<'_>,
+    label: &str,
+    d: &str,
+    n: Option<&str>,
+    s: Option<&str>,
+    out: &mut super::Out,
+) -> Result<Option<f64>, Bf1943Error> {
+    let get = |k: &str| -> Result<Vec<u8>, Bf1943Error> {
+        out.get(k)
+            .cloned()
+            .map_or_else(|| fail(format!("grime: {label}: the root has no {k}")), Ok)
+    };
+    let dd = get(d)?;
+    let nn = n.map(get).transpose()?;
+    let ss = s.map(get).transpose()?;
+    let targets = weapon_target(read)?;
+    let src = Sources::read(read)?;
+    let item = Item {
+        label,
+        d: &dd,
+        n: nn.as_deref(),
+        s: ss.as_deref(),
+    };
+    let w = weather_item(&item, &src, targets)?;
+    out.write(&format!("{d}.orig"), dd);
+    let Some(w) = w else {
+        out.say(format!("grime: {label}: fine (no grime needed)"));
+        return Ok(None);
+    };
+    out.write(&format!("{d}.grime.json"), w.record);
+    out.write(d, w.data);
+    out.say(format!("grime: {label}: weathered (strength {:.2})", w.strength));
     Ok(Some(w.strength))
 }
 

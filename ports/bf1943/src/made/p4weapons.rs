@@ -21,7 +21,30 @@ use crate::Bf1943Error;
 use crate::families::{self, Ctx, Out, Src};
 
 /// The weapon-part producers, in the rebuild's order (`scopes-meshes` is still taken for `scopes`).
-pub const WEAPON_FAMILIES: &[&str] = &["scopes", "meshes", "weapons", "type38", "melee"];
+pub const WEAPON_FAMILIES: &[&str] = &[
+    "scopes",
+    "meshes",
+    "weapons",
+    "type38",
+    "melee",
+    "m1897",
+    "type100",
+    "shingunto",
+    "rifle_grenades",
+    "duplicates",
+    "bf1943_jp_bazooka",
+];
+
+/// The roots of round BF43-P4L, each made by [`produce_root`] from the stock copy and BF1943's package (and
+/// `duplicates` from the WW2 build folder's `bf1943_vehicles`), in the rebuild's order.
+pub const P4L_ROOTS: &[&str] = &[
+    "m1897",
+    "type100",
+    "shingunto",
+    "rifle_grenades",
+    "duplicates",
+    "bf1943_jp_bazooka",
+];
 
 pub(super) fn put_root(root: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<(), Bf1943Error> {
     if root.exists() {
@@ -216,5 +239,62 @@ pub fn produce_weapons(
         families::melee::build(&ctx, &|n| p.read(n), &w, &s, &t, &mut out)?;
         take(&mut rep, out, "melee", ww2, log)?;
     }
+    let mut levels = families::w97::Levels::new(&src.bfbc2);
+    for root in P4L_ROOTS.iter().filter(|r| want(r)) {
+        log(&format!("P4 {root}"));
+        let mut out = Out::default();
+        produce_root(&ctx, root, &src.bfbc2, assets, ww2, &mut levels, &mut out)?;
+        take(&mut rep, out, root, ww2, log)?;
+    }
     Ok(rep)
+}
+
+/// One root of [`P4L_ROOTS`] into `out` (names relative to the root): `m1897` (`winchester1897.py`), `type100`,
+/// `shingunto`, `rifle_grenades` (`rg_projectiles.py`, its `firings` folder included), each weathered by the grime
+/// pass where the rebuild weathers it (`grime.py --apply`: the tool's map kept as `.orig`), `duplicates` (the LCVP
+/// from `ww2`'s `bf1943_vehicles` root) and `bf1943_jp_bazooka`.
+///
+/// # Errors
+/// An unknown root, a source missing, or the producer's failure.
+pub fn produce_root(
+    ctx: &Ctx<'_>,
+    root: &str,
+    game: &Path,
+    assets: &Path,
+    ww2: Option<&Path>,
+    levels: &mut families::w97::Levels,
+    out: &mut Out,
+) -> Result<(), Bf1943Error> {
+    match root {
+        "m1897" => {
+            let model = asset(assets, families::m1897::M1897_GLB)?;
+            families::m1897::build(ctx, &model, levels, out)?;
+            let m = families::m1897::map;
+            families::grime::apply_item(
+                &|n| ctx.stock(n),
+                families::m1897::GRIME_LABEL,
+                &m("D"),
+                Some(&m("N")),
+                Some(&m("S")),
+                out,
+            )
+            .map(|_| ())
+        }
+        "duplicates" => families::duplicates::build(ctx, game, ww2, out),
+        "rifle_grenades" => {
+            families::rgproj::build(ctx, levels, out)?;
+            let d = format!("{}.res", families::rgproj::TEXTURE);
+            families::grime::apply_item(&|n| ctx.stock(n), families::rgproj::GRIME_LABEL, &d, None, None, out)
+                .map(|_| ())
+        }
+        "shingunto" => {
+            families::shingunto::build(ctx, levels, out)?;
+            let d = format!("{}.res", families::shingunto::ww2_dm());
+            families::grime::apply_item(&|n| ctx.stock(n), families::shingunto::GRIME_LABEL, &d, None, None, out)
+                .map(|_| ())
+        }
+        "type100" => families::type100::build(ctx, levels, out),
+        "bf1943_jp_bazooka" => families::bazooka::build(ctx, out),
+        other => Err(pipe(format!("P4: no producer for the {other} root"))),
+    }
 }

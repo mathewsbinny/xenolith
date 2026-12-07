@@ -287,6 +287,133 @@ impl Movie {
         self.vals(pool)?.iter().map(|v| self.const_text_of(*v)).collect()
     }
 
+    fn val(&self, rid: Rid, k: usize) -> R<Val> {
+        self.vals(rid)?
+            .get(k)
+            .copied()
+            .ok_or_else(|| "movie: no such field".to_owned())
+    }
+
+    fn set(&mut self, rid: Rid, k: usize, v: Val) -> R<()> {
+        *self.vals_mut(rid)?.get_mut(k).ok_or("movie: no such field")? = v;
+        Ok(())
+    }
+
+    fn tag_of(&self, rid: Rid) -> R<&str> {
+        let t = self.node(rid)?.tag;
+        self.m
+            .tags
+            .get(usize::from(t))
+            .map(String::as_str)
+            .ok_or_else(|| "movie: no such tag".to_owned())
+    }
+
+    fn text(&self, v: Val) -> R<Option<String>> {
+        match v {
+            Val::Ref(r) => Ok(Some(latin1(self.str_text(r)?))),
+            Val::Num(_) => Ok(None),
+        }
+    }
+
+    /// `Movie.chartable` and its characters: the sprites' nodes, the movie itself first (`None`).
+    fn sprite_owners(&self) -> R<Vec<Option<Rid>>> {
+        let Val::Ref(table) = self.val(self.m.heads.movie, 6)? else {
+            return bad();
+        };
+        let mut out = vec![None];
+        for v in self.vals(table)?.clone() {
+            if let Val::Ref(c) = v
+                && self.val(c, 0)? == Val::Num(5)
+            {
+                out.push(Some(c));
+            }
+        }
+        Ok(out)
+    }
+
+    fn frames_of(&self, owner: Option<Rid>) -> R<Option<Rid>> {
+        match self.val(owner.unwrap_or(self.m.heads.movie), 3)? {
+            Val::Ref(r) => Ok(Some(r)),
+            Val::Num(_) => Ok(None),
+        }
+    }
+
+    /// `Movie.frame_items(frame, owner)`.
+    fn frame_items(&self, frame: usize, owner: Option<Rid>) -> R<Vec<Rid>> {
+        let Some(fr) = self.frames_of(owner)? else {
+            return Ok(Vec::new());
+        };
+        if 2 * frame + 1 >= self.vals(fr)?.len() {
+            return Ok(Vec::new());
+        }
+        match self.val(fr, 2 * frame + 1)? {
+            Val::Ref(r) => self
+                .vals(r)?
+                .iter()
+                .map(|v| match v {
+                    Val::Ref(x) => Ok(*x),
+                    Val::Num(_) => bad(),
+                })
+                .collect(),
+            Val::Num(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// `Movie.add_item(frame, item, owner)` on a frame that has items (as the label's own frame does).
+    fn add_item(&mut self, frame: usize, item: Rid, owner: Option<Rid>) -> R<()> {
+        let Some(fr) = self.frames_of(owner)? else {
+            return bad();
+        };
+        let Val::Ref(lst) = self.val(fr, 2 * frame + 1)? else {
+            return bad();
+        };
+        let v = self.vals_mut(lst)?;
+        v.push(Val::Ref(item));
+        let n = v.len();
+        self.set(fr, 2 * frame, Val::Num(n as u32))
+    }
+
+    /// `add_label_alias(movie, like, alias)` (the suite's `aptgraft label-alias`): in every sprite (and the movie)
+    /// with a frame label `like` and none `alias`, a label `alias` on the same frame. Returns the labels added.
+    ///
+    /// # Errors
+    /// No frame label `like` anywhere, or a movie node of another shape.
+    #[allow(clippy::many_single_char_names, reason = "aptgraft's names")]
+    pub fn add_label_alias(&mut self, like: &str, alias: &str) -> R<usize> {
+        let (mut added, mut found) = (0, 0);
+        for owner in self.sprite_owners()? {
+            let mut labels: HashMap<Option<String>, (usize, Rid)> = HashMap::new();
+            let frames = match self.frames_of(owner)? {
+                Some(f) => self.vals(f)?.len() / 2,
+                None => 0,
+            };
+            for f in 0..frames {
+                for it in self.frame_items(f, owner)? {
+                    if self.tag_of(it)? == "label" {
+                        let t = self.text(self.val(it, 1)?)?;
+                        labels.entry(t).or_insert((f, it));
+                    }
+                }
+            }
+            let Some(&(f, it)) = labels.get(&Some(like.to_owned())) else {
+                continue;
+            };
+            found += 1;
+            if labels.contains_key(&Some(alias.to_owned())) {
+                continue;
+            }
+            let s = self.add_node(APT, "str", Content::Str(latin1_encode(alias)?));
+            let (a, b) = (self.val(it, 2)?, self.val(it, 3)?);
+            let w = self.add_node(APT, "label", Content::Words(vec![Val::Num(2), Val::Ref(s), a, b]));
+            self.add_item(f, w, owner)?;
+            added += 1;
+        }
+        if found == 0 {
+            return Err(format!("no frame label \"{like}\""));
+        }
+        Ok(added)
+    }
+
     /// The pool index of `t` as a push (added to the pool and the names when missing).
     fn pc_ins(&mut self, names: &mut Vec<String>, pool: Rid, t: &str) -> R<Ins> {
         if !names.iter().any(|n| n == t) {

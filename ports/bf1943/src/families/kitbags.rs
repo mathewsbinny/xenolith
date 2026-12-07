@@ -339,7 +339,7 @@ fn bf_dbs(ctx: &Ctx<'_>) -> Vec<String> {
 }
 
 /// `S.entry_textures(db, names)`: {entry: its programs' textures, each once, sorted} of the entries named.
-fn entry_textures(db: &ShaderDb<'_>, keep: &dyn Fn(&str) -> bool) -> Vec<(String, Vec<TexRef>)> {
+pub(super) fn entry_textures(db: &ShaderDb<'_>, keep: &dyn Fn(&str) -> bool) -> Vec<(String, Vec<TexRef>)> {
     let be = db.big_endian;
     let progs = shaderdb::merge::entry_programs(db);
     let mut out: Vec<(String, Vec<TexRef>)> = Vec::new();
@@ -459,7 +459,7 @@ fn entry_kinds(db: &ShaderDb<'_>) -> BTreeMap<String, BTreeSet<u8>> {
         .collect()
 }
 
-fn parse_db<'a>(d: &'a [u8], dx: u32, what: &str) -> Result<ShaderDb<'a>, Bf1943Error> {
+pub(super) fn parse_db<'a>(d: &'a [u8], dx: u32, what: &str) -> Result<ShaderDb<'a>, Bf1943Error> {
     shaderdb::parse(d, if dx == 11 { 10 } else { dx }, shaderdb::is_big_endian(d))
         .map_err(|e| perr(format!("{what} Dx{dx}: {e:?}")))
 }

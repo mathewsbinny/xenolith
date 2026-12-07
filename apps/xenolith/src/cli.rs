@@ -577,6 +577,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &src,
                             flag("--catalogue").as_deref(),
                             &work,
+                            flag("--ww2").as_deref(),
                             &families,
                             &mut log,
                         )
@@ -609,9 +610,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                             &mut log,
                         )
                     }
-                    // P4's weapon parts (scopes.py, attachments.py, weapons.py, type38.py, melee.py): bfo's assets/ww2 (--ww2-assets) for the CC-BY
-                    // models; the bf1943 root from --ww2 when it has one, else made (fx into --work); each root also
-                    // written into --ww2 when given (the level builds read them)
+                    // P4's weapon parts (scopes.py, attachments.py, weapons.py, type38.py, melee.py; round BF43-P4L:
+                    // winchester1897.py, type100.py, shingunto.py, rg_projectiles.py, duplicates.py,
+                    // bf1943_jp_bazooka.py, with grime.py's pass on the custom maps): bfo's assets/ww2 (--ww2-assets)
+                    // for the CC-BY models; the bf1943 root from --ww2 when it has one, else made (fx into --work);
+                    // duplicates reads --ww2's bf1943_vehicles; each root also written into --ww2 when given (the
+                    // level builds read them)
                     "p4-weapons" => {
                         let families: Vec<String> = args
                             .iter()

@@ -133,7 +133,7 @@ fn transpose(m: &M3) -> M3 {
 }
 
 /// `g.pos[used]` ...: the triangles `t` kept, their vertices renumbered in index order (`np.unique`).
-fn subset(g: &Geo, t: &[[i64; 3]]) -> Geo {
+pub(super) fn subset(g: &Geo, t: &[[i64; 3]]) -> Geo {
     let mut used: Vec<usize> = t.iter().flatten().map(|&i| i as usize).collect();
     used.sort_unstable();
     used.dedup();
@@ -153,7 +153,7 @@ fn subset(g: &Geo, t: &[[i64; 3]]) -> Geo {
 // ------------------------------------------------------------------------------------------------ the poser
 
 /// Tracks by bone name: (position keys, orientation keys), the last of a name kept.
-type Tracks = HashMap<String, (Vec<Key>, Vec<Key>)>;
+pub(super) type Tracks = HashMap<String, (Vec<Key>, Vec<Key>)>;
 
 /// `winchester1897.Poser` on the ported k98's animations (`K98Poser`).
 pub struct Poser {
@@ -180,7 +180,15 @@ impl Poser {
     /// # Errors
     /// The animation missing or not read.
     pub fn tracks(read: &Read<'_>, anim: &str) -> Result<Tracks, Bf1943Error> {
-        let name = format!("{K98_ANIMS}{anim}.res");
+        Self::tracks_in(read, K98_ANIMS, anim)
+    }
+
+    /// `tracks(anim)` of an animation folder (`<dir><anim>.res`).
+    ///
+    /// # Errors
+    /// The animation missing or not read.
+    pub fn tracks_in(read: &Read<'_>, dir: &str, anim: &str) -> Result<Tracks, Bf1943Error> {
+        let name = format!("{dir}{anim}.res");
         let mut out = Tracks::new();
         for t in anims::tracks(&read(&name)?, &name, true)? {
             out.insert(t.name, (t.position, t.orientation));
@@ -248,7 +256,7 @@ impl Poser {
     }
 
     /// `winchester1897.stored(g, poser, tracks)`: shown -> written, each vertex less its bone's idle placement.
-    fn stored(&self, g: &Geo, tracks: &Tracks) -> Geo {
+    pub(super) fn stored(&self, g: &Geo, tracks: &Tracks) -> Geo {
         let pos = self.place(&g.pos, &g.bone, tracks, 0.0, true);
         let mut nrm = g.nrm.clone();
         let mut seen: Vec<i64> = g.bone.clone();
@@ -297,7 +305,7 @@ fn floats(d: Option<skinmesh::Decoded>, k: usize, what: &str) -> Result<Vec<Vec<
 }
 
 /// `decoded(s, part)`: positions, normals, texture coordinates, triangles (the mesh's winding undone) and bones.
-fn decoded(s: &SkinnedLod, part: &str) -> Result<Geo, Bf1943Error> {
+pub(super) fn decoded(s: &SkinnedLod, part: &str) -> Result<Geo, Bf1943Error> {
     let i = s.part(part).map_err(perr)?;
     let p = &s.parts[i];
     let dec = |u: u8| skinmesh::decode(&p.rows, p.n, p.stride, &p.els, u).map_err(|()| perr(format!("{part}: decode")));
@@ -639,7 +647,7 @@ fn clean_steel(img: &Pic, level: f64) -> Pic {
 const AO_MEAN: f64 = 0.83;
 
 /// `winchester1897.specular(orm)`.
-fn specular(orm: &Pic) -> Pic {
+pub(super) fn specular(orm: &Pic) -> Pic {
     let chan = |k: usize| -> Vec<f64> { orm.px.chunks_exact(3).map(|c| f64::from(c[k]) / 255.0).collect() };
     let (mut ao, rough, metal) = (chan(0), chan(1), chan(2));
     let m = pairwise_sum(&ao) / ao.len() as f64;
@@ -666,7 +674,7 @@ const ACC_DIFFUSE: f64 = 0.128;
 const DICE_DIFFUSE_LUM: f64 = 0.0135;
 
 /// `winchester1897.dice_diffuse(img)`.
-fn dice_diffuse(img: &Pic) -> Pic {
+pub(super) fn dice_diffuse(img: &Pic) -> Pic {
     let lin: Vec<[f64; 3]> = img
         .px
         .chunks_exact(3)
@@ -702,7 +710,7 @@ fn fill(p: &mut Pic, y0: usize, y1: usize, x0: usize, x1: usize, v: [u8; 3]) {
     }
 }
 
-fn paste(dst: &mut Pic, y0: usize, x0: usize, src: &Pic) {
+pub(super) fn paste(dst: &mut Pic, y0: usize, x0: usize, src: &Pic) {
     for y in 0..src.h {
         let at = ((y0 + y) * dst.w + x0) * 3;
         dst.px[at..at + src.w * 3].copy_from_slice(&src.px[y * src.w * 3..(y + 1) * src.w * 3]);
@@ -710,7 +718,7 @@ fn paste(dst: &mut Pic, y0: usize, x0: usize, src: &Pic) {
 }
 
 /// The glTF document and binary chunk.
-fn glb_doc(b: &[u8]) -> Result<(serde_json::Value, &[u8]), Bf1943Error> {
+pub(super) fn glb_doc(b: &[u8]) -> Result<(serde_json::Value, &[u8]), Bf1943Error> {
     let (mut o, mut doc, mut bin): (usize, Option<serde_json::Value>, &[u8]) = (12, None, &[]);
     while o + 8 <= b.len() {
         let n = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) as usize;
@@ -728,7 +736,7 @@ fn glb_doc(b: &[u8]) -> Result<(serde_json::Value, &[u8]), Bf1943Error> {
 }
 
 /// `winchester1897._image(doc, binary, index)`: a texture's image as Pillow's RGB.
-fn image(doc: &serde_json::Value, bin: &[u8], index: u64) -> Result<Pic, Bf1943Error> {
+pub(super) fn image(doc: &serde_json::Value, bin: &[u8], index: u64) -> Result<Pic, Bf1943Error> {
     let src = doc["textures"][index as usize]["source"]
         .as_u64()
         .ok_or_else(|| perr("glb: no texture"))?;
@@ -1131,10 +1139,10 @@ fn write_mesh(read: &Read<'_>, new: &str, lods: &[Lod], out: &mut Out) -> Result
 // ------------------------------------------------------------------------------------------------ shaders
 
 /// A level's Dx9 database names: (entries, parts), as the database holds them.
-type DbNames = (Vec<String>, Vec<String>);
+pub(super) type DbNames = (Vec<String>, Vec<String>);
 
 /// `wake_shaders.stock_levels()` with their bundles: BFBC2's own levels sorted, Package over Dist.
-fn stock_levels(game: &Path) -> Vec<(String, String)> {
+pub(super) fn stock_levels(game: &Path) -> Vec<(String, String)> {
     let mut out: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for top in [
         game.join("Dist").join("win32").join("levels"),
@@ -1157,7 +1165,7 @@ fn stock_levels(game: &Path) -> Vec<(String, String)> {
 }
 
 /// A level's Dx9 database (`shaderdb.load('level:' + lv, 9)`): its names, or `None` where load raises.
-fn level_db(lv: &str, bundle: &str) -> Option<DbNames> {
+pub(super) fn level_db(lv: &str, bundle: &str) -> Option<DbNames> {
     use x360_frostbite::fbrb;
     let h = fbrb::entries_path(bundle).ok()?;
     let dbs: Vec<(String, String)> = h
@@ -1178,7 +1186,7 @@ fn level_db(lv: &str, bundle: &str) -> Option<DbNames> {
 }
 
 /// `donor_db(prefix)`: the first stock level whose Dx9 database has entries under `prefix`.
-fn donor_db<'a>(
+pub(super) fn donor_db<'a>(
     levels: &[(String, String)],
     dbs: &'a mut HashMap<String, Option<DbNames>>,
     prefix: &str,

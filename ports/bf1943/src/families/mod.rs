@@ -29,6 +29,8 @@
 
 pub mod anims;
 pub mod attachments;
+pub mod bazooka;
+pub mod duplicates;
 pub mod fx;
 pub mod geo;
 pub mod glb;
@@ -36,16 +38,22 @@ pub mod grime;
 pub mod iron;
 pub mod kitbags;
 pub mod kits;
+pub mod m1897;
 pub mod melee;
+pub mod nprng;
 pub mod objects;
 pub mod rgl;
+pub mod rgproj;
 pub mod rgrenades;
 pub mod rifles;
 pub mod scopes;
+pub mod shingunto;
 pub mod soldiers;
 pub mod tree;
+pub mod type100;
 pub mod type38;
 pub mod vehicles;
+pub mod w97;
 pub mod weapons;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
