@@ -1,6 +1,6 @@
 //! Producers P4: the BF1943 family drivers ([`crate::families`]) as made entries - the effects and sounds
 //! (`bf1943_fx`), the weapons (`bf1943_weapons`), the vehicles (`bf1943_vehicles`) and the static objects
-//! (`bf1943_objects --wake`), from the player's stock BFBC2
+//! (`bf1943_objects --wake`) and the rifle grenade animations on one grenade seat (`anims.py`), from the player's stock BFBC2
 //! copy and BF1943 XBLA package, BFBC2's partition catalogue cached on disk (`dbxcatalogue::cache::in_work`).
 //!
 //! The effects driver runs first: the other drivers' references resolve to the partitions it ported. Its files are
@@ -15,7 +15,7 @@ use crate::Bf1943Error;
 use crate::families::{self, Ctx, Src};
 
 /// The families P4 makes, in the order they run.
-pub const FAMILIES: &[&str] = &["fx", "weapons", "vehicles", "objects"];
+pub const FAMILIES: &[&str] = &["fx", "weapons", "vehicles", "objects", "anims"];
 
 /// Every file under `dir`: (path relative to it with forward slashes, bytes), in path order.
 fn files_under(dir: &Path) -> Result<Vec<(String, Vec<u8>)>, Bf1943Error> {
@@ -130,6 +130,12 @@ pub fn produce_p4(
                 .map(|(n, d)| Made::new("objects", n, d)),
         );
         source.drop_memo();
+    }
+    if want("anims") {
+        log("P4 anims: the rifle grenade animations (anims.py)");
+        let out = families::rgl::build_anims(&ctx)?;
+        rep.made
+            .extend(out.files.into_iter().map(|(n, d)| Made::new("weapons", n, d)));
     }
     Ok(rep)
 }

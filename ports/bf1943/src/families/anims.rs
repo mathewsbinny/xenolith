@@ -88,6 +88,128 @@ pub fn duration(pc: &[u8], what: &str) -> Result<f64, Bf1943Error> {
         .map_or_else(|| fail(format!("{what}: no animation duration")), Ok)
 }
 
+/// `granny.shift(g, bone, rest, by, ramp)` on a PC animation: the bone's position track in every animation moved by
+/// `by`, or so that its last key is at `rest`; the resource with its CRC recomputed (`g.to_bytes()`).
+///
+/// # Errors
+/// A file that does not read, no such track, or a curve the plan does not take (the Python's reference raises).
+#[allow(
+    clippy::too_many_lines,
+    reason = "granny.shift with shift_position and _apply, step for step"
+)]
+pub fn shift(
+    data: &[u8],
+    bone: &str,
+    rest: Option<[f64; 3]>,
+    by: Option<[f64; 3]>,
+    ramp: bool,
+    what: &str,
+) -> Result<Vec<u8>, Bf1943Error> {
+    let g = Granny::parse(data).map_err(|e| gerr(what, e))?;
+    let root = g.root(64).map_err(|e| gerr(what, e))?;
+    let mut out = data.to_vec();
+    let mut found = false;
+    let anims = object(&root)
+        .and_then(|o| field(&g, o, b"Animations"))
+        .map_or(&[][..], list);
+    for an in anims.iter().filter_map(object) {
+        for tg in field(&g, an, b"TrackGroups")
+            .map_or(&[][..], list)
+            .iter()
+            .filter_map(object)
+        {
+            for t in field(&g, tg, b"TransformTracks")
+                .map_or(&[][..], list)
+                .iter()
+                .filter_map(object)
+            {
+                if text(&g, field(&g, t, b"Name")).as_deref() != Some(bone) {
+                    continue;
+                }
+                found = true;
+                let cdv = field(&g, t, b"PositionCurve")
+                    .and_then(object)
+                    .and_then(|c| field(&g, c, b"CurveData"));
+                let Some(cd) = cdv.and_then(object) else {
+                    return fail(format!("{what}: {bone} has no position curve"));
+                };
+                let c = curve(&g, cdv)?;
+                let keys = gedit::curve_keys(c.as_ref()).map_err(|e| gerr(what, e))?;
+                let last = keys.last().map_or([0.0; 3], |k| {
+                    [
+                        k.1.first().copied().unwrap_or(0.0),
+                        k.1.get(1).copied().unwrap_or(0.0),
+                        k.1.get(2).copied().unwrap_or(0.0),
+                    ]
+                });
+                let delta = match (rest, by) {
+                    (Some(r), _) => [r[0] - last[0], r[1] - last[1], r[2] - last[2]],
+                    (None, Some(b)) => b,
+                    (None, None) => return fail(format!("{what}: shift without rest or by")),
+                };
+                if !delta.iter().any(|x| x.abs() > 1e-6) {
+                    continue;
+                }
+                let Some(c) = c else {
+                    return fail(format!("{what}: {bone}: no curve"));
+                };
+                let Some((puts, _)) = gedit::shift_plan(&c, delta, ramp) else {
+                    return fail(format!("{what}: {bone}: the shift plan refuses this curve"));
+                };
+                let mut arrays: HashMap<&str, (u32, u64)> = HashMap::new();
+                for p in &puts {
+                    let (sec, base) = cd.at;
+                    let member = g
+                        .member_offset(cd.tref, p.name.as_bytes())
+                        .map_err(|e| gerr(what, e))?
+                        .map_or_else(|| fail(format!("{what}: no member {}", p.name)), Ok)?;
+                    let (sec, off) = match p.element {
+                        None => (sec, base + member),
+                        Some(el) => {
+                            let a = if let Some(a) = arrays.get(p.name) {
+                                *a
+                            } else {
+                                let Some(r) = g.ptr(sec, base + member + 4) else {
+                                    return fail(format!("{what}: {} has no elements", p.name));
+                                };
+                                let a = (r.0, u64::from(r.1));
+                                arrays.insert(p.name, a);
+                                a
+                            };
+                            (a.0, a.1 + el)
+                        }
+                    };
+                    let at = g.section_at.get(sec as usize).copied().unwrap_or(0) + off;
+                    let mut bytes = Vec::new();
+                    #[allow(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "struct.pack of the plan's values"
+                    )]
+                    for v in &p.values {
+                        match p.fmt {
+                            "<3f" | "<f" => bytes.extend_from_slice(&(*v as f32).to_le_bytes()),
+                            "<H" => bytes.extend_from_slice(&(*v as u16).to_le_bytes()),
+                            "<B" => bytes.push(*v as u8),
+                            f => return fail(format!("{what}: put format {f}")),
+                        }
+                    }
+                    let at = usize::try_from(at).unwrap_or(usize::MAX);
+                    let Some(w) = out.get_mut(at..at.saturating_add(bytes.len())) else {
+                        return fail(format!("{what}: a put past the end"));
+                    };
+                    w.copy_from_slice(&bytes);
+                }
+            }
+        }
+    }
+    if !found {
+        return fail(format!("{what}: no track {bone}"));
+    }
+    let crc_from = usize::try_from(g.crc_from).unwrap_or(usize::MAX);
+    gedit::with_crc(&out, g.gr2, crc_from, g.total as usize).map_or_else(|| fail(format!("{what}: the CRC")), Ok)
+}
+
 /// `items(v)` read as floats (ints converted), `None` for a value that is no list.
 fn floats_of(v: Option<&Value<'_>>) -> Result<Option<Vec<f64>>, ()> {
     match v {
