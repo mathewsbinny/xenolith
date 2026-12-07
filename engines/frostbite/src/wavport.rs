@@ -321,6 +321,37 @@ pub struct SoldierSoundReport {
     pub dbxs_copied: usize,
     /// Whether `Objects/Soldiers/Common/DefaultSoldierSound_Vietnam.dbx` was rewired to BF1943's chains.
     pub vietnam_rewired: bool,
+    /// Wave partitions a ported chain references outside the prefixes, ported with it (BF43-FIX-14), by name.
+    pub referenced_waves: Vec<String>,
+}
+
+/// The partitions a `.dbx` references by path (`<partition>/<instance guid>`), lower-case, in first-seen order.
+#[must_use]
+pub fn referenced_partitions(dbx: &[u8]) -> Vec<String> {
+    let Ok(xml) = crate::dbx::to_xml(dbx) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = xml.as_str();
+    while let Some(i) = rest.find("ref=\"") {
+        rest = &rest[i + 5..];
+        let Some(end) = rest.find('"') else { break };
+        if let Some((part, _guid)) = rest[..end].rsplit_once('/') {
+            let p = part.to_ascii_lowercase();
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+/// `name` lower-case with forward slashes, and the same without its extension (the partition).
+fn key_and_partition(name: &str) -> (String, String) {
+    let key = name.to_ascii_lowercase().replace('\\', "/");
+    let part = key.rsplit_once('.').map_or_else(|| key.clone(), |(p, _)| p.to_owned());
+    (key, part)
 }
 
 /// Returns `true` if `name` belongs to BF1943's native soldier sound chains (`CV12b`).
@@ -377,8 +408,45 @@ pub fn rewire_soldier_sound_xml(xml: &str) -> (String, usize) {
     (out, hits)
 }
 
+/// One Xbox entry into the PC bundle (a `Wave` converted to EA-XAS, a `.dbx` copied), replacing a same-named entry
+/// (a *deleted* marker included); `false` when it is neither or its wave failed to convert.
+fn port_entry(
+    e: &crate::fbrb::BundleEntry,
+    pc: &mut crate::fbrb::Bundle,
+    existing: &mut std::collections::HashMap<String, usize>,
+    rep: &mut SoldierSoundReport,
+) -> bool {
+    let key = key_and_partition(&e.name).0;
+    let entry = if e.type_name == "Wave" {
+        let Some(pc_wave) = convert(&e.data, "bf1943", &[None, None, None], 0) else {
+            rep.waves_failed += 1;
+            return false;
+        };
+        rep.waves_converted += 1;
+        crate::fbrb::BundleEntry::new(e.name.clone(), "Wave", pc_wave)
+    } else if std::path::Path::new(&key)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
+    {
+        rep.dbxs_copied += 1;
+        crate::fbrb::BundleEntry::new(e.name.clone(), e.type_name.clone(), e.data.clone())
+    } else {
+        return false;
+    };
+    if let Some(&idx) = existing.get(&key) {
+        if let Some(slot) = pc.entries.get_mut(idx) {
+            *slot = entry;
+        }
+    } else {
+        existing.insert(key, pc.entries.len());
+        pc.entries.push(entry);
+    }
+    true
+}
+
 /// Ports BF1943's native soldier sound chains and EA-XMA waves from Xbox `levels-common-00.fbrb`
-/// into a PC `ww2_common/level-00.fbrb` bundle, retiring the Vietnam soldier sound stand-in (`CV12b`).
+/// into a PC `ww2_common/level-00.fbrb` bundle, retiring the Vietnam soldier sound stand-in (`CV12b`), with every
+/// wave partition those chains reference (BF43-FIX-14).
 ///
 /// # Errors
 /// Returns an error if XML reimport of `DefaultSoldierSound_Vietnam.dbx` fails.
@@ -394,40 +462,57 @@ pub fn port_bf1943_soldier_sounds(
         .map(|(i, e)| (e.name.to_ascii_lowercase().replace('\\', "/"), i))
         .collect();
 
+    // the partitions the PC bundle holds live before the port (a *deleted* marker holds nothing)
+    let pc_live: std::collections::HashSet<String> = pc_ww2_common
+        .entries
+        .iter()
+        .filter(|e| !e.is_deleted())
+        .map(|e| key_and_partition(&e.name).1)
+        .collect();
+
+    let mut ported: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut chains: Vec<&crate::fbrb::BundleEntry> = Vec::new();
     for e in &xbox_common.entries {
         if e.flags == 0 || !is_bf1943_soldier_sound_entry(&e.name) {
             continue;
         }
-        let key = e.name.to_ascii_lowercase().replace('\\', "/");
-        if e.type_name == "Wave" {
-            let Some(pc_wave) = convert(&e.data, "bf1943", &[None, None, None], 0) else {
-                rep.waves_failed += 1;
+        if port_entry(e, pc_ww2_common, &mut existing, &mut rep) {
+            let (key, part) = key_and_partition(&e.name);
+            if std::path::Path::new(&key)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
+            {
+                chains.push(e);
+            }
+            ported.insert(part);
+        }
+    }
+
+    // BF43-FIX-14: a ported chain's samplers name their waves by partition, and a wave outside the prefixes was left
+    // behind (Parachute_Activate's loop and end waves: the engine read a null Wave and crashed when a soldier left a
+    // vehicle in the air). Every wave partition a ported chain references, held by the Xbox bundle and not live in the
+    // PC bundle, is ported with it.
+    let mut xb_parts: std::collections::HashMap<String, Vec<&crate::fbrb::BundleEntry>> =
+        std::collections::HashMap::new();
+    for e in xbox_common.entries.iter().filter(|e| e.flags != 0) {
+        xb_parts.entry(key_and_partition(&e.name).1).or_default().push(e);
+    }
+    for chain in chains {
+        for part in referenced_partitions(&chain.data) {
+            if ported.contains(&part) || pc_live.contains(&part) {
+                continue;
+            }
+            let Some(entries) = xb_parts.get(&part) else {
                 continue;
             };
-            let entry = crate::fbrb::BundleEntry::new(e.name.clone(), "Wave", pc_wave);
-            if let Some(&idx) = existing.get(&key) {
-                if let Some(slot) = pc_ww2_common.entries.get_mut(idx) {
-                    *slot = entry;
-                }
-            } else {
-                existing.insert(key, pc_ww2_common.entries.len());
-                pc_ww2_common.entries.push(entry);
+            if !entries.iter().any(|e| e.type_name == "Wave") {
+                continue;
             }
-            rep.waves_converted += 1;
-        } else if std::path::Path::new(&key)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dbx"))
-        {
-            let entry = crate::fbrb::BundleEntry::new(e.name.clone(), e.type_name.clone(), e.data.clone());
-            if let Some(&idx) = existing.get(&key) {
-                if let Some(slot) = pc_ww2_common.entries.get_mut(idx) {
-                    *slot = entry;
-                }
-            } else {
-                existing.insert(key, pc_ww2_common.entries.len());
-                pc_ww2_common.entries.push(entry);
+            for e in entries {
+                port_entry(e, pc_ww2_common, &mut existing, &mut rep);
             }
-            rep.dbxs_copied += 1;
+            ported.insert(part.clone());
+            rep.referenced_waves.push(part);
         }
     }
 
@@ -451,6 +536,125 @@ pub fn port_bf1943_soldier_sounds(
 #[cfg(test)]
 mod cv12b_tests {
     use super::*;
+    use crate::dbx::{self, DbxFile, Element};
+    use crate::fbrb::{Bundle, BundleEntry};
+
+    /// A chain shaped like BF1943's `Parachute_Activate`: three wave map entries naming their waves by partition.
+    fn parachute_chain() -> Result<Vec<u8>, dbx::DbxError> {
+        let mut f = DbxFile::default();
+        let mut items = Vec::new();
+        for (guid, wave) in [
+            (
+                "19849C8E",
+                "sound/character/equipment/parachute_activate_1_wave/b369f02a-7468-48e5-9449-f3fae3a2887e",
+            ),
+            (
+                "A5508B0C",
+                "sound/character/equipment/parachute_loop_1_wave/631d732c-f053-4203-aee0-7633eca0723a",
+            ),
+            (
+                "81B788DC",
+                "Sound/Character/Equipment/Parachute_End_1_Wave/7ea10408-9bc8-42a1-9e53-4c631ddb7a85",
+            ),
+        ] {
+            let w = Element::text(&mut f, "field", &[("ref", wave), ("name", "Wave")], "");
+            items.push(Element::container(
+                &mut f,
+                "instance",
+                &[("guid", guid), ("type", "Audio.SamplerWaveMapEntry")],
+                vec![w],
+            ));
+        }
+        let local = Element::text(
+            &mut f,
+            "field",
+            &[("ref", "07ac7e04-db62-46b6-a41b-bcd8699eb32c"), ("name", "G")],
+            "",
+        );
+        items.push(Element::container(
+            &mut f,
+            "instance",
+            &[("guid", "7E2CB8AB")],
+            vec![local],
+        ));
+        let part = Element::container(&mut f, "partition", &[("guid", "4F2D7937")], items);
+        f.roots.push(part);
+        dbx::write(&f)
+    }
+
+    #[test]
+    fn referenced_partitions_names_each_external_partition_once() -> Result<(), dbx::DbxError> {
+        assert_eq!(
+            referenced_partitions(&parachute_chain()?),
+            vec![
+                "sound/character/equipment/parachute_activate_1_wave".to_owned(),
+                "sound/character/equipment/parachute_loop_1_wave".to_owned(),
+                "sound/character/equipment/parachute_end_1_wave".to_owned(),
+            ]
+        );
+        assert_eq!(referenced_partitions(b"not a dbx"), Vec::<String>::new());
+        Ok(())
+    }
+
+    /// BF43-FIX-14: the waves a ported chain references come with it, also outside the prefixes; a wave the PC bundle
+    /// already holds live is kept, one behind a *deleted* marker is ported.
+    #[test]
+    fn port_brings_the_waves_a_chain_references() -> Result<(), Box<dyn std::error::Error>> {
+        let wave_dbx =
+            |n: &str| BundleEntry::new(format!("sound/character/equipment/{n}.dbx"), "<non-resource>", vec![1]);
+        let xbox = Bundle {
+            entries: vec![
+                BundleEntry::new(
+                    "sound/character/equipment/parachute_activate.dbx",
+                    "<non-resource>",
+                    parachute_chain()?,
+                ),
+                wave_dbx("parachute_activate_1_wave"),
+                wave_dbx("parachute_loop_1_wave"),
+                BundleEntry::new(
+                    "Sound/Character/Equipment/Parachute_Loop_1_Wave.res",
+                    "Wave",
+                    vec![0; 8],
+                ),
+                wave_dbx("parachute_end_1_wave"),
+                BundleEntry::new("Sound/Character/Equipment/Parachute_End_1_Wave.res", "Wave", vec![0; 8]),
+            ],
+            ..Bundle::default()
+        };
+        let mut pc = Bundle {
+            entries: vec![
+                BundleEntry::marker("sound/character/equipment/parachute_loop_1_wave.dbx"),
+                BundleEntry::new(
+                    "sound/character/equipment/parachute_end_1_wave.dbx",
+                    "<non-resource>",
+                    vec![2],
+                ),
+                BundleEntry::new("Sound/Character/Equipment/Parachute_End_1_Wave.res", "Wave", vec![3]),
+            ],
+            ..Bundle::default()
+        };
+        let rep = port_bf1943_soldier_sounds(&xbox, &mut pc)?;
+        assert_eq!(
+            rep.referenced_waves,
+            vec!["sound/character/equipment/parachute_loop_1_wave".to_owned()]
+        );
+        let names: Vec<&str> = pc
+            .entries
+            .iter()
+            .filter(|e| !e.is_deleted())
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(names.contains(&"sound/character/equipment/parachute_loop_1_wave.dbx"));
+        assert!(names.contains(&"sound/character/equipment/parachute_activate.dbx"));
+        // the PC bundle's own end wave stays as it was
+        let end = pc
+            .entries
+            .iter()
+            .find(|e| e.name.ends_with("parachute_end_1_wave.dbx"))
+            .ok_or("no end wave")?;
+        assert_eq!(end.data, vec![2]);
+        Ok(())
+    }
 
     #[test]
     fn rewire_soldier_sound_replaces_vietnam_chains_with_bf1943() {
