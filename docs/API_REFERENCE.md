@@ -110,7 +110,7 @@ The Frostbite 1 / 1.5 file formats: the bfbc2-tool-suite's `bc2-formats` readers
 * **`dbx`** — binary partitions: `parse` (owned `DbxFile`, strings as `StrId`s: `file.attr(e, ..)`, `file.child(e, ..)`, `file.text(e)`), `parse_tree` (borrowed), `to_xml` (identical to `DbxEdit xml`: floats as decimals), `write`, values (`value`, `numbers`, `floats`), and `edit::EditDbx` (edited in place by `NodeId`, written back byte for byte).
 * **`dbxedit`** — DbxEdit's model and commands: `read`, `serialize`, `convert` (export), `import` (its XML back, typed by a reference file and type files), editor commands, level check. New in XM3: **`reimport(xml, original)`** — DbxEdit's XML of a partition, edited, back to binary typed by the original (`import --like`).
 * **`xmlinst`**, **`apt`**, **`aptmodel`**, **`aptscan`**, **`bigf`**, **`zlib`**, **`varint`** — the suite's modules of the same names.
-* **Corpus tests** (`tests/corpus.rs`, `tests/fbrb_corpus.rs`) read a game copy only when `FROSTBITE_CORPUS_ROOT` names it (`--ignored`); `tests/data/dbx_xml_fingerprints.txt` holds DbxEdit's recorded XML digests (12-digit SHA-1 prefixes).
+* **Corpus tests** of the DBX and FbRB readers on a whole game copy live in the bfbc2-tool-suite (`rust/bc2-formats/tests/corpus.rs`, `fbrb_corpus.rs`, run by `bc2tools test game`): round TEST-PRUNE2 removed this crate's copies.
 
 ### `x360-frostbite` ([`engines/frostbite`](../engines/frostbite/src/lib.rs))
 Frostbite 1 / 1.5 engine-specific Xbox 360 → PC adapters (also re-exports `containers`, `xenos_texture`, `shader`, `havok`, `granny`, and `xma` when the `xma` feature is on).

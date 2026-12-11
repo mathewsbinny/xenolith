@@ -15,10 +15,6 @@ flate2.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-# the game-gated corpus test's fingerprints (tests/corpus.rs)
-sha1_smol.workspace = true
-# the corpus test finds the suite's data root as the suite does, its settings file included (tests/corpus.rs)
-serde_json.workspace = true
 
 [lints]
 workspace = true

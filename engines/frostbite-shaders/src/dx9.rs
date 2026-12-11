@@ -1263,45 +1263,6 @@ mod tests {
         assert!(!zero_idiom("float4((abs(r0.xxxx)) > (lit2.xxxx))", &lits));
     }
 
-    /// `XENOLITH_PACK_DUMPS=<folder>` of `pack_vs_*` / `pack_ps_*` (a build's `XENOLITH_HLSL_DUMP`): each pair's
-    /// live lanes and packed slots, printed (a measuring aid, not a check).
-    #[test]
-    #[ignore = "reads a local dump folder"]
-    #[allow(clippy::print_stdout, reason = "a measuring aid: it prints, it checks nothing")]
-    fn rx_bc1_7_dump_counts() {
-        let Some(dir) = std::env::var_os("XENOLITH_PACK_DUMPS") else {
-            return;
-        };
-        let mut names: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .collect();
-        names.sort();
-        for vp in names.iter().filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("pack_vs_"))
-        }) {
-            let pp = vp.with_file_name(
-                vp.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace("pack_vs_", "pack_ps_"),
-            );
-            let (v, p) = (
-                std::fs::read_to_string(vp).unwrap(),
-                std::fs::read_to_string(&pp).unwrap(),
-            );
-            let live = ps_live_lanes(&p, "i").map(|s| s.len());
-            let paths = vs_export_values(&v).map(|m| m.values().next().map_or(0, Vec::len));
-            let got = pack_interpolators(&v, &p).map(|(nv, np)| {
-                let packed = nv.matches("    o.p").count();
-                (packed, np.matches("= -i.p").count())
-            });
-            println!("{}: live {live:?} paths {paths:?} -> {got:?}", vp.display());
-        }
-    }
-
     #[test]
     fn scr7b_traces_unswizzled_ps_reg_inits_for_per_channel_liveness() {
         // 11 interpolators (44 components) initialized as bare `r<k> = i.t<k>;` (as hlsl.rs emits),

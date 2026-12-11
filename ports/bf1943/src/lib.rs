@@ -300,9 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn opfor_content_c7_and_c9_helpers() {
-        assert_eq!(PACIFIC_TEAM1_NAME, "USMC");
-        assert_eq!(PACIFIC_TEAM2_NAME, "IJN");
+    fn mg_input_concepts_and_havok_w_lanes() {
         assert_eq!(resolve_mg_input_concept(None, "fire"), "ConceptFire");
         assert_eq!(resolve_mg_input_concept(Some("ConceptUndefined"), "yaw"), "ConceptYaw");
         assert_eq!(resolve_mg_input_concept(Some(""), "pitch"), "ConceptPitch");

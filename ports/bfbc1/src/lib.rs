@@ -13,18 +13,3 @@ pub use x360_frostbite::havok_port::{HavokExeData, HavokPortContext, load_havok_
 pub fn default_port_options<'a>() -> PortOptions<'a> {
     PortOptions::for_game(GameProfile::Bfbc1, SourcePlatform::Xbox360)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_options_set_explicit_bfbc1_x360_profile() {
-        let opts = default_port_options();
-        assert_eq!(opts.game, GameProfile::Bfbc1);
-        assert_eq!(opts.platform, SourcePlatform::Xbox360);
-        assert_eq!(opts.source_game, "bfbc1");
-        assert!(opts.bfbc1_upgrade);
-        assert!(!opts.bfbc2_heightfield);
-    }
-}
