@@ -1027,6 +1027,26 @@ mod tests {
     use super::*;
     use crate::dbx::{self, DbxFile, Element};
 
+    /// Each game's profile flags (moved from `ports/bfbc1`'s facade test, round TEST-PRUNE2): BFBC1 upgrades its
+    /// Frostbite 1.0 data and has no BFBC2 height field; BFBC2 the reverse; BF1943 neither.
+    #[test]
+    fn each_games_profile_flags() {
+        for (game, upgrade, heightfield) in [
+            (GameProfile::Bfbc1, true, false),
+            (GameProfile::Bfbc2, false, true),
+            (GameProfile::Bf1943, false, false),
+        ] {
+            let o = PortOptions::for_game(game, SourcePlatform::Xbox360);
+            assert_eq!((o.game, o.platform), (game, SourcePlatform::Xbox360));
+            assert_eq!(o.source_game, game.as_str());
+            assert_eq!(
+                (o.bfbc1_upgrade, o.bfbc2_heightfield),
+                (upgrade, heightfield),
+                "{game:?}"
+            );
+        }
+    }
+
     /// A console `AnimTreeInfo` with two nodes: a BFBC1 `TripleStateNodeInfo` (two floats, then the pre / loop /
     /// post / else children 1, 1, 0xFFFF, 0xFFFF and parameter 3) and an `AutoEndingLoopNodeInfo` (child 0, else
     /// none, parameter 5, restart byte 1).
