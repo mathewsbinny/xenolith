@@ -2,7 +2,7 @@
 
 ## 1. Prerequisites
 
-* **Rust toolchain:** Rust `1.100.0` (automatically selected by [`rust-toolchain.toml`](../rust-toolchain.toml) via `rustup`).
+* **Rust toolchain:** Rust `1.100.0` (automatically selected by [`rust-toolchain.toml`](../../rust-toolchain.toml) via `rustup`).
 * **Platform:** Pure Rust, with no C/C++ or Python build dependencies. It is built and tested on Windows; other platforms are untested (checked 2026-11-28). `compile-xenos-shaders` also needs Microsoft's `fxc.exe` (from the Windows SDK, or named by the `FXC_PATH` environment variable).
 
 ## 2. Build, Test, Lint, and Docs

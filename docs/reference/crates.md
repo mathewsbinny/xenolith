@@ -10,7 +10,7 @@ cargo doc --workspace --no-deps --open
 
 ## 1. Platform Layer (`platform/`)
 
-### `x360-containers` ([`platform/x360-containers`](../platform/x360-containers/src/lib.rs))
+### `x360-containers` ([`platform/x360-containers`](../../platform/x360-containers/src/lib.rs))
 Read-only parsers for Xbox 360 storage containers.
 
 * **`stfs`** — Xbox 360 STFS packages (`CON `, `PIRS`, `LIVE`), read through any `Read + Seek` source.
@@ -26,7 +26,7 @@ Read-only parsers for Xbox 360 storage containers.
 
 ---
 
-### `x360-xma` ([`platform/x360-xma`](../platform/x360-xma/src/lib.rs)) *(LGPL-2.1-or-later)*
+### `x360-xma` ([`platform/x360-xma`](../../platform/x360-xma/src/lib.rs)) *(LGPL-2.1-or-later)*
 Pure-Rust XMA2 audio decoder.
 
 * **Types:** `Decoded { planar: Vec<Vec<f32>>, errors: u32 }` (`errors`: the errors FFmpeg would have logged; the sample rate is the RIFF's, `Riff::rate`), `Riff<'a> { channels, rate, byte_rate, streams, data }`, `Error`.
@@ -38,7 +38,7 @@ Pure-Rust XMA2 audio decoder.
 
 ---
 
-### `x360-xenos-texture` ([`platform/x360-xenos-texture`](../platform/x360-xenos-texture/src/lib.rs))
+### `x360-xenos-texture` ([`platform/x360-xenos-texture`](../../platform/x360-xenos-texture/src/lib.rs))
 Engine-agnostic Xbox 360 Xenos GPU texture untiler and format decoder.
 
 * **Types:**
@@ -56,7 +56,7 @@ Engine-agnostic Xbox 360 Xenos GPU texture untiler and format decoder.
 
 ---
 
-### `x360-xenos-shader` ([`platform/x360-xenos-shader`](../platform/x360-xenos-shader/src/lib.rs))
+### `x360-xenos-shader` ([`platform/x360-xenos-shader`](../../platform/x360-xenos-shader/src/lib.rs))
 Xbox 360 XDK shader container parser, Xenos microcode disassembler, HLSL translator, and CPU reference interpreter.
 
 * **`xenos`** — XDK container & microcode parser.
@@ -77,7 +77,7 @@ Xbox 360 XDK shader container parser, Xenos microcode disassembler, HLSL transla
 
 ## 2. Middleware Layer (`middleware/`)
 
-### `x360-havok` ([`middleware/havok`](../middleware/havok/src/lib.rs))
+### `x360-havok` ([`middleware/havok`](../../middleware/havok/src/lib.rs))
 Havok Physics middleware tools (4.6 / 5.5).
 
 * **`packfile`** — Havok packfile parser, pointer fixups, collision triangle extraction (`triangles`), and reflection (`packfile::reflect`).
@@ -90,7 +90,7 @@ Havok Physics middleware tools (4.6 / 5.5).
 
 ---
 
-### `x360-granny` ([`middleware/granny`](../middleware/granny/src/lib.rs))
+### `x360-granny` ([`middleware/granny`](../../middleware/granny/src/lib.rs))
 RAD Game Tools Granny 2 (`.gr2`) skeleton and animation tools.
 
 * **`format`** — PC & Xbox 360 `.gr2` parser (`Granny`), object tree reader, bone tables (`bone_table`, `renumber`, `TableKind`).
@@ -103,8 +103,8 @@ RAD Game Tools Granny 2 (`.gr2`) skeleton and animation tools.
 
 ## 3. Engine Adapters (`engines/`)
 
-### `frostbite-core` ([`engines/frostbite-core`](../engines/frostbite-core/src/lib.rs))
-The Frostbite 1 / 1.5 file formats: the bfbc2-tool-suite's `bc2-formats` readers and writers, moved in round XM3 (2026-11-28, from the suite's commit 13f467a2) with their tests, unchanged but for the crate name; MIT, no Xbox 360 or LGPL dependency. Their rules are the suite's normative spec (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`); the proof of the move is [BENCHMARKS.md](BENCHMARKS.md#xm3).
+### `frostbite-core` ([`engines/frostbite-core`](../../engines/frostbite-core/src/lib.rs))
+The Frostbite 1 / 1.5 file formats: the bfbc2-tool-suite's `bc2-formats` readers and writers, moved in round XM3 (2026-11-28, from the suite's commit 13f467a2) with their tests, unchanged but for the crate name; MIT, no Xbox 360 or LGPL dependency. Their rules are the suite's normative spec (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`); the proof of the move is [BENCHMARKS.md](../../BENCHMARKS.md#xm3).
 
 * **`fbrb`** — `.fbrb` bundles: `read_header`, `extract`, `read`, `pack` (zlib's deflate ported byte for byte, DICE's padded layouts, the size2 rules), `pack_dir` / `parse_manifest` (FbrbTool's unpacked form), `netgzip` (.NET's gzip reader). New in XM3: **`Bundle`** / **`BundleEntry`** — a whole bundle in memory (`Bundle::parse`, `to_bytes`, `to_bytes_zipped`, `entry` / `entry_mut` by case-insensitive name, later entry winning), written back in the layout it had (`detect_layout`: FbrbTool's layout tokens) with each entry's size2 kept while its data is unchanged; `BundleEntry::new`, `marker`, `with_flags`, `read_size2`, `size2`.
 * **`dbx`** — binary partitions: `parse` (owned `DbxFile`, strings as `StrId`s: `file.attr(e, ..)`, `file.child(e, ..)`, `file.text(e)`), `parse_tree` (borrowed), `to_xml` (identical to `DbxEdit xml`: floats as decimals), `write`, values (`value`, `numbers`, `floats`), and `edit::EditDbx` (edited in place by `NodeId`, written back byte for byte).
@@ -112,7 +112,7 @@ The Frostbite 1 / 1.5 file formats: the bfbc2-tool-suite's `bc2-formats` readers
 * **`xmlinst`**, **`apt`**, **`aptmodel`**, **`aptscan`**, **`bigf`**, **`zlib`**, **`varint`** — the suite's modules of the same names.
 * **Corpus tests** of the DBX and FbRB readers on a whole game copy live in the bfbc2-tool-suite (`rust/bc2-formats/tests/corpus.rs`, `fbrb_corpus.rs`, run by `bc2tools test game`): round TEST-PRUNE2 removed this crate's copies.
 
-### `x360-frostbite` ([`engines/frostbite`](../engines/frostbite/src/lib.rs))
+### `x360-frostbite` ([`engines/frostbite`](../../engines/frostbite/src/lib.rs))
 Frostbite 1 / 1.5 engine-specific Xbox 360 → PC adapters (also re-exports `containers`, `xenos_texture`, `shader`, `havok`, `granny`, and `xma` when the `xma` feature is on).
 
 * **Cargo features:** `default = ["xma"]`. With `default-features = false` the crate links no LGPL code; the XMA2-backed audio paths (`wavport`, Wave porting in `bundle_port`) need `xma`.
@@ -140,8 +140,8 @@ Frostbite 1 / 1.5 engine-specific Xbox 360 → PC adapters (also re-exports `con
 
 ## 4. Applications (`apps/`)
 
-### `xenolith` ([`apps/xenolith`](../apps/xenolith/src/main.rs))
-Desktop GUI & headless CLI (`target/release/xenolith.exe`) built with `eframe`, `egui`, `egui_dock`, and [`design/tokens.json`](../design/tokens.json).
+### `xenolith` ([`apps/xenolith`](../../apps/xenolith/src/main.rs))
+Desktop GUI & headless CLI (`target/release/xenolith.exe`) built with `eframe`, `egui`, `egui_dock`, and [`design/tokens.json`](../../design/tokens.json).
 
 * **Cargo features:** `default = ["frostbite", "xma"]` (disable `xma` for a strictly MIT-only build).
 * **Modules:**
