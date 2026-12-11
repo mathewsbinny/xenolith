@@ -1,10 +1,28 @@
-# Middleware Converters
+---
+title: middleware
+type: readme
+audience: developer
+status: current
+owner: workspace
+last-reviewed: 2026-12-11
+---
+# middleware
 
-Engine-agnostic converters for third-party middleware commonly shipped in Xbox 360 titles.
+Each folder here is a crate for one third-party middleware's files, the same in every Xbox 360 game that licensed
+it. These crates know no engine: engine facts reach them as parameters.
 
-## Current Middlewares
-- `havok/` (`x360-havok`) — Havok Physics packfiles (4.6 / 5.5), data-driven endian conversion, MOPP trees
-- `granny/` (`x360-granny`) — RAD Game Tools Granny 2 (`.gr2`) skeletons, animations, BE -> LE conversion, curves & CRC
+## Layout
+| Path | Crate | What |
+|---|---|---|
+| `havok/` | `x360-havok` | Havok Physics packfiles (4.6 and 5.5): reading, Xbox 360 to PC conversion, MOPP trees, 4.6 to 5.5 porting |
+| `granny/` | `x360-granny` | RAD Game Tools Granny 2 (`.gr2`): reading, big-endian to little-endian conversion, curves and CRC |
 
-## Planned / Candidate Middlewares
-Add new crates side by side here as needed (e.g. `physx/`, `morpheme/`, `facefx/`, `bink/`, `wwise/`, `scaleform/`).
+## Tests
+```powershell
+cargo test --locked -p x360-havok -p x360-granny
+```
+
+## See also
+- [Crates](../docs/reference/crates.md): the modules of each crate.
+- [Add an engine or a middleware crate](../docs/how-to/add-an-engine.md).
+- [Engine and middleware survey](../docs/explanation/engine-and-middleware-survey.md): candidate middleware.

@@ -1,173 +1,147 @@
-# Quick Start Guide
-
-## 1. Prerequisites
-
-* **Rust toolchain:** Rust `1.100.0` (automatically selected by [`rust-toolchain.toml`](../../rust-toolchain.toml) via `rustup`).
-* **Platform:** Pure Rust, with no C/C++ or Python build dependencies. It is built and tested on Windows; other platforms are untested (checked 2026-11-28). `compile-xenos-shaders` also needs Microsoft's `fxc.exe` (from the Windows SDK, or named by the `FXC_PATH` environment variable).
-
-## 2. Build, Test, Lint, and Docs
-
-Run all commands from the repository root (`xenolith/`):
-
-```powershell
-# Run all unit, property (proptest), integration, and doc tests
-cargo test
-
-# Enforce strict pedantic Clippy lints and zero warnings
-cargo clippy --all-targets -- -D warnings
-
-# Generate and open full HTML API documentation
-$env:RUSTDOCFLAGS="-D warnings"
-cargo doc --workspace --no-deps --open
-
-# Check formatting
-cargo fmt --check
-
-# MIT-only build: no x360-xma (LGPL-2.1-or-later) in the dependency graph
-cargo build -p xenolith --no-default-features --features frostbite
-cargo tree -p xenolith --no-default-features --features frostbite   # must not list x360-xma
-```
-
-### Golden Ratchet & Regression Testing
-
-Xenolith uses a two-tier **one-way golden ratchet** to prevent regressions while locking in accuracy, coverage, and performance gains:
-
-* **Tier 1 (always-on in `cargo test` and CI, zero game assets):**
-  * `platform/x360-xenos-shader/tests/golden_ratchet.rs` (`tests/data/xenos_synthetic_golden.json`) — locks disassembly, HLSL (Dx10/11, SM3/Dx9, `grad_from_base`, `absent_inputs`, forward jumps), and CPU interpreter outputs.
-  * `platform/x360-xma/tests/golden_ratchet.rs` (`tests/data/xma_synthetic_golden.json`) — locks `to_s16` rounding/saturation and `decode_riff` refusal contracts.
-  * `engines/frostbite-shaders/tests/shader_ratchet.rs` (`tests/data/shader_ratchet.json`) — validates ratchet invariants and the committed baseline manifest.
-* **Tier 2 (`#[ignore]`, local dev PC with game data):**
-  * Runs real-level shader builds (e.g. `bf1943/wake_island_s/donor`) against committed count/entry/timing baselines in `engines/frostbite-shaders/tests/data/shader_ratchet.json`. Any dropped translated count, increased `donor_sampler_states`, or newly failing entry fails immediately — even if `XENOLITH_UPDATE_GOLDENS=1` is set.
-
-```powershell
-# Tier 2 real-data shader ratchet (fails on regressions or unrecorded improvements)
-cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
-
-# Also enforce/ratchet wall-clock max_ms ceiling
-$env:XENOLITH_CHECK_PERF='1'; cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
-
-# Lock in an intentional improvement (ratchet goldens upward; regressions remain blocked
-# unless $env:XENOLITH_ALLOW_REGRESSION='1' is also explicitly set)
-$env:XENOLITH_UPDATE_GOLDENS='1'; cargo test --release -p x360-frostbite-shaders --test shader_ratchet -- --ignored
-```
-
-### Launching Xenolith (Desktop GUI & Headless CLI)
-
-```powershell
-# Run desktop GUI in development mode
-cargo run -p xenolith
-
-# Build standalone release executable (GUI when run with no args, CLI when passed a subcommand)
-cargo build --release -p xenolith
-.\target\release\xenolith.exe
-
-# Headless CLI examples
-.\target\release\xenolith.exe inspect level-00.fbrb
-.\target\release\xenolith.exe port-fbrb --bfbc1 --havok-exe BFBC2Game.exe --havok-template havok_550_master_template.res level-00.fbrb level-00.pc.fbrb
-.\target\release\xenolith.exe dedup-fbrb level-00.pc.fbrb mp_common_level-00.fbrb level-00.dedup.fbrb
-.\target\release\xenolith.exe port-streaming-sounds --waves level-00.fbrb streaming_sounds-00.fbrb streaming_sounds.pc.fbrb
-.\target\release\xenolith.exe repack-sns music.sns music.pc.sns
-.\target\release\xenolith.exe compile-xenos-shaders --profile dx9 Single.res out_dx9/
-.\target\release\xenolith.exe compile-xenos-shaders --profile dx10 Single.res out_dx10/
-.\target\release\xenolith.exe upgrade-dbx old.dbx upgraded.dbx
-.\target\release\xenolith.exe dbx-to-xml level.dbx level.xml
-.\target\release\xenolith.exe xml-to-dbx level.xml level.dbx
-.\target\release\xenolith.exe upgrade-hpd bfbc1_pathdata.hpd pc_pathdata.hpd
-.\target\release\xenolith.exe make-sector-offsets sp_01_greenacres Infantry 0 0 sector_offsets.dbx
-.\target\release\xenolith.exe register-level startup-00.fbrb mp_beachhead_day1 MP_012GR
-.\target\release\xenolith.exe unwrap-bink greenacres.res greenacres.bik
-```
-
 ---
-
-## 3. Usage Examples
-
-### A. Untile a Raw Xbox 360 Xenos Texture (Engine-Agnostic)
-
-```rust
-use x360_xenos_texture::{SurfaceDesc, XenosFormat, untile};
-
-fn untile_dxt5(raw_tiled_payload: &[u8]) -> Result<Vec<u8>, x360_xenos_texture::TextureError> {
-    let desc = SurfaceDesc {
-        width: 512,
-        height: 512,
-        mips: 10,
-        slices: 1, // 6 for cube maps
-        format: XenosFormat::Dxt5,
-    };
-    let surface = untile(raw_tiled_payload, &desc)?;
-    println!("Mip 0 size: {} bytes", surface.level_sizes[0]);
-    Ok(surface.data)
-}
-```
-
-### B. Parse, Disassemble, Execute, and Translate an Xbox 360 Shader
-
-```rust
-use std::collections::BTreeMap;
-use x360_xenos_shader::{disasm, exec, hlsl, xenos};
-
-fn inspect_and_run_shader(xdk_blob: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Parse XDK container + Xenos microcode
-    let shader = xenos::parse(xdk_blob, Some(true))?;
-
-    // 2. Disassemble microcode
-    let listing = disasm::body(&shader, false, shader.is_pixel).join("\n");
-    println!("{listing}");
-
-    // 3. Execute pixel shader on 4 pixels on CPU
-    let inputs = BTreeMap::new();
-    let consts = BTreeMap::from([(0u32, [1.0, 0.5, 0.25, 1.0])]);
-    let textures = BTreeMap::new();
-    let result = exec::run(&shader, &inputs, &consts, &textures, 4, None, None)?;
-    println!("Surviving pixels: {:?}", result.alive);
-
-    // 4. Translate to Direct3D 10/11 HLSL
-    let iface = hlsl::Interface::new(Vec::new());
-    let hlsl_source = hlsl::translate(&shader, &iface)?;
-    println!("{hlsl_source}");
-    Ok(())
-}
-```
-
-### C. Decode an Xbox 360 XMA2 RIFF Audio Stream
-
-```rust
-fn decode_xma2_to_pcm16(riff_bytes: &[u8]) -> Result<(u32, Vec<i16>), x360_xma::Error> {
-    let rate = x360_xma::parse_riff(riff_bytes)?.rate; // the sample rate is the RIFF's
-    let decoded = x360_xma::decode_riff(riff_bytes)?;
-    let pcm16 = x360_xma::to_s16(&decoded.planar);
-    Ok((rate, pcm16))
-}
-```
-
-### D. Convert a Big-Endian Havok 5.5 Packfile to PC
-
-```rust
-use x360_havok::convert::{Classes, convert_packfile};
-
-fn convert_havok_to_pc(console_packfile: &[u8], classes: &Classes) -> Result<Vec<u8>, x360_havok::convert::HavokError> {
-    convert_packfile(console_packfile, 0, classes)
-}
-```
-
-### E. Convert a Frostbite `XenonTexture` to PC `ITexture`
-
-```rust
-fn convert_frostbite_texture(xenon_res: &[u8]) -> Result<Vec<u8>, x360_frostbite::texture::TextureError> {
-    x360_frostbite::texture::convert(xenon_res)
-}
-```
-
+title: Get started with xenolith
+type: tutorial
+audience: developer
+status: current
+owner: docs
+last-reviewed: 2026-12-11
 ---
+# Get started with xenolith
 
-## 4. Using Individual Crates in Your Own Project
+In this tutorial you build xenolith, run its tests, ask the `xenolith` binary what it supports, and then use one of
+its crates from a small program of your own. It takes about 20 minutes, most of it the first build. At the end you
+have a working checkout, a `xenolith.exe`, and a program that untiles an Xbox 360 texture.
 
-Because the workspace is a layered modular monolith, you can depend on only the crates you need (for example, an MIT-only project that wants Xenos texture untiling and shaders without `x360-xma`; `x360-frostbite` is MIT-only with `default-features = false`):
+No game files are needed: every test and every step here uses synthetic data.
 
-```toml
-[dependencies]
-x360-xenos-texture = { path = "../xenolith/platform/x360-xenos-texture" }
-x360-xenos-shader  = { path = "../xenolith/platform/x360-xenos-shader" }
-x360-frostbite     = { path = "../xenolith/engines/frostbite", default-features = false }
+## What you need
+- Windows 10 or 11, 64-bit. xenolith is built and tested on Windows only; other platforms are untested.
+- [rustup](https://rustup.rs/) and git. You don't install a Rust version yourself: `rust-toolchain.toml` pins
+  Rust 1.100.0, and rustup fetches it on the first `cargo` command.
+- About 6 GB of free disk space for the build folder.
+- Basic Rust: you know what a crate and `Cargo.toml` are.
+
+The commands are for PowerShell. `<owner>` is the GitHub account that hosts xenolith.
+
+## 1. Clone the repository
+
+```powershell
+git clone https://github.com/<owner>/xenolith.git
+cd xenolith
 ```
+
+The workspace has five folders of crates: `platform/`, `middleware/`, `engines/`, `ports/` and `apps/`.
+[Architecture](../explanation/architecture.md) explains why.
+
+## 2. Build and run the tests
+
+```powershell
+cargo test --workspace --locked
+```
+
+`--locked` makes cargo use the versions in `Cargo.lock` exactly, as CI does. The first run downloads the toolchain
+and the dependencies and builds every crate, which takes several minutes. Each test binary ends with a summary line.
+You should see only passing results, in this shape:
+
+```text
+test result: ok. <N> passed; 0 failed; <M> ignored; 0 measured; 0 filtered out; finished in <T>s
+```
+
+A few tests are marked ignored. They read real game files on a development machine and never run in CI (see
+[run the real-data tests](../how-to/run-the-real-data-tests.md)).
+
+## 3. Build the xenolith binary
+
+```powershell
+cargo build --release --locked -p xenolith
+```
+
+This builds `target\release\xenolith.exe`. Started with no arguments it opens the desktop window. Started with a
+subcommand it runs headless and exits with code 0 on success or 1 on an error.
+
+## 4. Ask the binary what it supports
+
+```powershell
+.\target\release\xenolith.exe contract
+```
+
+`contract` prints one line of JSON: the binary's version, the Cargo features it was built with, and the subcommands
+that other programs may rely on. Shortened, it reads:
+
+```text
+{"bfbc1_upgraders":["dbx-schema",...],"commands":["contract","port-fbrb",...],"contract_version":1,
+"features":{"frostbite":true,"xma":true},"package_version":"0.1.0","schema":"xenolith-cli-contract/1"}
+```
+
+`"xma":true` means the XMA2 audio decoder, which is licensed LGPL-2.1-or-later, is linked in. Every subcommand is
+listed in the [command-line reference](../reference/cli.md).
+
+## 5. Use a crate from your own program
+Each crate can be used on its own. Here you use `x360-xenos-texture`, which turns the Xbox 360's tiled texture
+layout into the linear layout a PC expects.
+
+1. Next to your xenolith checkout, create a new program:
+
+   ```powershell
+   cd ..
+   cargo new untile-demo
+   cd untile-demo
+   ```
+
+2. Add the crate to `Cargo.toml`, under `[dependencies]`. Use a released tag, so your build does not change when
+   xenolith's `main` does:
+
+   ```toml
+   [dependencies]
+   x360-xenos-texture = { git = "https://github.com/<owner>/xenolith.git", tag = "v0.3.1" }
+   ```
+
+   To use your local checkout instead, write `{ path = "../xenolith/platform/x360-xenos-texture" }`.
+
+3. Replace `src/main.rs` with:
+
+   ```rust
+   use x360_xenos_texture::{SurfaceDesc, XenosFormat, layout, untile};
+
+   fn main() -> Result<(), x360_xenos_texture::TextureError> {
+       // A 256 x 256 DXT1 texture with its full mip chain (9 levels), one slice.
+       let desc = SurfaceDesc { width: 256, height: 256, mips: 9, slices: 1, format: XenosFormat::Dxt1 };
+
+       // The console stores the levels tiled and padded; `layout` says how many bytes that takes.
+       let (_, tiled_size) = layout(desc.width, desc.height, desc.mips, desc.format, desc.slices);
+       let tiled = vec![0u8; tiled_size]; // stand-in for the bytes you read from a console file
+
+       let surface = untile(&tiled, &desc)?;
+       println!("tiled input: {tiled_size} bytes");
+       println!("linear output: {} bytes in {} levels", surface.data.len(), surface.level_sizes.len());
+       println!("level 0: {} bytes", surface.level_sizes[0]);
+       Ok(())
+   }
+   ```
+
+4. Run it:
+
+   ```powershell
+   cargo run
+   ```
+
+   You should see:
+
+   ```text
+   tiled input: 65536 bytes
+   linear output: 43704 bytes in 9 levels
+   level 0: 32768 bytes
+   ```
+
+The console copy is larger than the PC copy: the Xbox 360 stores each level in whole tiles and aligns the levels
+in memory, and the PC copy has neither.
+
+## What you built
+You built the whole workspace and ran its tests, built `xenolith.exe` and read its contract, and used one crate as a
+library. The same pattern works for every crate: depend on the one you need, by tag.
+
+## Next steps
+- [Crates](../reference/crates.md): what each crate does and how they depend on each other.
+- [Command line](../reference/cli.md): every `xenolith.exe` subcommand.
+- [Architecture](../explanation/architecture.md): the layers, the rules that keep them apart, and the licence split.
+- [CONTRIBUTING.md](../../CONTRIBUTING.md): the checks a change must pass.

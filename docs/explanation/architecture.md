@@ -1,137 +1,126 @@
-# Software Architecture & Design Specification
-
-**Project:** `xenolith` (Xbox 360 to PC Porting Toolkit)  
-**Language / Edition:** Rust 2024 (`rust-version = "1.100"`)  
-**Architecture Style:** Layered Modular Monolith (Cargo Workspace)
-
 ---
-
-## 1. Purpose & Scope
-
-`xenolith` is a pure-Rust library suite and desktop/CLI application for reading Xbox 360 media containers, decoding Xbox 360 hardware-specific formats (Xenos GPU textures, Xenos shaders, XMA2 audio), converting third-party middleware assets (Havok Physics, RAD Granny 2), and adapting those primitives to specific game engines (starting with Frostbite 1 / 1.5, and designed for side-by-side expansion to Unreal Engine 3, MT Framework, etc.).
-
-### Non-Goals
-* **No copyrighted game data or SDK headers** are stored in this repository. All tests operate on synthetic, self-contained binary inputs.
-* **No runtime dynamic `.dll` plugin ABI.** Extensibility is achieved through Cargo workspace crates, trait boundaries, and compile-time feature flags.
-* **No `unsafe` code** anywhere in the workspace (`unsafe_code = "deny"`).
-
+title: Architecture
+type: explanation
+audience: developer
+status: current
+owner: workspace
+last-reviewed: 2026-12-11
 ---
+# Architecture
 
-## 2. Three-Tier Layered Architecture
+This page explains how xenolith's crates are layered, which rules keep the layers apart, and how the licence split
+works. Read it before you add a crate, move code between crates, or add a dependency.
 
-The repository is divided into three strict horizontal layers. Dependencies flow **strictly downward**: an engine adapter may depend on middleware and platform crates; middleware may depend on platform crates; platform crates have zero knowledge of any middleware or game engine.
+## The problem
+Xbox 360 games store their data in console forms: big-endian numbers, tiled textures, Xenos GPU microcode, XMA2
+audio, and middleware files (Havok, Granny) built for the console. A PC build of the same engine expects other forms.
+Converting one game means solving three kinds of problem at once:
+- **the hardware's formats**, the same in every Xbox 360 game: containers, texture tiling, shader microcode, XMA2;
+- **the middleware's formats**, shared by every game that licensed the middleware;
+- **the engine's formats**, specific to one engine, such as Frostbite's bundles and DBX partitions.
+
+Code for the first two kinds is reusable across hundreds of games, but only if it never learns anything about one
+engine. xenolith's layout is built to keep it that way.
+
+## How it works
+xenolith is one Cargo workspace of 14 crates in five layers. A crate may depend only on crates in lower layers (and,
+inside `engines/`, on another engine crate of the same engine).
 
 ```mermaid
 flowchart TD
-    subgraph Apps["apps/ (Desktop & CLI Entrypoints)"]
-        XN["xenolith<br/>(egui + egui_dock GUI, design/tokens.json)"]
+    subgraph apps["apps/"]
+        XN["xenolith (GUI + CLI)"]
     end
-
-    subgraph Engines["engines/ (Engine-Specific Adapters)"]
-        FB["x360-frostbite<br/>(Frostbite 1 / 1.5)"]
-        UE3["unreal3/ (future)<br/>(Unreal Engine 3)"]
+    subgraph ports["ports/"]
+        PBC1["xenolith-port-bfbc1"]
+        P43["xenolith-port-bf1943"]
+        PONS["xenolith-port-bfbc2-console"]
     end
-
-    subgraph Middleware["middleware/ (Third-Party Middleware)"]
-        HK["x360-havok<br/>(Havok 4.6 / 5.5 + MOPP)"]
-        GR["x360-granny<br/>(RAD Granny 2 .gr2)"]
-        PX["physx/ / morpheme/ (future)"]
+    subgraph engines["engines/"]
+        FBC["frostbite-core"]
+        FB["x360-frostbite"]
+        FBS["x360-frostbite-shaders"]
     end
-
-    subgraph Platform["platform/ (Xbox 360 Hardware & OS)"]
-        CT["x360-containers<br/>(STFS, XISO, XEX2)"]
-        XT["x360-xenos-texture<br/>(32x32 tiling, mip pack, swap)"]
-        XS["x360-xenos-shader<br/>(XDK, microcode, disasm, HLSL, exec)"]
-        XM["x360-xma<br/>(XMA2 decoder, LGPL-2.1+)"]
+    subgraph middleware["middleware/"]
+        HK["x360-havok"]
+        GR["x360-granny"]
     end
-
-    XN --> FB
-    XN --> CT
-    XN --> XT
-    XN --> XS
-    XN --> XM
-    XN --> HK
-    XN --> GR
-
-    FB --> CT
-    FB --> XT
-    FB --> XS
-    FB --> XM
-    FB --> HK
-    FB --> GR
-
-    UE3 -.-> CT
-    UE3 -.-> XT
-    UE3 -.-> XS
-    UE3 -.-> XM
-    UE3 -.-> PX
+    subgraph platform["platform/"]
+        CT["x360-containers"]
+        XT["x360-xenos-texture"]
+        XS["x360-xenos-shader"]
+        XM["x360-xma (LGPL)"]
+        LG["xenolith-ledger"]
+    end
+    XN --> P43 & PONS & FB & FBS
+    PBC1 --> FB
+    P43 --> FB & FBS & FBC & LG
+    PONS --> FBS
+    FBS --> FB & XS
+    FB --> FBC & CT & XT & XS & XM & HK & GR & LG
 ```
 
-### Layer Responsibilities
+The diagram leaves out the app's direct edges to the platform and middleware crates. The full list of edges is in
+[crates](../reference/crates.md).
 
-| Layer | Directory | Responsibility | Coupling Rule |
+| Layer | Folder | Holds | Knows about |
 |---|---|---|---|
-| **Apps** | `apps/` | User-facing desktop GUI & headless CLI (`xenolith`, `target/release/xenolith.exe`). | Feature-gated over `engines/`, `middleware/`, and `platform/` (e.g. `default = ["frostbite", "xma"]`). |
-| **Platform** | `platform/` | Xbox 360 hardware, OS, and GPU/audio formats (STFS, XISO, Xenos tiling, Xenos microcode, XMA2). | **Engine-agnostic & middleware-agnostic.** Operates on raw payloads and explicit descriptors (`SurfaceDesc`, `Shader`, `Riff`). |
-| **Middleware** | `middleware/` | Third-party SDK binary formats shipped across many Xbox 360 titles (Havok Physics, RAD Granny 2). | **Engine-agnostic.** Parameterized by metadata (e.g., Havok `Classes` tables) rather than hardcoded game structs. |
-| **Engines** | `engines/` | Engine-specific container headers, format-ID enums, vertex layouts, audio framing, and PE class extractors. | Owns all engine headers (e.g., Frostbite's 92-byte `XenonTexture`/`ITexture` header) and delegates heavy work to `platform/` and `middleware/`. |
+| platform | `platform/` | the Xbox 360's own formats: STFS packages, XISO disc images, XEX2 headers, Xenos texture tiling, Xenos shader microcode, XMA2 audio; and `xenolith-ledger`, the install ledger | nothing else in the workspace |
+| middleware | `middleware/` | third-party SDK files shipped in many games: Havok packfiles and MOPP trees, Granny 2 `.gr2` | nothing else in the workspace; engine facts arrive as parameters (for example Havok class tables) |
+| engines | `engines/` | one engine's files and headers: Frostbite 1 / 1.5 bundles, DBX, APT, textures, meshes, terrain, audio framing, shader databases | platform and middleware |
+| ports | `ports/` | the pipeline for one game: which levels and bundles to convert, in what order, with what fixes | engines (and the ledger) |
+| apps | `apps/` | the `xenolith` binary: a desktop window and headless subcommands | everything, behind Cargo features |
 
-### Optional Per-Layer Shared Cores
-As sibling crates grow within any tier, each top-level folder may introduce a `core/` crate (`platform/core`, `middleware/core`, `engines/core`) to host shared byte/endian primitives, common IR traits, or cross-engine asset pipeline interfaces without blurring tier boundaries.
+A typical conversion runs downwards through the layers and back up:
 
----
-
-## 3. Data-Flow Pipeline
-
-A typical Xbox 360 → PC asset conversion flows through the crates as follows:
-
-```mermaid
-flowchart LR
-    A["Xbox 360 Disc / DLC<br/>(.iso / STFS)"] --> B["x360-containers<br/>(xiso / stfs)"]
-    B --> C{"Asset Type"}
-    C -->|Texture| D["Engine Header Parser<br/>(e.g. x360-frostbite::texture)"] --> E["x360-xenos-texture<br/>(untile + single-pass swap)"] --> F["PC Linear Texture<br/>(ITexture / DDS)"]
-    C -->|Shader| G["x360-xenos-shader::xenos<br/>(parse XDK + microcode)"] --> H["hlsl::translate /<br/>exec::run / disasm"] --> I["PC HLSL + CPU Verification"]
-    C -->|Audio| J["Engine Audio Framing<br/>(e.g. wave / audioframe)"] --> K["x360-xma::decode<br/>(XMA2 -> PCM f32/s16)"] --> L["PC Audio Codec<br/>(WAV / EA-XAS)"]
-    C -->|Physics| M["x360-havok<br/>(convert / port / mopp)"] --> N["PC Havok Packfile"]
-    C -->|Animation| O["x360-granny<br/>(to_pc / edit / crc32)"] --> P["PC Granny 2 (.gr2)"]
+```text
+disc image or DLC package --x360-containers--> console bundle (.fbrb)
+console bundle --frostbite-core--> entries: textures, meshes, sounds, shaders, Havok, Granny, DBX
+  texture  --x360-frostbite::texture--> header --x360-xenos-texture--> linear PC texture
+  shader   --x360-xenos-shader--> HLSL --x360-frostbite-shaders--> PC shader database (Dx9 / Dx10 / Dx11)
+  sound    --x360-xma--> PCM --x360-frostbite::audio--> EA-XAS
+  physics  --x360-havok--> PC packfile
+  skeleton --x360-granny--> PC .gr2
+entries --frostbite-core--> PC bundle
 ```
 
----
+The `bundle_port` module of `x360-frostbite` runs this per bundle, and the `ports/` crates run it per game.
 
-## 4. Engineering Invariants & Quality Rules
+## Design choices
+- **One workspace, many small crates.** A user of the texture code depends on `x360-xenos-texture` alone and builds
+  nothing else. There is no plug-in ABI: new formats arrive as crates, joined at compile time.
+- **The layer rule.** A lower crate never imports a higher one. A fact that only an engine knows, such as a header
+  layout, stays in the engine crate and is passed down as a plain value (`SurfaceDesc`, a Havok `Classes` table).
+  See [ADR 0002](../decisions/0002-engine-agnostic-layers.md).
+- **Licence isolation.** The workspace is MIT, except `x360-xma`, a translation of FFmpeg's decoder, which is
+  LGPL-2.1-or-later. Only the `xma` Cargo feature of `x360-frostbite` and of the app links it, and that feature is on
+  by default. Built with `default-features = false` (the app: `--no-default-features --features frostbite`), a crate
+  links no LGPL code. CI's `mit-only` job builds that configuration and fails if `cargo tree` lists `x360-xma`. See
+  [ADR 0001](../decisions/0001-mit-with-an-lgpl-xma-crate.md).
+- **No `unsafe` by default.** `unsafe_code = "deny"` is a workspace lint. Three modules allow it, each with a written
+  reason: the calls into `d3dcompiler_47.dll` (`engines/frostbite-shaders/src/d3dc.rs`), the SHA-NI intrinsics
+  (`platform/xenolith-ledger/src/sha256.rs`) and the Win32 process calls (`platform/xenolith-ledger/src/liveness.rs`).
+- **No panics on bad input.** Readers check every bound and return a typed error. `unwrap_used`, `expect_used`,
+  `panic` and `indexing_slicing` are clippy warnings, and CI runs clippy with `-D warnings`, so new code can't add
+  them without an explicit, local `allow`. Property tests (`proptest`) feed truncated and random bytes to the
+  readers.
+- **Reproducible output.** The same input gives the same bytes on every run. `iter_over_hash_type` is a lint, so
+  nothing writes in a hash map's order. Every dependency is pinned to an exact version (`=x.y.z`). The batch APIs
+  (`convert_all`, `translate_blobs`, `to_pc_all`, `encode_all`) run in parallel on Rayon and return results in input
+  order.
+- **No game data in the repository.** Every test in CI runs on synthetic input. Tests that need real files are
+  ignored by default (see [run the real-data tests](../how-to/run-the-real-data-tests.md)).
 
-Enforced workspace-wide in [Cargo.toml](../../Cargo.toml):
+## Limits
+- One engine family so far: Frostbite 1 and 1.5 (BFBC1, BFBC2, BF1943). Medal of Honor (2010) multiplayer uses the
+  same formats but has no tests of its own here.
+- Built and tested on Windows only. The shader builder needs `d3dcompiler_47.dll` (part of Windows 10 and later);
+  `compile-xenos-shaders` also needs Microsoft's `fxc.exe`.
+- Some Frostbite rules are defined outside this repository: `frostbite-core`'s readers and writers follow the
+  bfbc2-tool-suite's specification (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`).
 
-1. **Memory Safety (`unsafe_code = "deny"`):** Zero `unsafe` blocks across the entire workspace. All binary reads are bounds-checked; malformed, truncated, or fuzzed inputs return typed `Result<T, E>` errors rather than panicking.
-2. **Panic Hygiene (`unwrap_used`, `expect_used`, `panic`, `indexing_slicing` warned):** Production paths never panic on untrusted input. Property tests (`proptest`) verify arbitrary/truncated byte streams across texture untiling, Havok packfiles, XMA2 packets, and Xenos shaders.
-3. **Determinism (`iter_over_hash_type = "warn"`):** Outputs must be byte-for-byte reproducible across runs and platforms. `BTreeMap` / sorted iteration is used wherever iteration order can reach an output; dependencies are exact-version pinned (`=x.y.z`).
-4. **Zero-Copy / Single-Pass Hot Paths:**
-   * `x360-xenos-texture::untile` performs 16-bit endian swapping on the fly during linear block copy (no full-payload `.to_vec()` clone).
-   * `x360-xenos-shader::exec` uses a single flat register file (`num_regs * n`) and reusable scratch buffers for zero per-instruction heap allocations.
-   * Batch APIs (`convert_all`, `translate_blobs`, `to_pc_all`, `encode_all`) parallelize over Rayon's work-stealing pool while preserving input order.
-5. **Documentation Hygiene:** `missing_docs = "warn"` is enabled workspace-wide, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` must pass with zero warnings.
-
----
-
-## 5. Licensing Architecture
-
-The workspace is **MIT-licensed** (`LICENSE`), with one strictly isolated exception:
-
-* **`platform/x360-xma`** is a Rust port of FFmpeg's WMA Pro / XMA2 decoder (`libavcodec/wmaprodec.c`) and is licensed under **LGPL-2.1-or-later** (`platform/x360-xma/LICENSE`).
-* Keeping `x360-xma` as its own leaf crate ensures consumers who require a strictly MIT-only dependency graph can omit `x360-xma` without affecting any other crate.
-* **The `xma` feature (enforced in CI):** `x360-xma` is an optional dependency of `x360-frostbite` and `xenolith`, linked only by their `xma` feature (on by default). `--no-default-features` gives an MIT-only graph; CI's `mit-only` job (`.github/workflows/ci.yml`) builds, lints and tests it and fails if `cargo tree -e normal` lists `x360-xma`.
-* **MIT-only Frostbite consumption:** the `xma` gate (and optionally splitting out a PC/schema-agnostic `engines/frostbite-core` crate) allows downstream MIT workspaces (`battlefield-opfor`'s `opfor-cli` and the planned `frostbite-tool-suite`) to share all Frostbite format parsers directly in memory while keeping `xenolith.exe` as the separate LGPL-2.1 process boundary strictly for XMA2 audio transcoding.
-
----
-
-## 6. Extension Playbook
-
-### Adding a New Engine (e.g., `engines/unreal3`)
-1. Create `engines/unreal3/Cargo.toml` and add `"engines/unreal3"` to `[workspace.members]` in root `Cargo.toml`.
-2. Depend on the shared crates needed (`x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-xma`, etc.).
-3. Implement Unreal's container/header wrappers (`UPK`, `Texture2D`, `FStaticMesh`, `USoundNodeWave`) inside `engines/unreal3/src/`, mapping Unreal texture formats into `x360_xenos_texture::SurfaceDesc` and calling `x360_xenos_texture::untile`.
-4. Add synthetic unit & property tests inside `engines/unreal3/` with zero dependency on external game files.
-
-### Adding a New Middleware (e.g., `middleware/physx` or `middleware/morpheme`)
-1. Create `middleware/<name>/Cargo.toml` and register it in `[workspace.members]` and `[workspace.dependencies]`.
-2. Keep the crate completely free of engine-specific wrappers; accept engine metadata (class tables, endianness flags, resource headers) via structs or traits.
+## See also
+- [Crates](../reference/crates.md): every crate, its features and its dependencies.
+- [Add an engine](../how-to/add-an-engine.md): where new code goes.
+- [Engine and middleware survey](engine-and-middleware-survey.md): other engines and middleware the layers could take.
+- `Cargo.toml`: the workspace lints and the pinned dependencies.

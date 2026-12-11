@@ -1,13 +1,30 @@
-# Engine Adapters
+---
+title: engines
+type: readme
+audience: developer
+status: current
+owner: workspace
+last-reviewed: 2026-12-11
+---
+# engines
 
-Each subdirectory here is a self-contained crate for a specific game engine's Xbox 360 -> PC conversion pipeline, built on top of the shared `platform/` and `middleware/` crates.
+Each folder here is a crate for one game engine's files, built on the shared `platform/` and `middleware/` crates.
+The layer rules are in [architecture](../docs/explanation/architecture.md).
 
-## Current Engines
-- `frostbite/` (`x360-frostbite`) — Frostbite 1 / 1.5 (BFBC1, BFBC2, BF1943; Medal of Honor 2010 MP shares the formats but is untested). MIT; the `xma` feature (on by default) links the LGPL `x360-xma`.
+## Layout
+| Path | Crate | What |
+|---|---|---|
+| `frostbite-core/` | `frostbite-core` | the Frostbite 1 / 1.5 file formats: FbRB bundles, binary DBX and DbxEdit's XML, APT / BIGF. MIT, no platform dependency |
+| `frostbite/` | `x360-frostbite` | Frostbite 1 / 1.5 Xbox 360 to PC conversion (BFBC1, BFBC2, BF1943). MIT; its `xma` feature, on by default, links the LGPL `x360-xma` |
+| `frostbite-shaders/` | `x360-frostbite-shaders` | PC shader databases for converted Xbox 360 content (Dx9, Dx10, Dx11) |
 
-- `frostbite-core/` (`frostbite-core`) — the Frostbite file formats (FbRB, DBX and DbxEdit's XML, APT / BIGF): the bfbc2-tool-suite's `bc2-formats` readers and writers, moved in round XM3 (2026-11-28); `x360-frostbite` re-exports them. MIT, no platform dependency.
+Medal of Honor (2010) multiplayer uses the same formats but has no tests here.
 
-## Adding a New Engine (e.g. `unreal3/`)
-1. Create `engines/<engine>/Cargo.toml` and add `"engines/<engine>"` to `[workspace.members]` in the root `Cargo.toml`.
-2. Depend on the shared crates you need (e.g. `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-xma`, `x360-havok`, `x360-granny`).
-3. Keep engine-specific headers, package containers (e.g. UPK/XXX), and binding tables inside `engines/<engine>/`, and promote any reusable hardware or middleware logic up into `platform/` or `middleware/`.
+## Tests
+```powershell
+cargo test --locked -p frostbite-core -p x360-frostbite -p x360-frostbite-shaders
+```
+
+## See also
+- [Crates](../docs/reference/crates.md): the modules of each crate.
+- [Add an engine or a middleware crate](../docs/how-to/add-an-engine.md).

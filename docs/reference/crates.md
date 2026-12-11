@@ -1,152 +1,193 @@
-# API Reference
+---
+title: Crates
+type: reference
+audience: developer
+status: current
+owner: workspace
+last-reviewed: 2026-12-11
+---
+# Crates
 
-This reference summarizes the public modules, types, functions, and error contracts across all 8 workspace crates (checked against the code of `main`, 2026-11-28). For full inline documentation and rustdoc cross-links, run:
+This page lists the workspace's 14 crates: where each one lives, its licence, its Cargo features, what it depends on
+inside the workspace, and its public modules. The values come from each crate's `Cargo.toml` and `src/lib.rs`. For
+the types and functions themselves, build the API documentation:
 
 ```powershell
 cargo doc --workspace --no-deps --open
 ```
 
----
+The layers and the rules between them are explained in [architecture](../explanation/architecture.md).
 
-## 1. Platform Layer (`platform/`)
+## Summary
+| Crate | Folder | Licence | Depends on (in the workspace) |
+|---|---|---|---|
+| `x360-containers` | `platform/x360-containers` | MIT | none |
+| `x360-xenos-texture` | `platform/x360-xenos-texture` | MIT | none |
+| `x360-xenos-shader` | `platform/x360-xenos-shader` | MIT | none |
+| `x360-xma` | `platform/x360-xma` | LGPL-2.1-or-later | none |
+| `xenolith-ledger` | `platform/xenolith-ledger` | MIT | none |
+| `x360-havok` | `middleware/havok` | MIT | none |
+| `x360-granny` | `middleware/granny` | MIT | none |
+| `frostbite-core` | `engines/frostbite-core` | MIT | none |
+| `x360-frostbite` | `engines/frostbite` | MIT | `frostbite-core`, `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `xenolith-ledger`; `x360-xma` with the `xma` feature |
+| `x360-frostbite-shaders` | `engines/frostbite-shaders` | MIT | `x360-xenos-shader`, `x360-frostbite` |
+| `xenolith-port-bfbc1` | `ports/bfbc1` | MIT | `x360-frostbite` |
+| `xenolith-port-bf1943` | `ports/bf1943` | MIT | `x360-frostbite`, `frostbite-core`, `x360-frostbite-shaders`, `xenolith-ledger` |
+| `xenolith-port-bfbc2-console` | `ports/bfbc2-console` | MIT | `x360-frostbite-shaders` |
+| `xenolith` (the app) | `apps/xenolith` | MIT; links `x360-xma` with the `xma` feature | `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `x360-frostbite`, `x360-frostbite-shaders`, `xenolith-port-bf1943`, `xenolith-port-bfbc2-console` |
 
-### `x360-containers` ([`platform/x360-containers`](../../platform/x360-containers/src/lib.rs))
-Read-only parsers for Xbox 360 storage containers.
+No crate is published to crates.io. Other projects depend on them by git URL and tag:
 
-* **`stfs`** — Xbox 360 STFS packages (`CON `, `PIRS`, `LIVE`), read through any `Read + Seek` source.
-  * `Package::open(f: R) -> Result<Package<R>, Error>` — Reads the header (`Header`: magic, block counts, table offsets, metadata) and the file table (`Entry`: paths, sizes, starting blocks).
-  * `Package::from_header(f: R, header: Header) -> Package<R>` — Builds a reader from an already-parsed header.
-  * `Package::read(&mut self, start, count, consecutive, size) -> io::Result<Vec<u8>>` — Extracts a file's payload, following the hash-table block chains.
-* **`xiso`** — Xbox 360 XISO disc images (`MICROSOFT*XBOX*MEDIA`), read through any `Read + Seek` source.
-  * `find_partition(f) -> Result<u64, Error>` — Finds the XDVDFS partition (`PARTITIONS`: the four known offsets).
-  * `root(f, base) -> io::Result<Option<(u32, u32)>>` / `walk(...)` — Walks the binary-tree directory structure (to `MAX_DEPTH`), refusing cyclic directory loops; files come back as `File = (Vec<u8>, u32, u32)`.
-* **`xex`** — Xbox 360 `XEX2` executables.
-  * `parse(data: &[u8]) -> Result<XexHeader, XexError>` — Parses optional headers (`Title ID`, `Media ID`, `entry_point`, `image_base`), security info, and 24-byte SHA-1 page descriptors.
-  * `XexHeader::verify_image_pages(decoded_image: &[u8]) -> Result<PageVerifyReport, XexError>` — Authenticates a decoded PE image against the reverse-linked SHA-1 page-digest chain.
+```toml
+x360-frostbite = { git = "https://github.com/<owner>/xenolith.git", tag = "v0.3.1", default-features = false }
+```
 
----
+## Cargo features
+| Crate | Feature | Default | What it adds |
+|---|---|---|---|
+| `x360-frostbite` | `xma` | on | links `x360-xma` and re-exports it as `x360_frostbite::xma`; needed for XMA2 to EA-XAS audio (`wavport`, Wave entries in `bundle_port`) |
+| `xenolith` | `frostbite` | on | the Frostbite crates and the BF1943 and Onslaught ports; every subcommand except `inspect` and `contract` needs it |
+| `xenolith` | `xma` | on | links `x360-xma` and turns on `x360-frostbite/xma`; four subcommands need it (see [command line](cli.md)) |
 
-### `x360-xma` ([`platform/x360-xma`](../../platform/x360-xma/src/lib.rs)) *(LGPL-2.1-or-later)*
-Pure-Rust XMA2 audio decoder.
+With `default-features = false`, `x360-frostbite` links no LGPL code. The MIT-only app is
+`cargo build -p xenolith --no-default-features --features frostbite`.
 
-* **Types:** `Decoded { planar: Vec<Vec<f32>>, errors: u32 }` (`errors`: the errors FFmpeg would have logged; the sample rate is the RIFF's, `Riff::rate`), `Riff<'a> { channels, rate, byte_rate, streams, data }`, `Error`.
-* **Functions:**
-  * `parse_riff(b: &[u8]) -> Result<Riff<'_>, Error>` — Extracts `fmt ` and `data` chunks from a RIFF WAVE XMA2 stream.
-  * `decode(data: &[u8], channels: usize, rate: u32, byte_rate: u32) -> Result<Decoded, Error>` — Decodes raw 2048-byte XMA2 packets into planar `f32` PCM.
-  * `decode_riff(riff: &[u8]) -> Result<Decoded, Error>` — Convenience wrapper combining `parse_riff` + `decode`.
-  * `to_s16(planar: &[Vec<f32>]) -> Vec<i16>` — Interleaves planar `f32` channels into signed 16-bit PCM (ties-to-even rounding with saturation).
+## platform/
 
----
+### x360-containers
+Read-only readers for Xbox 360 containers, through any `Read + Seek` source.
 
-### `x360-xenos-texture` ([`platform/x360-xenos-texture`](../../platform/x360-xenos-texture/src/lib.rs))
-Engine-agnostic Xbox 360 Xenos GPU texture untiler and format decoder.
+| Module | What |
+|---|---|
+| `stfs` | STFS packages (`CON `, `LIVE`, `PIRS`): the header, the file table, and file data following the hash-table block chains |
+| `xiso` | XISO disc images: finds the XDVDFS partition and walks the directory tree, refusing loops |
+| `xex` | `XEX2` executable headers: optional headers (title id, media id, entry point, image base), security info, and the SHA-1 page-digest check of a decoded image. Decompressing the image is not supported |
 
-* **Types:**
-  * `XenosFormat`: `Dxt1`, `Dxt3`, `Dxt5`, `Dxt5a`, `Bc5`, `Rgb565`, `Argb8`, `L8`, `Rgba16f` (`block_info() -> (bpb, edge)`).
-  * `SurfaceDesc { width, height, mips, slices, format }` — Metadata for a raw tiled payload.
-  * `UntiledSurface { level_sizes: Vec<usize>, data: Vec<u8> }` — Linear slice-major, mip-major output.
-  * `Place { start, pitch, x, y }` — Tiled byte/block location of one mip level.
-  * `TextureError`: `Refused(String)`, `OutOfRange`.
-* **Functions:**
-  * `untile(raw: &[u8], desc: &SurfaceDesc) -> Result<UntiledSurface, TextureError>` — Single-pass untiling with on-the-fly 16-bit endian swap and console-format decode (`Dxt5a -> L8`, `Rgb565 -> BGRA8`, `Argb8 -> BGRA8`).
-  * `tiled(x: usize, y: usize, pitch: usize, log_bpp: u32) -> usize` — `XGAddress2DTiledOffset` block addressing.
-  * `packed(w: usize, h: usize, mip: usize, edge: usize) -> Option<(usize, usize)>` — Packed mip-tail tile offset.
-  * `layout(w, h, mips, fmt, slices) -> (Vec<Vec<Place>>, usize)` / `layout_raw(...)` — Computes 4 KB-aligned Xenos storage layout.
-  * `swap16(data: &mut [u8])`, `rows4(level: &[u8], w, h) -> Vec<u8>`, `dxt5a_block([u8; 8]) -> [u8; 16]`.
+### x360-xenos-texture
+The Xenos GPU's texture layout, engine-agnostic. One module, `xenos`, re-exported at the crate root.
 
----
+| Item | What |
+|---|---|
+| `SurfaceDesc`, `XenosFormat` | describe a tiled payload: size, mip count, slices (6 for a cube map) and format (`Dxt1`, `Dxt3`, `Dxt5`, `Dxt5a`, `Bc5`, `Rgb565`, `Argb8`, `L8`, `Rgba16f`) |
+| `untile` | a tiled payload to linear PC order, with the 16-bit endian swap and the console-only formats decoded (`Dxt5a` to `L8`, `Rgb565` and `Argb8` to BGRA8) |
+| `layout`, `layout_raw`, `tiled`, `packed` | where each level and block sits in console memory |
+| `swap16`, `rows4`, `dxt5a_block` | the small helpers `untile` uses |
 
-### `x360-xenos-shader` ([`platform/x360-xenos-shader`](../../platform/x360-xenos-shader/src/lib.rs))
-Xbox 360 XDK shader container parser, Xenos microcode disassembler, HLSL translator, and CPU reference interpreter.
+### x360-xenos-shader
+Xbox 360 shaders: the XDK container, the Xenos microcode, and HLSL.
 
-* **`xenos`** — XDK container & microcode parser.
-  * `parse(blob: &[u8], is_pixel: Option<bool>) -> Result<Shader, XenosError>` — Parses container header, constant table (`Ctab`), float/int literals, shader header, CF slots, and ALU/fetch instructions.
-  * `fetch_const(f: &Fetch) -> u32`.
-* **`disasm`** — Human-readable microcode listing.
-  * `body(sh: &Shader, show_raw: bool, is_pixel: bool) -> Vec<String>` — Formats CF labels, ALU vector/scalar pairs, predicates, and fetches.
-* **`hlsl`** — Xenos → Direct3D 10/11 HLSL translator. A copy of the suite's `bc2-shader` translator that has drifted from it (2026-11-27: main lacks the suite's forward-jump emitter); keep the two in step until round XM4 makes one the other.
-  * `translate(sh: &Shader, iface: &Interface) -> Result<String, TranslateError>` — Emits HLSL bound to the caller's `Interface`.
-  * `translate_all(...)` / `crate::translate_blobs(...)` — Parallel batch translation via Rayon.
-* **`pyrepr`** — Python's `repr(float)` (the shortest round-tripping digits), which the HLSL text writes its numbers with, kept from the port off the suite's Python translator (a porting crutch; the suite plans to retire such Python-isms).
-* **`exec`** — Pure-Rust CPU reference interpreter (pixel **and** vertex shaders).
-  * `run(sh, inputs, consts, textures, n, pos, front) -> Result<ExecResult, ExecError>` — Runs with default `Options`.
-  * `run_with(..., opts: &Options) -> Result<ExecResult, ExecError>` — Full control over `filter_bits`, `zero_outside`, `trace`, `continue_after_kill`, `bool_consts`, `loop_consts`, and `vertex_buffers`.
-  * **Key Types:** `Texture`, `AddressMode::{Wrap, Clamp, Zero}`, `VertexBuffer`, `LoopConst`, `Options`, `ExecResult { outputs, pos, interpolators, alive, snaps }`, `Snapshot`.
+| Module | What |
+|---|---|
+| `xenos` | parses the XDK container and decodes the microcode into a `Shader` |
+| `disasm` | a readable listing of a decoded shader |
+| `hlsl` | translates a decoded shader to Direct3D 10 / 11 HLSL against a caller-supplied `Interface` |
+| `exec` | a CPU interpreter for pixel and vertex shaders, used to check translations |
+| `pyrepr` | prints floats in the shortest form that reads back exactly, as the HLSL text writes them |
 
----
+`translate_blobs` at the crate root translates many shaders in parallel.
 
-## 2. Middleware Layer (`middleware/`)
+### x360-xma
+An XMA2 audio decoder, translated from FFmpeg's `xma2` decoder; licensed LGPL-2.1-or-later (see its
+[README](../../platform/x360-xma/README.md)). Public items at the crate root: `parse_riff`, `decode`, `decode_riff`,
+`to_s16`, and the types `Riff`, `Decoded` and `Error`.
 
-### `x360-havok` ([`middleware/havok`](../../middleware/havok/src/lib.rs))
-Havok Physics middleware tools (4.6 / 5.5).
+### xenolith-ledger
+The install-safety layer that xenolith, battlefield-opfor and the bfbc2-tool-suite share.
 
-* **`packfile`** — Havok packfile parser, pointer fixups, collision triangle extraction (`triangles`), and reflection (`packfile::reflect`).
-* **`convert`** — Data-driven Xbox 360 → PC Havok 5.5.0 endian converter.
-  * `Classes::new(&[Klass])` — Class reflection table describing member offsets and types.
-  * `convert_packfile(data: &[u8], start: usize, classes: &Classes) -> Result<Vec<u8>, HavokError>` — Field-by-field endian conversion with byte-ownership conflict detection.
-  * `verify_packfile(...)` — Per-byte diff/ownership verifier against a PC packfile.
-* **`mopp`** — Havok MOPP BVH bytecode decoder, validator, and raycast checker.
-* **`port`** — Havok 4.6.1 → 5.5.0 packfile structure porting.
+| Module | What |
+|---|---|
+| `atomic` | atomic file writes |
+| `ledger` | the install ledger (`opfor-ledger/1`): which files an install wrote, with hashes, and how to recover |
+| `liveness` | whether a process is still running, and the host name, for the ledger's lock |
+| `sha256` | SHA-256, with the SHA-NI instructions where the CPU has them |
+| `stages` | a stage runner that records each finished step |
 
----
+## middleware/
 
-### `x360-granny` ([`middleware/granny`](../../middleware/granny/src/lib.rs))
-RAD Game Tools Granny 2 (`.gr2`) skeleton and animation tools.
+### x360-havok
+Havok Physics packfiles (4.6 and 5.5).
 
-* **`format`** — PC & Xbox 360 `.gr2` parser (`Granny`), object tree reader, bone tables (`bone_table`, `renumber`, `TableKind`).
-* **`convert`** — Xbox 360 → PC endian conversion.
-  * `to_pc(b: &[u8], bones: Option<&HashMap<u32, u32, S>>) -> Result<Vec<u8>, GrannyError>` — Converts big-endian `.gr2` to little-endian with optional bone renumbering and CRC recomputation.
-  * `to_pc_all(...)` — Parallel batch conversion via Rayon; `bone_names(b)` and `bone_map(src, dst)` build the renumbering map.
-* **`edit`** — Curve key sampling, position shifting, orientation curve writing, track addition, and CRC32 recomputation.
+| Module | What |
+|---|---|
+| `packfile` | the packfile reader: sections, pointer fixups, reflection, collision triangles |
+| `convert` | Xbox 360 to PC conversion of a 5.5.0 packfile, driven by a class table (`Classes`), and a byte-by-byte verifier |
+| `mopp` | MOPP bounding-volume bytecode: decoder, validator and ray-cast check |
+| `port` | 4.6.1 to 5.5.0 packfile porting |
+| `pyfmt` | the rounding and float printing that the converters' reference outputs use |
 
----
+### x360-granny
+RAD Game Tools Granny 2 (`.gr2`).
 
-## 3. Engine Adapters (`engines/`)
+| Module | What |
+|---|---|
+| `format` | the reader (PC and Xbox 360), object trees and bone tables |
+| `convert` | big-endian to little-endian (`to_pc`, `to_pc_all`), with optional bone renumbering |
+| `edit` | curve sampling, track and curve writing, and CRC recomputation |
 
-### `frostbite-core` ([`engines/frostbite-core`](../../engines/frostbite-core/src/lib.rs))
-The Frostbite 1 / 1.5 file formats: the bfbc2-tool-suite's `bc2-formats` readers and writers, moved in round XM3 (2026-11-28, from the suite's commit 13f467a2) with their tests, unchanged but for the crate name; MIT, no Xbox 360 or LGPL dependency. Their rules are the suite's normative spec (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`); the proof of the move is [BENCHMARKS.md](../../BENCHMARKS.md#xm3).
+## engines/
 
-* **`fbrb`** — `.fbrb` bundles: `read_header`, `extract`, `read`, `pack` (zlib's deflate ported byte for byte, DICE's padded layouts, the size2 rules), `pack_dir` / `parse_manifest` (FbrbTool's unpacked form), `netgzip` (.NET's gzip reader). New in XM3: **`Bundle`** / **`BundleEntry`** — a whole bundle in memory (`Bundle::parse`, `to_bytes`, `to_bytes_zipped`, `entry` / `entry_mut` by case-insensitive name, later entry winning), written back in the layout it had (`detect_layout`: FbrbTool's layout tokens) with each entry's size2 kept while its data is unchanged; `BundleEntry::new`, `marker`, `with_flags`, `read_size2`, `size2`.
-* **`dbx`** — binary partitions: `parse` (owned `DbxFile`, strings as `StrId`s: `file.attr(e, ..)`, `file.child(e, ..)`, `file.text(e)`), `parse_tree` (borrowed), `to_xml` (identical to `DbxEdit xml`: floats as decimals), `write`, values (`value`, `numbers`, `floats`), and `edit::EditDbx` (edited in place by `NodeId`, written back byte for byte).
-* **`dbxedit`** — DbxEdit's model and commands: `read`, `serialize`, `convert` (export), `import` (its XML back, typed by a reference file and type files), editor commands, level check. New in XM3: **`reimport(xml, original)`** — DbxEdit's XML of a partition, edited, back to binary typed by the original (`import --like`).
-* **`xmlinst`**, **`apt`**, **`aptmodel`**, **`aptscan`**, **`bigf`**, **`zlib`**, **`varint`** — the suite's modules of the same names.
-* **Corpus tests** of the DBX and FbRB readers on a whole game copy live in the bfbc2-tool-suite (`rust/bc2-formats/tests/corpus.rs`, `fbrb_corpus.rs`, run by `bc2tools test game`): round TEST-PRUNE2 removed this crate's copies.
+### frostbite-core
+The Frostbite 1 / 1.5 file formats, with no Xbox 360 or LGPL dependency. The modules follow the bfbc2-tool-suite's
+specification (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`).
 
-### `x360-frostbite` ([`engines/frostbite`](../../engines/frostbite/src/lib.rs))
-Frostbite 1 / 1.5 engine-specific Xbox 360 → PC adapters (also re-exports `containers`, `xenos_texture`, `shader`, `havok`, `granny`, and `xma` when the `xma` feature is on).
+| Module | What |
+|---|---|
+| `fbrb` | `.fbrb` bundles: read, extract, pack (in DICE's layouts), and `Bundle`, a whole bundle in memory written back in its own layout |
+| `zlib` | the deflate that `fbrb` packs with, byte for byte as DICE's tools |
+| `dbx` | binary DBX partitions: parse, write, XML export, and `edit::EditDbx` for in-place edits |
+| `dbxedit` | DbxEdit's XML model: export, import, and `reimport` against an original partition |
+| `xmlinst` | XML instance helpers for `dbxedit` |
+| `apt`, `aptmodel`, `aptscan`, `bigf` | EA APT movies and their BIGF archives |
+| `varint` | variable-length integers |
 
-* **Cargo features:** `default = ["xma"]`. With `default-features = false` the crate links no LGPL code; the XMA2-backed audio paths (`wavport`, Wave porting in `bundle_port`) need `xma`.
-* **The formats are frostbite-core's (round XM3, 2026-11-28).** `x360_frostbite::{fbrb, dbx, dbxedit, bigf}` re-export [`frostbite-core`](#frostbite-core-enginesfrostbite-core); xenolith's own FbRB and DBX rewrites, whose defects XM0 and XM3 recorded (gzip found by magic bytes, size2 and DICE's padded layouts dropped, floats printed as `i32` bit patterns, kinds guessed from XML text), were deleted. `apt`'s BIGF reader and writer are frostbite-core's too.
+### x360-frostbite
+Frostbite 1 / 1.5 Xbox 360 to PC conversion. It re-exports `frostbite-core`'s `fbrb`, `dbx`, `dbxedit` and `bigf`,
+and the platform and middleware crates as `containers`, `xenos_texture`, `shader`, `havok`, `granny` (and `xma` with
+the `xma` feature).
 
-* **`texture`** — Frostbite 92-byte `XenonTexture` → `ITexture` wrapper over `x360-xenos-texture` (auto-unwraps 64-byte `RES\x02` prefixes and supports 2D, cube, and 3D volume textures).
-  * `convert(b: &[u8]) -> Result<Vec<u8>, TextureError>` / `convert_all(items: &[&[u8]])` / `unwrap_res_header(b: &[u8])`.
-  * `xenos_format(fmt: u32) -> Option<XenosFormat>`, `format(fmt: u32)`, `layout(...)`.
-* **`fbrb`**, **`dbx`**, **`dbxedit`**, **`bigf`** — re-exports of frostbite-core's modules (below).
-* **`dbxvalues`** — a DBX element's 4-byte number list read as integers or floats (`i32s`, `f32s`, `first_i32`) and written (`i32_raw`, `i32_bytes`).
-* **`bundle_port`** — End-to-end Rayon-parallel `FbRB` level/asset bundle porting orchestrator (`port_archive`, `port_fbrb_bytes`, `PortOptions`, `BundlePortReport`) dispatching textures, terrain (`64`/`128`/`256`/`512`/`1024`/`2048`), water, `Wave` (in-memory XMA2 → EA-XAS, optional external `streaming_sounds` resolution, and automatic PC streaming `Wave` header fallback via `wavport::convert_streaming_stub`), `.sns` banks, `ShaderDatabase`, `*MeshSet` & `MeshData` (lowercase/`_zonly` layout fallback and stream-0 vertex emission), `AnimTreeInfo` v6 BE→LE, Granny 2, `AimAnimation`, APT, Havok (`4.6.1 → 5.5.0` via `HavokPortContext`), unified `ske01` `bone_map` threading, and optional BFBC1 1.0 → 1.5 upgrades.
-* **`bfbc1`** (`engines/frostbite/src/bfbc1/{mod,dbx,hpd,terrain,havok,dedup}.rs`, re-exported at `x360_frostbite::bfbc1`) — BFBC1 (Frostbite 1.0 → 1.5) schema and asset upgraders: empirical DBX schema migration on frostbite-core's in-place editor `EditDbx` (an untouched element keeps its bytes) (`upgrade_dbx`, `upgrade_dbx_bytes`, `DbxSchemaRules::bfbc1_to_fb15` — lowers `Audio.ValueRef` defaults, drops `LevelReferencedAssetsData` & `RichPresenceContextPair`, clears dangling GUID refs and prunes `<item ref="null"/>` slots inside `<array>` containers, renames `RegroupOrderEntityData`, wraps `Mesh1p`/`Mesh3p`, normalizes `EIA*`→`Eia*`, remaps `BoneId`), Frostbite 1.0 `0x29`/`256×256`/`512×512` heightfield upgrader (`upgrade_heightfield`, `downsample_sub_heightfield_256_to_128`), PC vertex layout & `MeshData` upgrader (`compute_pc_vertex_layout`, `build_pc_layout_body`, `upgrade_mesh_header`), Havok `4.6.1 → 5.5.0` structural porting (`HavokPortContext`, `port_havok_461_to_550_pc`, `inspect_havok_header`, `upgrade_havok_packfile`), Bink `RES\x02` movie unwrapper (`unwrap_bink_movie`), Kynogon HPD v1 → v2 navmesh upgrader (`upgrade_kynogon_hpd`, `HpdUpgradeReport` — upgrades `1.3f` headers and compacts 20-byte edges to 12-byte edges while preserving 36-byte nodes and `"Kynogon InPlace Mesh"` payloads), `PathdataSectorOffsets` binary DBX builder (`build_sector_offsets_dbx`; `XOffset` / `ZOffset` 4-byte integers, as DICE's), and shared-common `FbRB` deduplicators (`deduplicate_common_entries`, `deduplicate_common_entries_guid_aware`).
-* **`apt`** — EA APT `BIGF` (`.apt`/`.const`/`.geo`) BE→LE structural converter and `FSCommand`/`extern.*`/console-prompt symbol inspector (`convert_bigf_be_to_le`, `AptPatcher`, `inspect_apt_symbols`); `parse_bigf` / `write_bigf` are frostbite-core's `bigf::parse` / `aptmodel::write_bigf`.
-* **`menu_port`** — Battlefield 1943 Xbox 360 → PC `mainmenu-00.fbrb` converter (APT BE → LE, `XenonTexture` → `ITexture`, `Wave` → EA-XAS, `_Xenon` → `_Win32` names in DBX).
-* **`menu_export`** — Pure-Rust BF1943 Xbox 360 UI art (PNG), UI SFX (PCM16 WAV), and `EurostileLTStd-BoldCn` bitmap font + kerning exporter (`export_bf1943_menu_assets`, `decode_itexture_rgba`, `encode_rgba_png`, `encode_pcm16_wav`, `parse_dbx_font_glyphs`, `parse_dbx_font_kerning`).
-* **`texcheck`** — PC `ITexture` mip-level reader (`levels`) and DXT1/DXT3/DXT5/BC5/L8 pixel decoder (`decode`).
-* **`mesh` / `meshconv` / `meshdata`** — Frostbite `MeshData` / `MeshSet` headers, vertex-element conversion (packed normals/colors → half-floats), relayout, and triangle-strip unrolling.
-* **`terrain`** — Console terrain heightfield (`64`/`128`/`256`/`1024`/`2048`), water mesh, material map, visual terrain/water, and soot conversion.
-* **`audio` / `audioframe` / `wave` / `wavport` / `sns`** — EA-XAS v1 encoder/decoder (`encode`, `encode_all`, `decode_frames`), Frostbite Wave / SPS / SNR / SNS stream framing (`write_sns`, `write_sps`), XMA2 → EA-XAS conversion (`wavport::convert`, `wavport::convert_streaming_stub`, backed by `x360-xma`), header-only `.sns` bank inspection (`inspect_sps_bank`), multi-stream `.sns` audio bank repacking with offset relocation (`repack_sps_bank`, `transcode_sps_stream`, `transcode_snr_sns_to_sps`, `transcode_snr_sns_to_sns`), and whole-archive `streaming_sounds-00.fbrb` porting (`port_streaming_sounds_archive`).
-* **`shader_db`** — Direct3D 10/11 `DXBC` container parser/writer/validator (`DxbcContainer`, `dxbc_checksum` verified bit-exact against `fxc.exe`, `strip_debug_chunks`), Frostbite `ShaderDatabase` DXBC repacker (`repack_dxbc_database`), Xbox 360 `ShaderDatabase` Xenos scanner & parallel HLSL translator (`extract_xenos_shaders`, `translate_xenos_database`), DirectX 9 SM 3.0 HLSL lowering (`hlsl_dx10_to_dx9`), and `fxc.exe` compiler bridge (`find_fxc`, `compile_hlsl_with_fxc`, `compile_xenos_database` for `Dx9` / `Dx10` / `Dx11`).
-* **`hkclasses` / `pe`** — 32-bit PE image reader and `hkClass` layout extractor from PC Frostbite executables.
-* **`aimanim`** — Frostbite `AimAnimation` parser, writer, bone renumberer, and `to_pc` converter.
+| Area | Modules |
+|---|---|
+| bundles | `bundle_port` (converts a whole bundle, entry by entry, in parallel), `dbxvalues` |
+| textures | `texture` (Frostbite's 92-byte `XenonTexture` header to `ITexture`), `texcheck`, `texwrite` (PC textures from pictures), `picture` |
+| meshes | `mesh`, `meshconv`, `meshdata`, `skinmesh`, `decimate`, `eigh3`, `shapes` |
+| terrain and physics | `terrain`, `havok_port`, `hkclasses` (Havok class layouts read from a PC executable), `pe` |
+| audio | `audio` (EA-XAS), `audioframe`, `wave`, `wavport` (XMA2 to EA-XAS), `sns` |
+| shaders | `shader_db`: DXBC containers, Xenos shader databases, the `fxc.exe` bridge, Dx9 lowering |
+| animation | `aimanim` |
+| menus | `apt`, `menu_port`, `menu_export` |
+| BFBC1 | `bfbc1`: Frostbite 1.0 to 1.5 upgraders for DBX schemas, heightfields, vertex layouts, Havok, Kynogon path data, Bink movies, and common-bundle deduplication |
+| BF1943 content in BFBC2 | `dbxport`, `dbxcatalogue`, `effectport`, `emitteratlas`, `soundport`, `physmat` |
+| number formatting | `pyfmt`: the rounding and float printing that the converters' reference outputs use |
 
----
+### x360-frostbite-shaders
+PC shader databases for converted Xbox 360 content: the database reader, writer and merger (`shaderdb`), the
+translation plan (`plan`, `translate`), the PC back end through `d3dcompiler_47.dll` (`d3dc`, `pcbuild`, `build`),
+Dx9 lowering (`dx9`), mesh indexes and views (`meshindex`, `meshport`, `meshview`), coverage reports (`coverage`),
+and the level builders (`bundles`).
 
-## 4. Applications (`apps/`)
+## ports/
 
-### `xenolith` ([`apps/xenolith`](../../apps/xenolith/src/main.rs))
-Desktop GUI & headless CLI (`target/release/xenolith.exe`) built with `eframe`, `egui`, `egui_dock`, and [`design/tokens.json`](../../design/tokens.json).
+| Crate | Game | Entry points |
+|---|---|---|
+| `xenolith-port-bfbc1` | Battlefield: Bad Company (BFBC1), Xbox 360 | re-exports `x360_frostbite::bfbc1`; `default_port_options` |
+| `xenolith-port-bf1943` | Battlefield 1943, Xbox 360 | `run_bf1943_port`, `find_level`, the `levelbuild`, `made`, `families`, `leveldesc`, `loadscreen` and `fire_inputs` modules |
+| `xenolith-port-bfbc2-console` | BFBC2's Xbox 360 Onslaught levels | `translate_onslaught_levels`, `find_level` |
 
-* **Cargo features:** `default = ["frostbite", "xma"]` (disable `xma` for a strictly MIT-only build).
-* **Modules:**
-  * `theme` — Parses `design/tokens.json` into Dark/Light `Palette`s and configures `egui::Visuals` + `egui_dock::Style`.
-  * `task` — Panic-guarded background worker (`Task<T>`).
-  * `pipeline` — Magic-byte asset inspection (`inspect_file` incl. XEX2, FbRB, DBX, APT, Wave, header-only `.sns`, DXBC/Xenos `ShaderDatabase`, Havok SDK), batch job execution (`run_job`), and PCM16 `.wav` encoding (`encode_wav_pcm16`).
-  * `cli` — Headless CLI subcommands (`inspect`, `port-fbrb [--bfbc1] [--streaming-sounds] [--havok-exe] [--havok-template]`, `unpack-fbrb`, `repack-sns`, `port-streaming-sounds --waves`, `repack-shaderdb`, `compile-xenos-shaders [--profile dx9|dx10|dx11]`, `upgrade-dbx`, `dbx-to-xml` (DbxEdit's XML), `xml-to-dbx <in.xml> <out.dbx> [<like.dbx>]` (DbxEdit's import, typed by the original when given), `inspect-apt`, `unwrap-bink`, `upgrade-hpd`, `make-sector-offsets`, `register-level`, `dedup-fbrb [--level <name>] [--no-variants]` (BFBC1 SP: a kept partition under a common name that is the level's own asset, one the loaded partitions import an instance of that only the common copy has, becomes the level's DICE-style variant `<name>_sp06`; the common asset in BFBC1's form keeps the name), `shadow-check <level> <common>`, `export-atlas-sprite`, `export-bf1943-menu`).
-  * `app` — Docked `StudioApp` with **Asset Browser**, **Inspector & Preview**, **Conversion Queue**, and **Log & Problems** panels.
+## apps/
+
+### xenolith
+The `xenolith` binary. With no arguments it opens a desktop window (eframe, egui and egui_dock, coloured from
+`design/tokens.json`). With a subcommand it runs headless; see [command line](cli.md).
+
+| Module | What |
+|---|---|
+| `app` | the window: asset browser, inspector and preview, conversion queue, log |
+| `cli` | the subcommands |
+| `pipeline` | file detection by magic bytes, batch jobs, WAV writing |
+| `task` | a background worker that turns a panic into an error |
+| `theme` | reads `design/tokens.json` into the dark and light palettes |
+
+## See also
+- [Architecture](../explanation/architecture.md): the layers and the licence split.
+- [Command line](cli.md): the `xenolith` subcommands.
+- `Cargo.toml`: the members, the pinned dependencies and the lints.
