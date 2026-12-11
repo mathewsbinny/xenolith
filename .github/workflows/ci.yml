@@ -7,6 +7,8 @@
 #   mit-only  the MIT-only build: xenolith and x360-frostbite with --no-default-features (frostbite on, xma off),
 #             built, linted and tested, and `cargo tree` must not list x360-xma among their linked dependencies; the
 #             default build's `cargo tree` must list it
+#   docs      battlefield-opfor's docs-check (installed by `cargo install --git`, pinned to one commit): links and
+#             anchors, public-text hygiene, front matter, file names and control characters (.docs-check.toml)
 #
 # Round CI-FAST1: the fmt job rides in the clippy job, and the xma job (a second build of the default features the
 # clippy and test jobs already compile) is gone; its link check moved to the test job and its cargo tree check to
@@ -37,6 +39,27 @@ defaults:
     shell: pwsh
 
 jobs:
+  docs:
+    # The documentation standard (CONTRIBUTING.md, "Documentation"). docs-check is a dependency-free crate in
+    # battlefield-opfor; bump DOCS_CHECK_REV to take a newer checker.
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      DOCS_CHECK_REV: c59c4916e50450d5bbb3f2e4852942717fe30b31
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09   # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (rust-toolchain.toml)
+        run: |
+          $channel = (Select-String -Path rust-toolchain.toml -Pattern '^channel = "(.+)"').Matches[0].Groups[1].Value
+          rustup toolchain install $channel --profile minimal
+          cargo --version
+      - name: Install docs-check (battlefield-opfor, pinned commit)
+        run: cargo install --locked --git https://github.com/mathewsbinny/battlefield-opfor --rev $env:DOCS_CHECK_REV docs-check
+      - name: docs-check (links, hygiene, the documentation standard)
+        run: docs-check --hygiene docs README.md CONTRIBUTING.md BENCHMARKS.md engines/README.md middleware/README.md platform/x360-xma/README.md
+
   clippy:
     runs-on: windows-latest
     timeout-minutes: 45

@@ -1,0 +1,14 @@
+# docs-check configuration (battlefield-opfor's tools/docs-check; CONTRIBUTING.md, "Documentation").
+# Run: docs-check --hygiene docs README.md CONTRIBUTING.md BENCHMARKS.md engines/README.md middleware/README.md platform/x360-xma/README.md
+
+# Markdown that follows the standard: front matter, one H1 equal to the title, kebab-case names, no forbidden folders.
+standard = ["docs", "engines/README.md", "middleware/README.md", "platform/x360-xma/README.md"]
+
+# Folders never allowed under docs/: plans and defects are tasks in the registry; research becomes reference or
+# explanation, or it is deleted.
+forbidden-dirs = ["research", "plans", "goals", "issues", "archive", "rounds", "procedures", "deliverables"]
+
+# Records: appended evidence, cited by section; exempt from the standard's page rules. Links are still checked.
+exempt = ["BENCHMARKS.md"]
+
+review-days = 180
