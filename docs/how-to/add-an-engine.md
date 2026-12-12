@@ -80,6 +80,7 @@ All three pass. If you changed `Cargo.lock`, commit it with the crate.
 | `used unwrap() on ...` or `indexing may panic` | clippy's panic lints | return an error, or use `get` |
 | `the lock file needs to be updated but --locked was passed` | a new dependency is not in `Cargo.lock` | run `cargo build` once without `--locked`, then commit `Cargo.lock` |
 | the `mit-only` CI job fails with `x360-xma is linked` | the new crate depends on `x360-xma` without a feature gate | make the dependency optional behind an `xma` feature, as `x360-frostbite` does |
+| the `mit-only` CI job's "Every crate, by name and licence" step says a crate links `x360-xma` | the crate takes `x360-frostbite` with its default features, which include `xma` | take it with `default-features = false` (as `xenolith-port-bfbc1` does), or add the crate's own `xma` feature that turns on `x360-frostbite/xma` |
 
 ## See also
 - [ADR 0002](../decisions/0002-engine-agnostic-layers.md): why the layers are kept apart.

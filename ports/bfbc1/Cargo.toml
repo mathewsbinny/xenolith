@@ -8,7 +8,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-x360-frostbite.workspace = true
+# without x360-frostbite's default xma feature: this port decodes no audio, so it links no x360-xma (LGPL-2.1-or-later)
+# and stays MIT only (round LGPL-NOTICES; ci.yml's mit-only job checks every crate)
+x360-frostbite = { workspace = true, default-features = false }
 
 [lints]
 workspace = true

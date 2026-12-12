@@ -6,7 +6,10 @@
 #             with its default features (frostbite + xma: the LGPL-2.1-or-later decoder linked in)
 #   mit-only  the MIT-only build: xenolith and x360-frostbite with --no-default-features (frostbite on, xma off),
 #             built, linted and tested, and `cargo tree` must not list x360-xma among their linked dependencies; the
-#             default build's `cargo tree` must list it
+#             default build's `cargo tree` must list it. Round LGPL-NOTICES: every workspace crate, with its default
+#             features and without, is checked by name and by licence: only a crate with its own `xma` feature may
+#             link x360-xma (LGPL-2.1-or-later), and no crate links any other copyleft licence, so a crate that takes
+#             x360-frostbite with its default features (as xenolith-port-bfbc1 did) fails
 #   docs      battlefield-opfor's docs-check (installed by `cargo install --git`, pinned to one commit): links and
 #             anchors, public-text hygiene, front matter, file names and control characters (.docs-check.toml)
 #
@@ -136,6 +139,48 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (-not ($tree | Where-Object { $_ -match '^x360-xma ' })) { Write-Error 'the default xenolith does not link x360-xma'; exit 1 }
           Write-Output 'ok   x360-xma linked by the default xenolith'
+      - name: Every crate, by name and licence (x360-xma only through an xma feature, no other copyleft)
+        # round LGPL-NOTICES. For each workspace crate, the linked dependencies (-e normal) with its default features
+        # and with --no-default-features. A licence is copyleft when it names a GPL-family licence with no non-GPL
+        # alternative in a plain OR list (the suite's rule, bfbc2-tool-suite checks.yml). Without default features no
+        # crate links x360-xma or any copyleft crate; with them, only a crate that has its own `xma` feature (the
+        # decoder's opt-in: x360-frostbite, the xenolith app) may link x360-xma, as LGPL-2.1-or-later, and nothing
+        # else copyleft. Each crate but x360-xma is itself MIT.
+        run: |
+          function Get-Copyleft($fmtTree) {
+            @($fmtTree | ForEach-Object { $_ -replace ' \(\*\)$', '' } | Sort-Object -Unique | Where-Object {
+              $lic = ($_ -split '\|', 2)[1]
+              $lic -match 'GPL' -and ($lic -match ' AND | WITH |\(' -or -not (@($lic -split ' OR ') | Where-Object { $_ -notmatch 'GPL' }))
+            })
+          }
+          $pkgs = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $bad = @()
+          foreach ($p in $pkgs) {
+            if ($p.name -eq 'x360-xma') {
+              if ($p.license -ne 'LGPL-2.1-or-later') { $bad += "x360-xma declares '$($p.license)', not LGPL-2.1-or-later" }
+              continue
+            }
+            if ($p.license -ne 'MIT') { $bad += "$($p.name) declares '$($p.license)', not MIT" }
+            $before = $bad.Count
+            $optIn = @($p.features.PSObject.Properties.Name) -contains 'xma'
+            foreach ($mode in 'no-default', 'default') {
+              $g = @('-p', $p.name) + $(if ($mode -eq 'no-default') { @('--no-default-features') } else { @() })
+              $tree = cargo tree --locked @g -e normal --prefix none -f '{p}|{l}'
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+              $cl = @(Get-Copyleft $tree)
+              $xma = @($tree | Where-Object { $_ -match '^x360-xma ' })
+              if ($mode -eq 'default' -and $optIn) {
+                $other = @($cl | Where-Object { $_ -notmatch '^x360-xma .*\|LGPL-2\.1-or-later$' })
+                if ($other) { $bad += "cargo tree $($g -join ' '): copyleft other than x360-xma: $($other -join ', ')" }
+              } elseif ($xma -or $cl) {
+                $what = @($xma) + @($cl) | ForEach-Object { $_ -replace ' \(\*\)$', '' } | Sort-Object -Unique
+                $bad += "cargo tree $($g -join ' '): links $($what -join ', ')$(if ($mode -eq 'default') { ' (take x360-frostbite with default-features = false, or add an xma feature)' })"
+              }
+            }
+            if ($bad.Count -eq $before) { Write-Output "ok   $($p.name) ($($p.license)): $(if ($optIn) { 'x360-xma only through its xma feature' } else { 'no x360-xma, no copyleft' })" }
+          }
+          if ($bad) { Write-Error ("by name and licence:`n" + ($bad -join "`n")); exit 1 }
       - name: Build (MIT-only)
         run: cargo build --locked -p xenolith --no-default-features --features frostbite
       - name: cargo clippy -D warnings (MIT-only)
