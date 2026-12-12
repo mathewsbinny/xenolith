@@ -330,6 +330,9 @@ fn dispatch(args: &[String]) -> Result<(), String> {
                 outp,
                 pc.len()
             ));
+            for name in &rep.dropped {
+                outln(&format!("  DROPPED {name}: BFBC2 PC's mp_common copy serves (FIX-01)"));
+            }
             if !rep.warnings.is_empty() {
                 for (path, reason) in rep.warnings.iter().take(25) {
                     outln(&format!("  WARN {path}: {reason}"));

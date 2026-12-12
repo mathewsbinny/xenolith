@@ -30,7 +30,9 @@ default `xenolith.exe` decodes XMA2. Built with `default-features = false`, a cr
 - An MIT user depends on `x360-frostbite` with `default-features = false` and gets every Frostbite format except
   XMA2 decoding. For audio it runs `xenolith.exe` as a separate program. battlefield-opfor works this way.
 - CI's `mit-only` job builds, lints and tests the MIT-only configuration on every push, and fails if `cargo tree`
-  lists `x360-xma` in it. It also checks that the default build does link it.
+  lists `x360-xma` in it. It also checks that the default build does link it. Since round LGPL-NOTICES it checks
+  every workspace crate, with its default features and without, by name and by declared licence: only a crate with
+  its own `xma` feature may link `x360-xma`, and nothing else copyleft is linked.
 - A new crate that needs XMA2 must take it through an optional `xma` feature, never as a plain dependency.
 - The complete source of the LGPL crate is in this repository, which meets the LGPL's source requirement for the
   default binary.

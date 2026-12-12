@@ -31,6 +31,7 @@ before you ask for a merge.
 | Tests | `cargo test --workspace --locked` |
 | The default binary (with XMA2) builds | `cargo build --locked -p xenolith` |
 | MIT-only: no `x360-xma` in the graph | `cargo tree --locked -p xenolith --no-default-features --features frostbite -e normal --prefix none` must not list `x360-xma` |
+| Every crate, by name and licence | for each workspace crate, `cargo tree --locked -p <crate> -e normal --prefix none -f '{p}\|{l}'` with and without `--no-default-features`: no `x360-xma` and no copyleft licence, except `x360-xma` (LGPL-2.1-or-later) in the default graph of a crate with its own `xma` feature; every crate but `x360-xma` is MIT (`ci.yml`, round LGPL-NOTICES) |
 | MIT-only build, clippy and tests | `cargo build --locked -p xenolith --no-default-features --features frostbite`, then the same with `clippy ... -- -D warnings` and `test` for `-p xenolith -p x360-frostbite` |
 | Documentation | `docs-check --hygiene docs README.md CONTRIBUTING.md BENCHMARKS.md engines/README.md middleware/README.md platform/x360-xma/README.md` |
 
