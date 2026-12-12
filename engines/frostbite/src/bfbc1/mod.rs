@@ -32,8 +32,9 @@ use thiserror::Error;
 use crate::dbx::DbxError;
 
 pub use self::dbx::{
-    DbxSchemaRules, DbxUpgradeReport, DefaultField, WRS_BFBC1_ONLY_FIELDS, WRS_PC_DEFAULTS, WRS_TYPE, WrsDefault,
-    build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
+    AIR_CONCEPTS, AIR_MAP, DbxSchemaRules, DbxUpgradeReport, DefaultField, ENTRY_COMPONENT_TYPES, GUNNER_MAP,
+    SOLDIER_CONCEPTS, SOLDIER_MAP, UAV_MAP, VEHICLE_CONCEPTS, VEHICLE_MAP, WRS_BFBC1_ONLY_FIELDS, WRS_PC_DEFAULTS,
+    WRS_TYPE, WrsDefault, bfbc1_seat_input, build_sector_offsets_dbx, upgrade_dbx, upgrade_dbx_bytes,
 };
 pub use self::dedup::{
     DedupOptions, DedupPartitionProof, deduplicate_common_entries, deduplicate_common_entries_guid_aware,
@@ -1058,5 +1059,165 @@ mod tests {
         let (out, rep) = upgrade_dbx_bytes(&rif, &rules).unwrap();
         assert_eq!(rep.fields_injected, 0);
         assert_eq!(out, rif);
+    }
+
+    /// BC1-PORT-04: every BFBC1 seat class (`PlayerEntryComponentData` and its subclasses) leaves the converter on
+    /// BFBC2 PC's concept partition with the mapping DICE's seats of that kind use, written right after the concept;
+    /// the console partitions' own `InputActionMaps` arrays are not seats and stay; a second run changes nothing.
+    #[test]
+    #[allow(clippy::too_many_lines, reason = "one row per BFBC1 seat kind")]
+    fn bc1_port_04_seats_take_bfbc2_pc_input_partitions() {
+        let rules = DbxSchemaRules::bfbc1_to_fb15();
+        let g = "00000000-0000-4000-8000-0000000000";
+        let seats = [
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/carvehicleinput/b17e0f3b-bd37-4248-ae7c-b45a7de55e88",
+                VEHICLE_CONCEPTS,
+                VEHICLE_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/tankvehicleinput/f45ac45f-915c-4582-9b29-f51a9e165b81",
+                VEHICLE_CONCEPTS,
+                VEHICLE_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/boatvehicleinput/0b9c4e1a-1111-2222-3333-444455556666",
+                VEHICLE_CONCEPTS,
+                VEHICLE_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/gunnervehicleinput/5d708172-1690-4db6-b828-c977ab866b11",
+                VEHICLE_CONCEPTS,
+                GUNNER_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/artilleryvehicleinput/0b9c4e1a-1111-2222-3333-444455556667",
+                VEHICLE_CONCEPTS,
+                GUNNER_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/vehicles/common/input/helivehicleinput/0b9c4e1a-1111-2222-3333-444455556668",
+                AIR_CONCEPTS,
+                AIR_MAP,
+            ),
+            (
+                "PlayerEntryComponentData",
+                "objects/soldiers/common/defaultsoldierinput/f58bd403-daa2-4e62-9518-1899aaf67eb6",
+                SOLDIER_CONCEPTS,
+                SOLDIER_MAP,
+            ),
+            (
+                "SoldierEntryComponentData",
+                "objects/vehicles/common/input/soldiervehicleinput/41c7e49a-a882-4705-a35e-66a818c43749",
+                SOLDIER_CONCEPTS,
+                SOLDIER_MAP,
+            ),
+            (
+                "RemoteEntryComponentData",
+                "objects/weapons/common/input/laserguidedbombinput/d4eba4c2-1aca-4187-bc7d-f3cba9cc4ebf",
+                AIR_CONCEPTS,
+                UAV_MAP,
+            ),
+            (
+                "RemoteEntryComponentData",
+                "objects/weapons/common/input/cruisemissileinput/0b9c4e1a-1111-2222-3333-444455556669",
+                AIR_CONCEPTS,
+                UAV_MAP,
+            ),
+            (
+                "RemoteEntryComponentData",
+                "objects/weapons/common/input/artilleryshellinput/0b9c4e1a-1111-2222-3333-44445555666a",
+                AIR_CONCEPTS,
+                UAV_MAP,
+            ),
+        ];
+        let raw = partition(|f| {
+            let mut out: Vec<Element> = seats
+                .iter()
+                .enumerate()
+                .map(|(i, (ty, r, ..))| {
+                    let concept = ref_field(f, "InputActionMaps", r);
+                    let after = text(f, "EntryClass", "ecPrimary");
+                    inst(
+                        f,
+                        &format!("{g}{i:02x}"),
+                        &format!("GameSharedResources.{ty}"),
+                        vec![concept, after],
+                    )
+                })
+                .collect();
+            // a console partition's own action-map list (not a seat)
+            let item = Element::text(f, "item", &[("ref", "abcdef00-0000-4000-8000-000000000001")], "");
+            let arr = Element::container(f, "array", &[("name", "InputActionMaps")], vec![item]);
+            out.push(inst(
+                f,
+                "abcdef00-0000-4000-8000-000000000000",
+                "GameSharedResources.InputActionsData",
+                vec![arr],
+            ));
+            out
+        });
+        let (out, rep) = upgrade_dbx_bytes(&raw, &rules).unwrap();
+        assert_eq!(rep.fields_injected, seats.len());
+        assert_eq!(rep.refs_updated, seats.len());
+        let xml = dbx::to_xml(&out).unwrap();
+        // per seat: its fields in order, as (name, ref) pairs
+        let mut per_seat: Vec<Vec<(String, String)>> = Vec::new();
+        for line in xml.lines().map(str::trim) {
+            if line.starts_with("<instance ") {
+                per_seat.push(Vec::new());
+            } else if let Some(cur) = per_seat.last_mut()
+                && line.starts_with("<field ")
+            {
+                let get = |k: &str| {
+                    line.split(&format!("{k}=\""))
+                        .nth(1)
+                        .and_then(|r| r.split('"').next())
+                        .unwrap_or_default()
+                        .to_owned()
+                };
+                cur.push((get("name"), get("ref")));
+            }
+        }
+        for (i, (ty, r, concept, mapping)) in seats.iter().enumerate() {
+            let fields = &per_seat[i];
+            assert_eq!(
+                fields[0],
+                ("InputConceptDefinition".to_owned(), (*concept).to_owned()),
+                "{ty} {r}"
+            );
+            assert_eq!(
+                fields[1],
+                ("InputMapping".to_owned(), (*mapping).to_owned()),
+                "{ty} {r}"
+            );
+            assert_eq!(fields[2].0, "EntryClass");
+            assert_eq!(bfbc1_seat_input(r), Some((*concept, *mapping)));
+        }
+        assert!(
+            xml.contains("<array name=\"InputActionMaps\">"),
+            "the console partition's list is kept"
+        );
+        // BFBC2 references are not console partitions
+        for r in [SOLDIER_CONCEPTS, VEHICLE_CONCEPTS, AIR_CONCEPTS, "null", ""] {
+            assert_eq!(bfbc1_seat_input(r), None, "{r}");
+        }
+        let (again, rep2) = upgrade_dbx_bytes(&out, &rules).unwrap();
+        assert!(!rep2.changed(), "{rep2:?}");
+        assert_eq!(again, out);
+        for ty in ENTRY_COMPONENT_TYPES {
+            assert!(
+                rules
+                    .field_renames
+                    .contains_key(&((*ty).to_owned(), "InputActionMaps".to_owned())),
+                "{ty}"
+            );
+        }
     }
 }
