@@ -52,7 +52,9 @@ Game-scoped subcommands (legacy flat aliases still supported):
                                                name that common imports miss on becomes <name>_sp06 (DICE)
   xenolith shadow-check <lvl> <common>         Level partitions hiding common ones, and the references left null
   xenolith bf1943 level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--weapons] [--stock list]
-  xenolith bf1943 export-menu <stfs> <out_dir> Export BF1943 menu PNGs, fonts, SFX, and Hub logo
+  xenolith bf1943 export-menu <stfs|folder> <out_dir>
+                                               Export BF1943 menu PNGs, fonts, SFX, and Hub logo from the STFS
+                                               package or the folder it was extracted into (holding dist/xenon/)
   xenolith bf1943-made --bfbc2 <dir> --xbla <dist/xenon> --ported <dist/xenon> --store <dir> [--no-vietnam-donor] [--producers p1,p2,p3,p4,p4-weapons,p4-soldiers,p4-levels] [--ww2-assets <bfo assets/ww2>] [--families ...] [--ww2 <dir>] [--levels ...] [--catalogue <file>] [--work <dir>] [--list <tsv>]
                                                Make the WW2-rebuild entries of bfo's BF1943 recipes (P1) into a made store
 ";
@@ -1805,7 +1807,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         #[cfg(feature = "frostbite")]
         "export-bf1943-menu" => {
             let (Some(stfs_path), Some(out_dir)) = (args.get(1), args.get(2)) else {
-                return Err("usage: xenolith export-bf1943-menu <stfs_pkg> <module_dir>".into());
+                return Err("usage: xenolith export-bf1943-menu <stfs_pkg|extracted folder> <module_dir>".into());
             };
             let base = Path::new(out_dir);
             let art_dir = base.join("art").join("x360");
