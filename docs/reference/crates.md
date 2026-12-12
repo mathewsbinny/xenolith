@@ -50,7 +50,8 @@ x360-frostbite = { git = "https://github.com/<owner>/xenolith.git", tag = "v0.3.
 | `xenolith` | `xma` | on | links `x360-xma` and turns on `x360-frostbite/xma`; four subcommands need it (see [command line](cli.md)) |
 
 With `default-features = false`, `x360-frostbite` links no LGPL code. The MIT-only app is
-`cargo build -p xenolith --no-default-features --features frostbite`.
+`cargo build -p xenolith --no-default-features --features frostbite`. The ports (`xenolith-port-bfbc1`,
+`xenolith-port-bf1943`) take `x360-frostbite` without its default features, so they link no LGPL code either.
 
 ## platform/
 
