@@ -1717,9 +1717,25 @@ fn finish<'a>(db: &mut ShaderDb<'a>, drop: &HashSet<usize>, new: Vec<(&'a [u8], 
     Ok(())
 }
 
+/// The program key byte of the point-light permutation (0 no light, 1 `pointLight0`), in BFBC2's keys and BF1943's
+/// alike (as [`plan`] reads it).
+const KEY_POINT_LIGHT: usize = 0x38;
+
+/// DX9-EMIT: of BF1943's main programs of a patch entry, the one of the template program's point-light permutation
+/// (key byte 0x38), `None` when BF1943 has none of it. DICE's Dx9 no-light patch programs bind no point light (the
+/// engine ids 27 - 29); the renderer writes those from the draw's light list, which a no-light draw does not have:
+/// 0x009AF940's `pointLightColor` case read through its null pointer (0x009AFB8D, BF1943 on Dx9).
+fn patch_main(w: &ShaderDb<'_>, main: &[usize], template_key: &[u8]) -> Option<usize> {
+    let want = *template_key.get(KEY_POINT_LIGHT)?;
+    main.iter()
+        .copied()
+        .find(|&i| w.keys.get(i).and_then(|k| k.get(KEY_POINT_LIGHT)) == Some(&want))
+}
+
 /// Dx9 terrain patches (`translate_dx9_patches`): DICE's Dx9 patch programs (fragment `MainBuffer`, the height as
 /// vertex stream 1) rebuilt with the Xbox patch shaders - one per template program, main pass from the Xbox main
-/// program, depth-only from its depth program; the vertex declaration the template's.
+/// program of the template's point-light permutation ([`patch_main`]; the first main program when BF1943 has none of
+/// it), depth-only from its depth program; the vertex declaration the template's.
 ///
 /// # Errors
 /// As [`translate_db`].
@@ -1763,11 +1779,12 @@ pub fn translate_dx9_patches<'a>(
         let mut items = Vec::new();
         for &ti in dprogs {
             let ti = usize::from(ti);
-            let tpass = db.keys.get(ti).and_then(|k| k.get(0x30)).copied().unwrap_or(0);
+            let tkey = db.keys.get(ti).copied().unwrap_or_default();
+            let tpass = tkey.get(0x30).copied().unwrap_or(0);
             let bi = if tpass == 5 {
                 z.first().copied().unwrap_or(m0)
             } else {
-                m0
+                patch_main(w, &main, tkey).unwrap_or(m0)
             };
             let r = xrefs(w, bi);
             want.insert((false, r[0]));
@@ -2146,6 +2163,29 @@ mod sc1b_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// DX9-EMIT: a Dx9 patch template program takes BF1943's main program of its own point-light permutation (key
+    /// byte 0x38), wherever it is among the entry's programs; none of it -> `None` (the caller's first main program).
+    #[test]
+    fn dx9_emit_patch_main_follows_the_point_light_permutation() {
+        let key = |pl: u8| -> &'static [u8] {
+            let mut k = vec![0u8; crate::shaderdb::KEY_SIZE_117];
+            k[KEY_POINT_LIGHT] = pl;
+            Box::leak(k.into_boxed_slice())
+        };
+        let w = ShaderDb {
+            big_endian: true,
+            version: 117,
+            keys: vec![key(1), key(0), key(0)],
+            ..ShaderDb::default()
+        };
+        let mut t = vec![0u8; crate::shaderdb::KEY_SIZE];
+        assert_eq!(patch_main(&w, &[0, 1], &t), Some(1));
+        t[KEY_POINT_LIGHT] = 1;
+        assert_eq!(patch_main(&w, &[0, 1], &t), Some(0));
+        assert_eq!(patch_main(&w, &[1, 2], &t), None);
+        assert_eq!(patch_main(&w, &[0, 1], &t[..KEY_POINT_LIGHT]), None);
+    }
 
     /// RX-BC1-1: a patch's stream 2 (`TEXCOORD2`, the second mask atlas pair) is per vertex even when its template
     /// reads no stream 2; another program's undeclared stream keeps the instancing default, a declared one its rate.
