@@ -457,3 +457,28 @@ fn a_dry_run_writes_nothing() {
     assert_eq!(g.get(HPD).as_deref(), Some(DICE));
     assert!(!default_root(&g.0).exists());
 }
+
+/// Project OPFOR is retired (round HK-CODE): the refusal points at xenolith's how-to for its markers, which exists,
+/// instead of a bare `migrate.py` command line.
+#[test]
+fn a_legacy_refusal_points_at_the_how_to() {
+    let msg = legacy_refusal(HPD, &["pathdata.hpd.opfor-stockmp-orig".to_owned()]);
+    assert!(
+        msg.contains("docs/how-to/clear-project-opfor-install-markers.md"),
+        "{msg}"
+    );
+    assert!(!msg.contains("migrate.py --apply"), "{msg}");
+    let page = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/how-to/clear-project-opfor-install-markers.md");
+    assert!(page.is_file(), "{}", page.display());
+}
+
+/// The ledger writes every object with its keys sorted, whatever order the value holds them in (`preserve_order`
+/// on or off): one byte form for every program that links the crate.
+#[test]
+fn records_are_written_with_sorted_keys() {
+    let mut m = serde_json::Map::new();
+    m.insert("zeta".to_owned(), json!([{ "b": 1, "a": 2 }]));
+    m.insert("alpha".to_owned(), json!(null));
+    let v = sorted_keys(&Value::Object(m));
+    assert_eq!(v.to_string(), r#"{"alpha":null,"zeta":[{"a":2,"b":1}]}"#);
+}

@@ -103,6 +103,9 @@ The install-safety layer that xenolith, battlefield-opfor and the bfbc2-tool-sui
 | `sha256` | SHA-256, with the SHA-NI instructions where the CPU has them |
 | `stages` | a stage runner that records each finished step |
 
+A game file with Project OPFOR's markers beside it (`<file>.opfor-...`, from before the ledger) is refused until they
+are cleared: [clear Project OPFOR's install markers](../how-to/clear-project-opfor-install-markers.md).
+
 ## middleware/
 
 ### x360-havok

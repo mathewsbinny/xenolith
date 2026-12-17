@@ -603,7 +603,7 @@ impl Ledger {
                 Ok(mut f) => {
                     let body = json!({ "pid": std::process::id(), "host": crate::liveness::host_name().unwrap_or_default(),
                                       "started": utc_now().0 });
-                    if let Err(e) = f.write_all(body.to_string().as_bytes()) {
+                    if let Err(e) = f.write_all(sorted_keys(&body).to_string().as_bytes()) {
                         drop(f);
                         let _ = fs::remove_file(&p);
                         return Err(ioe(&p, &e));
@@ -688,7 +688,7 @@ impl Ledger {
         }
         let j = json!({ "format": JOURNAL_FORMAT, "owner": owner, "action": action, "txn": txn,
                         "pid": std::process::id(), "started": utc_now().0, "targets": entries });
-        let text = serde_json::to_string_pretty(&j).unwrap_or_default() + "\n";
+        let text = serde_json::to_string_pretty(&sorted_keys(&j)).unwrap_or_default() + "\n";
         Self::store_write(&self.root.join(JOURNAL), text.as_bytes())
     }
 
@@ -1210,7 +1210,7 @@ impl Ledger {
         let mut buf = Vec::new();
         let mut ser =
             serde_json::Serializer::with_formatter(&mut buf, serde_json::ser::PrettyFormatter::with_indent(b" "));
-        serde::Serialize::serialize(rec.unwrap_or(&Value::Null), &mut ser)
+        serde::Serialize::serialize(&sorted_keys(rec.unwrap_or(&Value::Null)), &mut ser)
             .map_err(|e| LedgerError::Io(format!("{}: {e}", p.display())))?;
         buf.push(b'\n');
         Self::store_write(&p, &buf)
@@ -1365,13 +1365,29 @@ impl Legacy {
     }
 }
 
+/// `v` with every object's keys in sorted order. The ledger's files are written from this, so their bytes are the same
+/// whether or not a program turns on `serde_json`'s `preserve_order` (xenolith-port-bf1943 does, and Cargo unifies
+/// the feature across a build): the suite, battlefield-opfor and xenolith write one form.
+#[must_use]
+pub fn sorted_keys(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut items: Vec<(&String, &Value)> = m.iter().collect();
+            items.sort_by(|a, b| a.0.cmp(b.0));
+            Value::Object(items.into_iter().map(|(k, x)| (k.clone(), sorted_keys(x))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(sorted_keys).collect()),
+        other => other.clone(),
+    }
+}
+
 /// The refusal for a file with another family's legacy markers beside it.
 #[must_use]
 pub fn legacy_refusal(rel: &str, markers: &[String]) -> String {
     format!(
-        "{rel} has install markers from before the install ledger ({}): migrate them first - Project OPFOR: python \
-         src\\tools\\opforcore\\migrate.py --apply",
-        markers.join(", ")
+        "{rel} has install markers from before the install ledger ({}): {}",
+        markers.join(", "),
+        crate::stages::MIGRATE_HINT
     )
 }
 

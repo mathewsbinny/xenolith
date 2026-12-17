@@ -14,7 +14,8 @@ sha1_smol.workspace = true
 regex.workspace = true
 x360-frostbite-shaders.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# preserve_order: work reports list their keys in insertion order, as the Python wrote them (round HK-CODE)
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 xenolith-ledger.workspace = true
 rayon.workspace = true

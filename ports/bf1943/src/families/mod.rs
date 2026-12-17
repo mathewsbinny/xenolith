@@ -601,3 +601,86 @@ fn py_str(o: &mut String, s: &str) {
     }
     o.push('"');
 }
+
+/// A `serde_json` value as `json.dump(v, f, indent=indent)` writes it into a file opened in text mode on Windows:
+/// `ensure_ascii`, Python's float `repr`, CRLF line ends, no newline at the end. Objects keep their own key order:
+/// this crate turns on `serde_json`'s `preserve_order`, so a map lists its keys as the code inserted them, which is
+/// the order the Python's dicts had (round HK-CODE: the vehicles' and objects' work reports).
+#[must_use]
+pub fn py_dump_value(v: &serde_json::Value, indent: usize) -> String {
+    fn put(v: &serde_json::Value, o: &mut String, ind: usize, depth: usize) {
+        use serde_json::Value;
+        let pad = |o: &mut String, d: usize| {
+            o.push('\n');
+            o.extend(std::iter::repeat_n(' ', ind * d));
+        };
+        match v {
+            Value::Null => o.push_str("null"),
+            Value::Bool(b) => o.push_str(if *b { "true" } else { "false" }),
+            Value::Number(n) => match (n.as_i64(), n.as_u64(), n.as_f64()) {
+                (Some(i), _, _) => o.push_str(&i.to_string()),
+                (None, Some(u), _) => o.push_str(&u.to_string()),
+                (None, None, Some(f)) => o.push_str(&x360_frostbite::shader::pyrepr::float_repr(f)),
+                (None, None, None) => o.push_str(&n.to_string()),
+            },
+            Value::String(s) => py_str(o, s),
+            Value::Array(a) if a.is_empty() => o.push_str("[]"),
+            Value::Object(m) if m.is_empty() => o.push_str("{}"),
+            Value::Array(a) => {
+                o.push('[');
+                for (i, x) in a.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    pad(o, depth + 1);
+                    put(x, o, ind, depth + 1);
+                }
+                pad(o, depth);
+                o.push(']');
+            }
+            Value::Object(m) => {
+                o.push('{');
+                for (i, (k, x)) in m.iter().enumerate() {
+                    if i > 0 {
+                        o.push(',');
+                    }
+                    pad(o, depth + 1);
+                    py_str(o, k);
+                    o.push_str(": ");
+                    put(x, o, ind, depth + 1);
+                }
+                pad(o, depth);
+                o.push('}');
+            }
+        }
+    }
+    let mut o = String::new();
+    put(v, &mut o, indent, 0);
+    o.replace('\n', "\r\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::py_dump_value;
+    use serde_json::json;
+
+    /// `json.dump({"b": [1, 0.5, 1e-05, None], "a": {}, "é": "x\"y", "c": []}, f, indent=1)` in text mode.
+    #[test]
+    fn py_dump_value_writes_what_python_writes() {
+        let v = json!({"b": [1, 0.5, 1e-05, null], "a": {}, "\u{e9}": "x\"y", "c": []});
+        let want = "{\r\n \"b\": [\r\n  1,\r\n  0.5,\r\n  1e-05,\r\n  null\r\n ],\r\n \"a\": {},\r\n \"\\u00e9\": \"x\\\"y\",\r\n \"c\": []\r\n}";
+        assert_eq!(py_dump_value(&v, 1), want);
+    }
+
+    /// The order is the code's insertion order, not sorted (`preserve_order`), as Python's dicts.
+    #[test]
+    fn a_map_keeps_its_insertion_order() {
+        let mut m = serde_json::Map::new();
+        m.insert("zeta".into(), json!(1));
+        m.insert("alpha".into(), json!(2));
+        assert_eq!(
+            py_dump_value(&serde_json::Value::Object(m), 1),
+            "{\r\n \"zeta\": 1,\r\n \"alpha\": 2\r\n}"
+        );
+    }
+}

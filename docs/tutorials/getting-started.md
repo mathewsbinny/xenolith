@@ -69,8 +69,8 @@ subcommand it runs headless and exits with code 0 on success or 1 on an error.
 that other programs may rely on. Shortened, it reads:
 
 ```text
-{"bfbc1_upgraders":["dbx-schema",...],"commands":["contract","port-fbrb",...],"contract_version":1,
-"features":{"frostbite":true,"xma":true},"package_version":"0.1.0","schema":"xenolith-cli-contract/1"}
+{"schema":"xenolith-cli-contract/1","contract_version":1,"package_version":"0.3.2",
+"features":{"frostbite":true,"xma":true},"bfbc1_upgraders":["dbx-schema",...],"commands":["contract","port-fbrb",...]}
 ```
 
 `"xma":true` means the XMA2 audio decoder, which is licensed LGPL-2.1-or-later, is linked in. Every subcommand is

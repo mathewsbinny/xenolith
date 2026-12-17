@@ -82,4 +82,8 @@ Pages live under `docs/`, one folder per type:
 
 - Releases are git tags `vMAJOR.MINOR.PATCH` on `main`. Other repositories depend on xenolith's crates by tag.
 - A docs-only change needs no tag.
-- The crates' `version` in `Cargo.toml` is not bumped per release; the tag is the version.
+- The crates share one version, `[workspace.package] version` in `Cargo.toml`, and it follows the tags: it names
+  the release being prepared. After a release `vX.Y.Z`, the first change that is not docs-only sets it to the next
+  version (while xenolith is 0.x: the patch number for fixes and additions, the minor number for a breaking change),
+  and the tag of that release goes on a `main` commit that carries that version. `xenolith contract` reports it as
+  `package_version`.

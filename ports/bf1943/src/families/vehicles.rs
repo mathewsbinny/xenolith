@@ -1311,11 +1311,10 @@ pub struct Report {
 }
 
 impl Report {
-    /// The report as JSON.
+    /// The report as JSON, as the Python's `json.dump(..., indent=1)` wrote it (key order kept).
     #[must_use]
     pub fn json(&self) -> String {
-        serde_json::to_string_pretty(&json!({"shader_plans": self.shader_plans, "dbxport": self.dbxport}))
-            .unwrap_or_default()
+        super::py_dump_value(&json!({"shader_plans": self.shader_plans, "dbxport": self.dbxport}), 1)
     }
 }
 

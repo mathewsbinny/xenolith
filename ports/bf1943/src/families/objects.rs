@@ -216,7 +216,7 @@ pub fn wake_blueprints(ctx: &Ctx<'_>) -> Result<Vec<String>, Bf1943Error> {
     Ok(set.into_iter().filter(|b| !twin_folders.contains(parent(b))).collect())
 }
 
-/// `twins.json`.
+/// `twins.json`, as the Python's `json.dump(..., indent=1)` wrote it.
 #[must_use]
 pub fn twins_json() -> String {
     let mut m = Map::new();
@@ -224,7 +224,7 @@ pub fn twins_json() -> String {
         let off: Vec<Value> = o.iter().map(|&x| if x == 0.0 { json!(0) } else { json!(x) }).collect();
         m.insert((*k).to_owned(), json!({"bfbc2": v, "offset": off}));
     }
-    serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default()
+    super::py_dump_value(&Value::Object(m), 1)
 }
 
 // ------------------------------------------------------------------------------------------------ the fixes
@@ -1041,6 +1041,9 @@ pub fn build_existing(
     report.insert("meshes".into(), meshes_rep.clone().into());
     report.insert("physics".into(), physics.clone().into());
     report.insert("partitions".into(), partitions.clone().into());
+    // the Python's dict order: `failed` before the part materials (objects.json, round HK-CODE)
+    let n_failed = failed.len();
+    report.insert("failed".into(), failed.into());
     let pm = part_materials(ctx, out)?;
     report.insert("part_materials".into(), json!(pm));
     if parts.iter().any(|k| k.starts_with(RADAR)) {
@@ -1069,9 +1072,8 @@ pub fn build_existing(
         count("substituted"),
         count("nulled"),
         count("type "),
-        failed.len()
+        n_failed
     ));
-    report.insert("failed".into(), failed.into());
     Ok(report)
 }
 
@@ -1094,9 +1096,7 @@ pub fn build_all(ctx: &Ctx<'_>, havok: &HavokExeData, log: &mut dyn FnMut(&str))
         .map_or_else(Vec::new, |m| m.keys().cloned().collect());
     out.write(
         "objects.json",
-        serde_json::to_string_pretty(&Value::Object(report))
-            .unwrap_or_default()
-            .into_bytes(),
+        super::py_dump_value(&Value::Object(report), 1).into_bytes(),
     );
     if !failed.is_empty() {
         return fail(format!("{} failed: {}", failed.len(), failed.join(", ")));
