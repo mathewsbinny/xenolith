@@ -4,7 +4,7 @@ type: readme
 audience: developer
 status: current
 owner: docs
-last-reviewed: 2026-12-11
+last-reviewed: 2026-12-17
 ---
 # xenolith documentation
 
@@ -20,6 +20,7 @@ This is the home of xenolith's documentation. New to the project? Start with the
 |---|---|
 | [Add an engine or a middleware crate](how-to/add-an-engine.md) | where new code goes, and how to register and test a new crate |
 | [Run the real-data tests](how-to/run-the-real-data-tests.md) | check a shader or bundle change against your own game files |
+| [Bump a stage version](how-to/bump-a-stage-version.md) | when a change alters what a converter writes, so installers re-convert |
 | [Clear Project OPFOR's install markers](how-to/clear-project-opfor-install-markers.md) | the replacement for Project OPFOR's `migrate.py`, when an install refuses a file with old markers |
 
 ## Reference

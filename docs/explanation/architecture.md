@@ -4,7 +4,7 @@ type: explanation
 audience: developer
 status: current
 owner: workspace
-last-reviewed: 2026-12-11
+last-reviewed: 2026-12-17
 ---
 # Architecture
 
@@ -110,6 +110,28 @@ The `bundle_port` module of `x360-frostbite` runs this per bundle, and the `port
   order.
 - **No game data in the repository.** Every test in CI runs on synthetic input. Tests that need real files are
   ignored by default (see [run the real-data tests](../how-to/run-the-real-data-tests.md)).
+
+## Stage versions
+An installer that ports a game, battlefield-opfor's `opfor-cli install` for one, caches what it has already
+converted. If it keys that cache on the whole `xenolith.exe`, every new build re-converts everything, even when the
+change touched no converter. If it keys on nothing, a converter fix never reaches a cached level. Stage versions sit
+between the two:
+- A **stage** is one unit that writes output: a converter kind inside `port-fbrb` (`mesh`, `texture.x360`,
+  `dbx.upgrade.bfbc1`, ...) or a whole command (`dedup.bfbc1`, `register-level`, `streaming.xma`, ...). The table is
+  `STAGES` in `apps/xenolith/src/stages.rs`, with a comment per stage saying what it writes and which commands run it.
+- Each stage has an integer **version**. It goes up by one in the commit that changes the bytes the stage writes, and
+  stays the same for a change that writes the same bytes (a refactor, a faster path, a new diagnostic). See
+  [bump a stage version](../how-to/bump-a-stage-version.md).
+- `xenolith contract` reports the table as `stage_versions`, and a `build` object with the git revision, whether the
+  work tree was clean, and the executable's SHA-256 (see [the contract](../reference/cli.md#the-contract)). A
+  consumer keys each cached output on the versions of the stages that made it, plus the content of its inputs.
+- **Only clean builds get the cheap key.** When `build.clean` is false, or a stage the consumer needs is missing
+  from `stage_versions` (an older binary, or a build without the feature), the consumer keys on `build.exe_sha256`
+  instead. A round that is still changing converter code therefore always re-converts.
+- Only the stages the build can run are listed: none without the `frostbite` feature, and none whose bytes depend on
+  the XMA decoder (`wave`, `streaming.xma`) without `xma`.
+- A stage id is never reused or renamed. A retired stage leaves the table; a new one starts at version 1.
+  `stage_schema` changes only if the meaning of `stage_versions` or `build` changes.
 
 ## Limits
 - One engine family so far: Frostbite 1 and 1.5 (BFBC1, BFBC2, BF1943). Medal of Honor (2010) multiplayer uses the

@@ -7,6 +7,7 @@
 mod app;
 mod cli;
 mod pipeline;
+mod stages;
 mod task;
 mod theme;
 
