@@ -131,7 +131,23 @@ between the two:
 - Only the stages the build can run are listed: none without the `frostbite` feature, and none whose bytes depend on
   the XMA decoder (`wave`, `streaming.xma`) without `xma`.
 - A stage id is never reused or renamed. A retired stage leaves the table; a new one starts at version 1.
-  `stage_schema` changes only if the meaning of `stage_versions` or `build` changes.
+  `stage_schema` changes only if the meaning of `stage_versions`, `check_versions`, `stage_no_early_cutoff` or
+  `build` changes.
+- **Validators are versioned apart** (`CHECKS`, reported as `check_versions`). A bumped check re-validates cached
+  output, a cheap read-back, and re-converts only what fails; it never invalidates output by itself.
+- **Early cutoff needs determinism.** A consumer may skip the steps after a stage when the stage's output hash is the
+  one it recorded, but only if the same input always gives the same bytes. A stage not proven deterministic has
+  `early_cutoff: false` in `STAGES`, and `contract` lists it in `stage_no_early_cutoff`.
+
+Three guards keep the versions honest, two of them in CI:
+- **The golden ratchet** (`apps/xenolith/tests/stage_goldens.rs`) runs each stage twice on small synthetic fixtures,
+  requires byte-equal output, and records the SHA-256 with the stage's version in `tests/data/stage_goldens.json`. An
+  output change under an unchanged version fails. A stage without a fixture yet says why there (`no_fixture`).
+- **The source tripwire** (`apps/xenolith/tests/stage_sources.rs`) catches what the fixtures miss. Each stage and
+  check names its source files (`sources`, globs); the test hashes them against `tests/data/stage_sources.lock` and
+  fails when they change without a bump or a recorded `no-output-change` line. A converter source file that no stage
+  or check claims, and that `UNSTAGED` does not list with a reason, fails too.
+- **The game-tier canary** (battlefield-opfor, round ISK-3) re-ports cached levels and compares hashes on real data.
 
 ## Limits
 - One engine family so far: Frostbite 1 and 1.5 (BFBC1, BFBC2, BF1943). Medal of Honor (2010) multiplayer uses the

@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "stages": {
+    "anim.tree": {
+      "version": 1,
+      "fixtures": {
+        "v6-trees": "1d95c5ba70fc7980787fb60767abb4a5ae210189d56b9607ed7da64572821ba0"
+      }
+    },
+    "apt.bigf": {
+      "version": 1,
+      "no_fixture": "needs an APT movie; retail determinism run only"
+    },
+    "dbx.cutscene.bfbc1": {
+      "version": 1,
+      "no_fixture": "no cutscene-specific converter on this base yet (BC1-FIX-09 / 10b bring one)"
+    },
+    "dbx.upgrade.bfbc1": {
+      "version": 1,
+      "fixtures": {
+        "schema-rules": "6b6fbdd73177b01515d7f35668d32c24473c92ae4c36f19655fd189512ae7859"
+      }
+    },
+    "dedup.bfbc1": {
+      "version": 1,
+      "fixtures": {
+        "content-match": "79e80a1bd49a8801689d364c919a9c74a1e2225ef67ca732bf8c8f88694741b6",
+        "path-only": "dbb3eeb88fb97a5fa5b5ce7a1740ea752c33da4098521ac5680fbad226172d9d"
+      }
+    },
+    "fbrb.container": {
+      "version": 1,
+      "fixtures": {
+        "reversed": "2cf67420b6e5b7628e1d16b30afb563b661a7899d00f29619b7c026461281b17",
+        "stored": "977739d51228c826c70d5d72bdae8e7191e250a49ef35bf4ddcc174a4760b1a7",
+        "zipped": "b0d6afd0e4de88fc85f3d534313a291acbf4b6c60c68f49b405796f9456642ae"
+      }
+    },
+    "granny": {
+      "version": 1,
+      "no_fixture": "needs a Granny 2 file; retail determinism run only"
+    },
+    "havok.550": {
+      "version": 1,
+      "no_fixture": "needs BFBC2Game.exe's class layouts and the Havok 5.5 template; retail determinism run only"
+    },
+    "hpd.upgrade": {
+      "version": 1,
+      "fixtures": {
+        "v1-one-sector": "177e6d9c04113be270c373566f929c9a01e9de140fc05af337be33c489b0a125"
+      }
+    },
+    "mesh": {
+      "version": 1,
+      "no_fixture": "needs a console MeshData with its shader-database vertex layout; retail determinism run only"
+    },
+    "port.inline": {
+      "version": 1,
+      "fixtures": {
+        "irradiance": "002b65177a1ecce2a5e2da889292dce4d41c44a4be2f2d916c4b6dfb2858d32b",
+        "occluder": "85c13080de65b8bbade9a67b7000e0491795f4a970ea16c9330f25ac48d3477f",
+        "weather": "08d1c5a11553c1201fc27a619480defa3dde64ccaacc3bb9195622e71f361b6a"
+      }
+    },
+    "register-level": {
+      "version": 1,
+      "no_fixture": "needs a startup bundle with LevelDescription donors; retail determinism run only"
+    },
+    "sector-offsets": {
+      "version": 1,
+      "fixtures": {
+        "mpharbour-vehicle": "59d5719b9d7ae7b8baaa06d3c0ea5ceb72ddfaabea2c8c457e331f87ce0f11a4",
+        "sp01-infantry": "62f2421d252300460c73d3de9563083d0227ddbde5399afe613ce18063cb63c0"
+      }
+    },
+    "shaderdb.strip": {
+      "version": 1,
+      "fixtures": {
+        "dxbc-strip-debug": "128988c421c248b0026ee2c8f506540187e9ccecbaaa3eff02f82b5dac33aa5f"
+      }
+    },
+    "shaders.bfbc1-level": {
+      "version": 1,
+      "no_fixture": "needs BFBC2 PC donor databases and d3dcompiler_47; retail determinism run only (xenos.hlsl's fixtures cover the translator)"
+    },
+    "sound.template": {
+      "version": 1,
+      "fixtures": {
+        "wires": "9a2d42b4d242b938ec5db4b9b2da3c63e9882cfff90d53fabad873abf4e4ef15"
+      }
+    },
+    "streaming.xma": {
+      "version": 1,
+      "no_fixture": "needs XMA streams (x360-xma's own ratchet covers the decoder); 2.7 GB retail run not repeated"
+    },
+    "terrain": {
+      "version": 1,
+      "fixtures": {
+        "heightfield-128": "8b263af39ca17a123f30f720a56170bac5198baf0065c608ea8525a6d2652ce3",
+        "heightfield-256": "785b02da6a1ae3e60a79f3dd4be169466d956a387b7d8f6b649588ebcdd1e677"
+      }
+    },
+    "texture.x360": {
+      "version": 1,
+      "fixtures": {
+        "a8r8g8b8-16x8": "eef61e377b1c9854e5c54493a9d2b4427d5cd3e7ecb34a81b887d91cefac3c0c",
+        "dxt1-64": "575283123cf9d7f27cea09188d051052950ede7d7b39e3928f8e83c77be9c118",
+        "dxt5-32x16": "c00c57fe3aac27d31a59cc75ca4e32c80df0ed911dfe76951eb0c6a89180611f",
+        "fmt10-6x3": "566b2ea229b2647be97fddb42025f8604ffbaf9bdd87e6dae409ad3aee72b8cf"
+      }
+    },
+    "wave": {
+      "version": 1,
+      "no_fixture": "needs XMA streams (x360-xma's own ratchet covers the decoder); retail determinism run only"
+    },
+    "xenos.hlsl": {
+      "version": 1,
+      "fixtures": {
+        "ps-linear-dx10": "83c785959698dc5c1d0f9d9a58370fd49ac0fc5cd6c4c9ea31404dc675a5fdba",
+        "ps-linear-sm3": "32b3f96e022c175d3c0029e4e4e9769f93e7084c0ba829da312fcfdf01559f48"
+      }
+    }
+  }
+}
