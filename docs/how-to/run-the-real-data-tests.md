@@ -23,7 +23,7 @@ The real-data tests are ordinary `cargo test` tests marked `#[ignore]`, so `carg
 |---|---|---|
 | `bf1943_wake_island_s_donor_ratchet` | `x360-frostbite-shaders` (`tests/shader_ratchet.rs`) | BF1943's Xbox 360 `wake_island_s` level, its PC port, and BFBC2's PC `mp_common` and `startup` bundles |
 | `onslaught_ons_mp_002_ratchet` | `x360-frostbite-shaders` (`tests/shader_ratchet.rs`) | BFBC2's Xbox 360 Onslaught level `ons_mp_002`, its PC port, and BFBC2's PC `mp_002` and `mp_common` |
-| `bundles_and_partitions_round_trip` | `frostbite-core` (`tests/bundle_roundtrip.rs`) | every `.fbrb` bundle under the folders you name |
+| `bundles_and_partitions_round_trip` | `frostbite-core` (`tests/bundle_roundtrip.rs`) | every `.fbrb` bundle under the folders you name, else the retail BFBC2's `menu` and `mp_005` bundles |
 
 The shader tests compare their counts with the baselines in
 `engines/frostbite-shaders/tests/data/shader_ratchet.json`. The baselines only move one way: a count that gets worse
@@ -65,6 +65,12 @@ later without someone noticing.
    It reads every bundle and every binary DBX partition in it, writes each one back, and compares. It prints one
    `RESULT` line per folder and fails if any bundle or partition does not come back the same.
 
+   Without `FROSTBITE_ROUNDTRIP_DIRS` it reads the retail BFBC2 install's `Dist\win32\menu` and
+   `Dist\win32\levels\mp_005` (`BFBC2_RETAIL`, else `<system drive>\Games\Battlefield Bad Company 2`). The BFBC2
+   Tool Suite's game tier (`bc2tools test game`) runs it that way from a xenolith checkout beside the suite. With no
+   folder to read it prints `game tier: SKIPPED: <why>` and passes; set `XENOLITH_GAME_TIER_STRICT=1` to make that
+   a failure.
+
 ## Record an improvement
 When a test fails with "IMPROVED", your change made more shaders translate, or fewer use donor samplers. Lock in
 the new bar:
@@ -89,7 +95,7 @@ baseline change you meant to make.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `missing <path>` | a game file is not where the test looks | set the variables in step 1, or fix the local paths |
-| `skipped: FROSTBITE_ROUNDTRIP_DIRS is not set` | step 4's variable is empty | set it to at least one folder |
+| `game tier: SKIPPED: FROSTBITE_ROUNDTRIP_DIRS and BFBC2_RETAIL are unset ...` | no folder named and no retail BFBC2 install in the default folder | set `FROSTBITE_ROUNDTRIP_DIRS`, or `BFBC2_RETAIL` to your BFBC2 install |
 | `Shader ratchet REGRESSION` | the change translates fewer shaders, uses more donor samplers, or breaks an entry that worked | fix the change; the message lists every entry that got worse |
 | `Shader ratchet IMPROVED` | the change is better than the baseline | follow "Record an improvement" |
 

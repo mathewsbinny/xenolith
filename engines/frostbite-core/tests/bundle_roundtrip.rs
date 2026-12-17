@@ -2,8 +2,14 @@
 //! written back, on real files (ignored by a plain `cargo test`: no test in CI reads game data):
 //!
 //! ```text
-//! FROSTBITE_ROUNDTRIP_DIRS=<folder>;<folder> cargo test --release -p frostbite-core --test bundle_roundtrip -- --ignored --nocapture
+//! [FROSTBITE_ROUNDTRIP_DIRS=<folder>;<folder>] cargo test --release -p frostbite-core --test bundle_roundtrip -- --ignored --nocapture
 //! ```
+//!
+//! It is part of the BFBC2 Tool Suite's game tier (`bc2tools test game`, round SUITE-NIGHT, TEST-DATA2), with the
+//! suite's defaults: the folders are `FROSTBITE_ROUNDTRIP_DIRS` when set, else the retail BFBC2 install's
+//! `Dist/win32/menu` and `Dist/win32/levels/mp_005` (`BFBC2_RETAIL`, else `<system drive>\Games\Battlefield Bad
+//! Company 2`, the suite data registry's `bfbc2-retail`). With neither it prints `game tier: SKIPPED: <why>` and
+//! passes; `XENOLITH_GAME_TIER_STRICT=1` makes that a failure.
 //!
 //! For every `.fbrb` under the folders, one at a time: the written bundle's header lists the same entries with the
 //! same name, type, flags, offset, size and size2, the same zipped byte and payload-length word, and the same data;
@@ -25,6 +31,69 @@ use std::path::{Path, PathBuf};
 use frostbite_core::dbx::{self, edit::EditDbx};
 use frostbite_core::dbxedit;
 use frostbite_core::fbrb::{self, Bundle};
+
+/// The folders to read, `;`-separated.
+const DIRS_VAR: &str = "FROSTBITE_ROUNDTRIP_DIRS";
+/// A retail BFBC2 install (the folder with `BFBC2Game.exe`), as the suite names it.
+const RETAIL_VAR: &str = "BFBC2_RETAIL";
+/// Set to `1`: no data fails the test instead of skipping it.
+const STRICT_VAR: &str = "XENOLITH_GAME_TIER_STRICT";
+/// The retail install's folders read by default: the menu's 17 bundles and one level's 4 (round XM3 read both).
+const RETAIL_DIRS: [&str; 2] = ["Dist/win32/menu", "Dist/win32/levels/mp_005"];
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// The retail BFBC2 install: `BFBC2_RETAIL` (it must hold `BFBC2Game.exe`), else the installer's default folder when
+/// it holds one. Never written.
+fn retail() -> Option<PathBuf> {
+    if let Some(p) = env_path(RETAIL_VAR) {
+        assert!(
+            p.join("BFBC2Game.exe").is_file(),
+            "game tier: {RETAIL_VAR}={} holds no BFBC2Game.exe",
+            p.display()
+        );
+        return Some(p);
+    }
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+    Some(PathBuf::from(format!(r"{drive}\Games\Battlefield Bad Company 2")))
+        .filter(|p| p.join("BFBC2Game.exe").is_file())
+}
+
+/// The folders to read: `FROSTBITE_ROUNDTRIP_DIRS` (each must exist), else [`RETAIL_DIRS`] below [`retail`] that
+/// exist; an error naming why when there are none.
+fn folders() -> Result<Vec<PathBuf>, String> {
+    if let Some(v) = std::env::var_os(DIRS_VAR).filter(|v| !v.is_empty()) {
+        let dirs: Vec<PathBuf> = v
+            .to_string_lossy()
+            .split(';')
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        for d in &dirs {
+            assert!(d.is_dir(), "game tier: {DIRS_VAR} names {}, not a folder", d.display());
+        }
+        return Ok(dirs);
+    }
+    let Some(r) = retail() else {
+        return Err(format!(
+            "{DIRS_VAR} and {RETAIL_VAR} are unset and the default retail BFBC2 folder holds no BFBC2Game.exe"
+        ));
+    };
+    let dirs: Vec<PathBuf> = RETAIL_DIRS.iter().map(|d| r.join(d)).filter(|d| d.is_dir()).collect();
+    if dirs.is_empty() {
+        return Err(format!(
+            "{DIRS_VAR} is unset and {} holds none of {RETAIL_DIRS:?}",
+            r.display()
+        ));
+    }
+    println!(
+        "game tier: {DIRS_VAR} unset, reading the retail install {}",
+        r.display()
+    );
+    Ok(dirs)
+}
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -132,15 +201,23 @@ fn check(path: &Path, t: &mut Tally) {
 }
 
 #[test]
-#[ignore = "reads real bundles: FROSTBITE_ROUNDTRIP_DIRS (folders separated by ';')"]
+#[ignore = "game tier: reads real bundles (FROSTBITE_ROUNDTRIP_DIRS, else the retail BFBC2's menu and mp_005)"]
 fn bundles_and_partitions_round_trip() {
-    let Some(dirs) = std::env::var_os("FROSTBITE_ROUNDTRIP_DIRS").filter(|v| !v.is_empty()) else {
-        println!("skipped: FROSTBITE_ROUNDTRIP_DIRS is not set");
-        return;
+    let dirs = match folders() {
+        Ok(d) => d,
+        Err(why) => {
+            assert!(
+                !std::env::var(STRICT_VAR).is_ok_and(|v| v.trim() == "1"),
+                "game tier ({STRICT_VAR}=1): {why}"
+            );
+            println!("game tier: SKIPPED: {why}");
+            return;
+        }
     };
-    for dir in dirs.to_string_lossy().split(';').filter(|d| !d.is_empty()) {
+    for folder in &dirs {
+        let dir = folder.display();
         let mut files = Vec::new();
-        walk(Path::new(dir), &mut files);
+        walk(folder, &mut files);
         files.sort();
         let mut t = Tally::default();
         let start = std::time::Instant::now();
