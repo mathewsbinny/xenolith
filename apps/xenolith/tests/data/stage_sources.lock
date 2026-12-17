@@ -1,0 +1,25 @@
+# stage_sources.lock: the source tripwire's record (apps/xenolith/tests/stage_sources.rs, round ISK-1b).
+# `<stage|check> <id> <version> <sha256 of its sources>`, then `no-output-change: <id> v<version> <sha256, 12 hex>`
+# for each change to an owner's sources that kept its version. Written by XENOLITH_UPDATE_STAGE_LOCK=1; never by hand.
+stage anim.tree 1 7e3c8f3a70d60981145048eb53595c37263ba387a7b6fc9065624c3c203b9c2a
+stage apt.bigf 1 286e5c7e1da0b8b29548337bc0f9f1ac64bf9b84dd65321feb6bf844ca2cf4ac
+stage dbx.cutscene.bfbc1 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
+stage dbx.upgrade.bfbc1 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
+stage dedup.bfbc1 1 b68833dd7fe2419df858e6e45d300288ecff5271ed17f545263c72f711beddc9
+stage fbrb.container 1 bc90e27ed40c99436757b839b1ad2bcefaa31a2c22a571edda28a6c3c65cc6f6
+stage granny 1 9d366c67eaddacb1cf7e3fd0db14b58469b468649ec6ff3587169da0689ebe2d
+stage havok.550 1 7e301f52f779b642128ada7245363812f3ea2f728a53b66a1dedda154dc01487
+stage hpd.upgrade 1 56d398f11dd9ebffc9d53047e2c16d9d71d0a60b8f57fb57ec822f05f06889fb
+stage mesh 1 9051cfe15abe807a25a81255ad41a4e489f659625aaa2e9952806ee2a9ff2abe
+stage port.inline 1 2f93eaa505fb461d6ffbdc2091045b28e7f2fd70acd3f53363f208eef2b7ea46
+stage register-level 1 d5ba42e555558efc115e141018955dcc0cca2879e6101b1c646f59e9ea116819
+stage sector-offsets 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
+stage shaderdb.strip 1 aa217c20d84fc0c1e0bf04ce78b7cb167aaa121ae1ff5832e74d6e59c2048743
+stage shaders.bfbc1-level 1 a2365fe668af9ee43daf0fb5a0efe4aeee64fdeb5fb34fcdd3b27ab1fc1ed083
+check shadow-check 1 a819b06d15333c51cebbad71529409aeb48248585eed6c5fa3617901a826a664
+stage sound.template 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
+stage streaming.xma 1 9dec98840b6839f49bc0296e3038130eca5cf1c5e1c73c912c5b637cfe133662
+stage terrain 1 9051cfe15abe807a25a81255ad41a4e489f659625aaa2e9952806ee2a9ff2abe
+stage texture.x360 1 8dde3b678cf9b3614f075401dc6e04e48fb34e49cc6758aecab0682183047895
+stage wave 1 858c65d62224c6ded0a9b2fa2877ca49d5c543fa7873171c1c87e0ed79be4e05
+stage xenos.hlsl 1 290784efb43d53fa96bb78557ab575755c11d5aab92dc8905e9948fe863e274c

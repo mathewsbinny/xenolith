@@ -118,8 +118,10 @@ is removed or changes meaning while `schema` stays `xenolith-cli-contract/1`.
 | `features` | `{"frostbite": bool, "xma": bool}`: the Cargo features built in |
 | `bfbc1_upgraders` | the BFBC1 upgrade passes, as names |
 | `commands` | the subcommands other programs may rely on |
-| `stage_schema` | `1`: the meaning of `stage_versions` and `build` |
+| `stage_schema` | `1`: the meaning of `stage_versions`, `check_versions`, `stage_no_early_cutoff` and `build` |
 | `stage_versions` | `{stage id: version}` for every stage this build can run, in the order of `STAGES` in `apps/xenolith/src/stages.rs`; versions start at 1 |
+| `check_versions` | `{check id: version}` for every validator this build can run (`CHECKS`); a bumped check re-validates cached output, it does not re-convert it |
+| `stage_no_early_cutoff` | the ids of built-in stages whose output is not proven deterministic; a consumer re-runs every step after one of them even when its output hash is unchanged (empty when all are proven) |
 | `build.git_rev` | the 40-hex commit the binary was built from, or `null` outside a git checkout |
 | `build.clean` | `true` only when the work tree had no changes, tracked or untracked, at build time |
 | `build.exe_sha256` | the SHA-256 of the running executable (64 lower-case hex), or `null` if it cannot be read |

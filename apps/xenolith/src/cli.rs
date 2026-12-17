@@ -165,11 +165,16 @@ fn level_of_bundle(b: &x360_frostbite::fbrb::Bundle) -> Option<String> {
 const GIT_REV: &str = env!("XENOLITH_GIT_REV");
 const GIT_CLEAN: bool = matches!(env!("XENOLITH_GIT_CLEAN").as_bytes(), b"1");
 
-/// `xenolith contract`'s JSON (`xenolith-cli-contract/1`; `stage_versions` / `stage_schema` / `build` since ISK-1a).
+/// `xenolith contract`'s JSON (`xenolith-cli-contract/1`; `stage_versions` / `stage_schema` / `build` since ISK-1a,
+/// `check_versions` / `stage_no_early_cutoff` since ISK-1b).
 /// `build.exe_sha256` is the running executable's SHA-256, or null when it cannot be read.
 fn contract() -> serde_json::Value {
     let stage_versions: serde_json::Map<String, serde_json::Value> =
         stages::built_in().map(|(id, v)| (id.to_owned(), v.into())).collect();
+    let check_versions: serde_json::Map<String, serde_json::Value> = stages::checks_built_in()
+        .map(|(id, v)| (id.to_owned(), v.into()))
+        .collect();
+    let no_early_cutoff: Vec<&str> = stages::no_early_cutoff().collect();
     let exe_sha256 = std::env::current_exe()
         .ok()
         .and_then(|p| xenolith_ledger::sha256::file(&p.to_string_lossy()).ok());
@@ -208,6 +213,8 @@ fn contract() -> serde_json::Value {
         ],
         "stage_schema": stages::STAGE_SCHEMA,
         "stage_versions": stage_versions,
+        "check_versions": check_versions,
+        "stage_no_early_cutoff": no_early_cutoff,
         "build": {
             "git_rev": (!GIT_REV.is_empty()).then_some(GIT_REV),
             "clean": GIT_CLEAN,
@@ -1872,6 +1879,8 @@ mod tests {
                 "commands",
                 "stage_schema",
                 "stage_versions",
+                "check_versions",
+                "stage_no_early_cutoff",
                 "build"
             ]
         );
@@ -1892,6 +1901,23 @@ mod tests {
             .collect();
         let want: Vec<(String, u64)> = stages::built_in().map(|(k, v)| (k.to_owned(), u64::from(v))).collect();
         assert_eq!(got, want);
+        let checks: Vec<(String, u64)> = c["check_versions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().unwrap()))
+            .collect();
+        let want: Vec<(String, u64)> = stages::checks_built_in()
+            .map(|(k, v)| (k.to_owned(), u64::from(v)))
+            .collect();
+        assert_eq!(checks, want);
+        let cut: Vec<&str> = c["stage_no_early_cutoff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(cut, stages::no_early_cutoff().collect::<Vec<_>>());
     }
 
     #[test]
