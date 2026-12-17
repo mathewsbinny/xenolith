@@ -1369,9 +1369,9 @@ impl Legacy {
 #[must_use]
 pub fn legacy_refusal(rel: &str, markers: &[String]) -> String {
     format!(
-        "{rel} has install markers from before the install ledger ({}): migrate them first - Project OPFOR: python \
-         src\\tools\\opforcore\\migrate.py --apply",
-        markers.join(", ")
+        "{rel} has install markers from before the install ledger ({}): {}",
+        markers.join(", "),
+        crate::stages::MIGRATE_HINT
     )
 }
 

@@ -71,7 +71,11 @@ pub fn legacy_markers(path: &Path) -> Vec<String> {
 /// An operation stopped (Python's `SystemExit` / `BackupRefused`): the message.
 pub type Stop = String;
 
-const MIGRATE_HINT: &str = r"python src\tools\opforcore\migrate.py --apply";
+/// What to do about the old protocol's markers. Project OPFOR (and its `migrate.py`) is retired: xenolith's how-to
+/// says how to clear them, or to run `migrate.py` from a Project OPFOR checkout that is still there.
+pub const MIGRATE_HINT: &str = "Project OPFOR, which is retired, left them - clear them as xenolith's \
+                                docs/how-to/clear-project-opfor-install-markers.md says (or run its migrate.py \
+                                from a Project OPFOR checkout)";
 
 /// How a run stops at its n-th write step, as a kill would (tests): the process ends (exit 9), or - in a test inside
 /// one process - the step fails with the ledger's lock and journal left as a crash leaves them.
@@ -251,7 +255,7 @@ impl Stages {
             let old = legacy_markers(&full);
             if !old.is_empty() {
                 return Err(format!(
-                    "{} has install markers from before the install ledger ({}): migrate them first - {MIGRATE_HINT} \
+                    "{} has install markers from before the install ledger ({}): {MIGRATE_HINT} \
                      (nothing was written)",
                     full.display(),
                     old.join(", ")
