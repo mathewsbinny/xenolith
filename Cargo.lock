@@ -3942,6 +3942,7 @@ dependencies = [
  "x360-xenos-shader",
  "x360-xenos-texture",
  "x360-xma",
+ "xenolith-ledger",
  "xenolith-port-bf1943",
  "xenolith-port-bfbc2-console",
 ]

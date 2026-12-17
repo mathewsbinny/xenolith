@@ -4,7 +4,7 @@ type: reference
 audience: developer
 status: current
 owner: workspace
-last-reviewed: 2026-12-11
+last-reviewed: 2026-12-17
 ---
 # Crates
 
@@ -34,7 +34,7 @@ The layers and the rules between them are explained in [architecture](../explana
 | `xenolith-port-bfbc1` | `ports/bfbc1` | MIT | `x360-frostbite` |
 | `xenolith-port-bf1943` | `ports/bf1943` | MIT | `x360-frostbite`, `frostbite-core`, `x360-frostbite-shaders`, `xenolith-ledger` |
 | `xenolith-port-bfbc2-console` | `ports/bfbc2-console` | MIT | `x360-frostbite-shaders` |
-| `xenolith` (the app) | `apps/xenolith` | MIT; links `x360-xma` with the `xma` feature | `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `x360-frostbite`, `x360-frostbite-shaders`, `xenolith-port-bf1943`, `xenolith-port-bfbc2-console` |
+| `xenolith` (the app) | `apps/xenolith` | MIT; links `x360-xma` with the `xma` feature | `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `x360-frostbite`, `x360-frostbite-shaders`, `xenolith-port-bf1943`, `xenolith-port-bfbc2-console`, `xenolith-ledger` |
 
 No crate is published to crates.io. Other projects depend on them by git URL and tag:
 
@@ -181,13 +181,15 @@ and the level builders (`bundles`).
 
 ### xenolith
 The `xenolith` binary. With no arguments it opens a desktop window (eframe, egui and egui_dock, coloured from
-`design/tokens.json`). With a subcommand it runs headless; see [command line](cli.md).
+`design/tokens.json`). With a subcommand it runs headless; see [command line](cli.md). `build.rs` records the git revision and whether the work tree was clean, for
+`contract`.
 
 | Module | What |
 |---|---|
 | `app` | the window: asset browser, inspector and preview, conversion queue, log |
 | `cli` | the subcommands |
 | `pipeline` | file detection by magic bytes, batch jobs, WAV writing |
+| `stages` | the stage table: an output version per converter stage, reported by `contract` |
 | `task` | a background worker that turns a panic into an error |
 | `theme` | reads `design/tokens.json` into the dark and light palettes |
 

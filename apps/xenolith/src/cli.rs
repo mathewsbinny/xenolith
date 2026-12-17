@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use crate::pipeline::{EngineProfile, inspect_file};
+use crate::stages;
 
 const USAGE: &str = "\
 Xenolith — Console -> PC Porting Toolkit
@@ -158,6 +159,61 @@ fn level_of_bundle(b: &x360_frostbite::fbrb::Bundle) -> Option<String> {
     });
     let first = found.next()?;
     found.next().is_none().then_some(first)
+}
+
+/// The build's git revision (empty outside a git checkout) and whether its work tree was clean (`build.rs`).
+const GIT_REV: &str = env!("XENOLITH_GIT_REV");
+const GIT_CLEAN: bool = matches!(env!("XENOLITH_GIT_CLEAN").as_bytes(), b"1");
+
+/// `xenolith contract`'s JSON (`xenolith-cli-contract/1`; `stage_versions` / `stage_schema` / `build` since ISK-1a).
+/// `build.exe_sha256` is the running executable's SHA-256, or null when it cannot be read.
+fn contract() -> serde_json::Value {
+    let stage_versions: serde_json::Map<String, serde_json::Value> =
+        stages::built_in().map(|(id, v)| (id.to_owned(), v.into())).collect();
+    let exe_sha256 = std::env::current_exe()
+        .ok()
+        .and_then(|p| xenolith_ledger::sha256::file(&p.to_string_lossy()).ok());
+    serde_json::json!({
+        "schema": "xenolith-cli-contract/1",
+        "contract_version": 1,
+        "package_version": env!("CARGO_PKG_VERSION"),
+        "features": {
+            "frostbite": cfg!(feature = "frostbite"),
+            "xma": cfg!(feature = "xma"),
+        },
+        "bfbc1_upgraders": [
+            "dbx-schema",
+            "sound-template-wires",
+            "havok-5.5-to-6.5",
+            "hpd-inplace-to-runtime",
+            "terrain-heightfield",
+            "dedup-fbrb",
+        ],
+        "commands": [
+            "contract",
+            "port-fbrb",
+            "port-streaming-sounds",
+            "port-bf1943-soldier-sounds",
+            "port-onslaught",
+            "port-bf1943",
+            "upgrade-bfbc1-sound-templates",
+            "bfbc1-level-shaders",
+            "bf1943-level-shaders",
+            "onslaught-level-shaders",
+            "gunrack-shaders",
+            "export-bf1943-menu",
+            "upgrade-hpd",
+            "make-sector-offsets",
+            "dedup-fbrb",
+        ],
+        "stage_schema": stages::STAGE_SCHEMA,
+        "stage_versions": stage_versions,
+        "build": {
+            "git_rev": (!GIT_REV.is_empty()).then_some(GIT_REV),
+            "clean": GIT_CLEAN,
+            "exe_sha256": exe_sha256,
+        },
+    })
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -365,40 +421,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "contract" => {
-            let contract = serde_json::json!({
-                "schema": "xenolith-cli-contract/1",
-                "contract_version": 1,
-                "package_version": env!("CARGO_PKG_VERSION"),
-                "features": {
-                    "frostbite": cfg!(feature = "frostbite"),
-                    "xma": cfg!(feature = "xma"),
-                },
-                "bfbc1_upgraders": [
-                    "dbx-schema",
-                    "sound-template-wires",
-                    "havok-5.5-to-6.5",
-                    "hpd-inplace-to-runtime",
-                    "terrain-heightfield",
-                    "dedup-fbrb",
-                ],
-                "commands": [
-                    "contract",
-                    "port-fbrb",
-                    "port-streaming-sounds",
-                    "port-bf1943-soldier-sounds",
-                    "port-onslaught",
-                    "port-bf1943",
-                    "upgrade-bfbc1-sound-templates",
-                    "bfbc1-level-shaders",
-                    "bf1943-level-shaders",
-                    "onslaught-level-shaders",
-                    "gunrack-shaders",
-                    "export-bf1943-menu",
-                    "upgrade-hpd",
-                    "make-sector-offsets",
-                    "dedup-fbrb",
-                ],
-            });
+            let contract = contract();
             outln(&contract.to_string());
             Ok(())
         }
@@ -1822,5 +1845,66 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}` (run `xenolith --help`)")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    fn is_hex(s: &str, len: usize) -> bool {
+        s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    #[test]
+    fn contract_shape_is_stable() {
+        let c = contract();
+        let keys: Vec<&str> = c.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            [
+                "schema",
+                "contract_version",
+                "package_version",
+                "features",
+                "bfbc1_upgraders",
+                "commands",
+                "stage_schema",
+                "stage_versions",
+                "build"
+            ]
+        );
+        assert_eq!(c["schema"], "xenolith-cli-contract/1");
+        assert_eq!(c["stage_schema"], 1);
+        let build: Vec<&str> = c["build"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(build, ["git_rev", "clean", "exe_sha256"]);
+    }
+
+    #[test]
+    fn contract_reports_the_stage_table() {
+        let c = contract();
+        let got: Vec<(String, u64)> = c["stage_versions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_u64().unwrap()))
+            .collect();
+        let want: Vec<(String, u64)> = stages::built_in().map(|(k, v)| (k.to_owned(), u64::from(v))).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn contract_build_facts_are_consistent() {
+        let b = &contract()["build"];
+        let clean = b["clean"].as_bool().unwrap();
+        match b["git_rev"].as_str() {
+            Some(rev) => assert!(is_hex(rev, 40), "git_rev `{rev}`"),
+            None => assert!(b["git_rev"].is_null() && !clean, "no revision must read as not clean"),
+        }
+        let exe = std::env::current_exe().unwrap();
+        let want = xenolith_ledger::sha256::file(&exe.to_string_lossy()).unwrap();
+        assert!(is_hex(&want, 64));
+        assert_eq!(b["exe_sha256"], want.as_str());
     }
 }

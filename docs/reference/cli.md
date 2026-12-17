@@ -4,7 +4,7 @@ type: reference
 audience: developer
 status: current
 owner: app
-last-reviewed: 2026-12-11
+last-reviewed: 2026-12-17
 ---
 # Command line
 
@@ -25,7 +25,7 @@ wrong.
 | Subcommand | Feature | What it does |
 |---|---|---|
 | `inspect <file>` | none | detects a file by its magic bytes (XEX2, FbRB, binary DBX, APT, `XenonTexture`, Wave, `.sns`, XMA2 RIFF, Xenos shaders and shader databases, DXBC, Havok, Granny 2) and prints its metadata |
-| `contract` | none | prints one line of JSON: schema `xenolith-cli-contract/1`, the package version, the features built in, the BFBC1 upgraders, and the subcommands other programs may rely on |
+| `contract` | none | prints one line of JSON: schema `xenolith-cli-contract/1`, the package version, the features built in, the BFBC1 upgraders, the subcommands other programs may rely on, the stage versions and the build facts (see [the contract](#the-contract)) |
 
 ## Bundles and partitions
 | Subcommand | Feature | What it does |
@@ -105,6 +105,28 @@ wrong.
 | `bf1943 export-menu` | `export-bf1943-menu` |
 | `bf1943 fire-inputs` | `bf1943-fire-inputs` |
 | `bf1943 loading-screen` | `bf1943-loading-screen` |
+
+## The contract
+`xenolith contract` prints one line of JSON. Programs may rely on every key below; new keys may be added, and none
+is removed or changes meaning while `schema` stays `xenolith-cli-contract/1`.
+
+| Key | Value |
+|---|---|
+| `schema` | `"xenolith-cli-contract/1"` |
+| `contract_version` | `1` |
+| `package_version` | the workspace version, e.g. `"0.3.2"` |
+| `features` | `{"frostbite": bool, "xma": bool}`: the Cargo features built in |
+| `bfbc1_upgraders` | the BFBC1 upgrade passes, as names |
+| `commands` | the subcommands other programs may rely on |
+| `stage_schema` | `1`: the meaning of `stage_versions` and `build` |
+| `stage_versions` | `{stage id: version}` for every stage this build can run, in the order of `STAGES` in `apps/xenolith/src/stages.rs`; versions start at 1 |
+| `build.git_rev` | the 40-hex commit the binary was built from, or `null` outside a git checkout |
+| `build.clean` | `true` only when the work tree had no changes, tracked or untracked, at build time |
+| `build.exe_sha256` | the SHA-256 of the running executable (64 lower-case hex), or `null` if it cannot be read |
+
+A consumer keys cached output on `stage_versions` only when `build.clean` is true and every stage it needs is listed;
+otherwise it keys on `build.exe_sha256`. Why, and how stages are versioned:
+[architecture, stage versions](../explanation/architecture.md#stage-versions).
 
 ## See also
 - [Crates](crates.md): the library code behind each subcommand.
