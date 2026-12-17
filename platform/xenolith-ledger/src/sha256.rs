@@ -153,7 +153,7 @@ impl Sha256 {
         }
     }
 
-    /// More bytes.
+    /// More bytes, in pieces of any size: the digest is that of all the bytes given, however they were split.
     pub fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
         if self.len > 0 {
@@ -161,11 +161,14 @@ impl Sha256 {
             self.buf[self.len..self.len + n].copy_from_slice(&data[..n]);
             self.len += n;
             data = &data[n..];
-            if self.len == 64 {
-                let b = self.buf;
-                self.block(&b);
-                self.len = 0;
+            if self.len < 64 {
+                // The block is still open and `data` is spent: keep what the buffer holds (round XEN-SHA-FIX; the
+                // code below used to reset `len` to 0 here, dropping the buffered bytes).
+                return;
             }
+            let b = self.buf;
+            self.block(&b);
+            self.len = 0;
         }
         let (chunks, rest) = data.as_chunks::<64>();
         for c in chunks {
@@ -247,6 +250,129 @@ mod tests {
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
         assert_eq!(hex(&[0u8; 55]), hex([0u8; 55].as_slice()));
+    }
+
+    /// FIPS 180-4's two-block vectors (448 and 896 bits), whole and split at every byte.
+    #[test]
+    fn nist_vectors_split_anywhere() {
+        let cases: [(&[u8], &str); 2] = [
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            (
+                b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+                "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1",
+            ),
+        ];
+        for (m, want) in cases {
+            assert_eq!(hex(m), want);
+            for k in 0..=m.len() {
+                let mut s = Sha256::default();
+                s.update(&m[..k]);
+                s.update(&m[k..]);
+                assert_eq!(s.hexdigest(), want, "split at {k}");
+            }
+        }
+        let mut s = Sha256::default();
+        s.update(b"ab");
+        s.update(b"c");
+        assert_eq!(
+            s.hexdigest(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    /// The message `m[i] = 7i + 3` (mod 256), 131 bytes.
+    fn pattern() -> Vec<u8> {
+        (0..131u32).map(|i| (i * 7 + 3) as u8).collect()
+    }
+
+    /// Every length 0..=130, pinned against `hashlib` (the digests of each prefix, joined as hex, hashed once
+    /// more), then each prefix split into two updates at every point and into three at every pair of points.
+    #[test]
+    fn every_length_every_split() {
+        let m = pattern();
+        let whole: Vec<String> = (0..=130).map(|n| hex(&m[..n])).collect();
+        assert_eq!(
+            hex(whole.concat().as_bytes()),
+            "d2742658eeae2e342e618f39ae52ef451168b58f37f0932d49a52eda7f546706"
+        );
+        for n in 0..=130 {
+            let m = &m[..n];
+            for k in 0..=n {
+                let mut s = Sha256::default();
+                s.update(&m[..k]);
+                s.update(&m[k..]);
+                assert_eq!(s.hexdigest(), whole[n], "length {n}, split at {k}");
+                for j in k..=n {
+                    let mut s = Sha256::default();
+                    s.update(&m[..k]);
+                    s.update(&m[k..j]);
+                    s.update(&m[j..]);
+                    assert_eq!(s.hexdigest(), whole[n], "length {n}, split at {k} and {j}");
+                }
+            }
+            let mut s = Sha256::default();
+            for b in m {
+                s.update(std::slice::from_ref(b));
+            }
+            assert_eq!(s.hexdigest(), whole[n], "length {n}, a byte at a time");
+        }
+    }
+
+    /// Random chunkings (pieces of 0..=200 bytes, empty ones included) of the million-`a` vector and of varied
+    /// data, against the one-call digest.
+    #[test]
+    fn random_chunkings() {
+        let mut x: u32 = 0x9E37_79B9;
+        let mut next = |m: u32| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x % m) as usize
+        };
+        let long = vec![b'a'; 1_000_000];
+        for _ in 0..4 {
+            let mut s = Sha256::default();
+            let mut at = 0;
+            while at < long.len() {
+                let n = next(201).min(long.len() - at);
+                s.update(&long[at..at + n]);
+                at += n;
+            }
+            assert_eq!(
+                s.hexdigest(),
+                "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+            );
+        }
+        for _ in 0..300 {
+            let len = next(1500);
+            let data: Vec<u8> = (0..len).map(|_| next(256) as u8).collect();
+            let want = hex(&data);
+            let mut s = Sha256::default();
+            let mut at = 0;
+            while at < len {
+                let n = next(201).min(len - at);
+                s.update(&data[at..at + n]);
+                at += n;
+            }
+            s.update(&[]);
+            assert_eq!(s.hexdigest(), want, "length {len}");
+        }
+    }
+
+    /// `file` hashes like one call (whatever sizes the reads return).
+    #[test]
+    #[allow(clippy::unwrap_used, reason = "a test: a failed write or read is the test failing")]
+    fn file_as_hex() {
+        let dir = std::env::temp_dir().join(format!("xenolith-sha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.bin");
+        let data: Vec<u8> = (0..(3u32 << 20) + 77).map(|i| (i * 31 + 7) as u8).collect();
+        std::fs::write(&p, &data).unwrap();
+        assert_eq!(file(&p.to_string_lossy()).unwrap(), hex(&data));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 
