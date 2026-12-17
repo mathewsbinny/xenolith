@@ -25,7 +25,8 @@ xma = ["dep:x360-xma", "x360-frostbite?/xma"]
 eframe.workspace = true
 egui_dock.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# preserve_order, as xenolith-port-bf1943 (which turns it on whenever it is linked): one key order for every build
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 
 x360-containers.workspace = true

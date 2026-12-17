@@ -115,3 +115,28 @@ own output (the port keeps the WW2 pipeline's level as `.ww2base`). `max_ms` sta
 **The corpus.** The fingerprints are keyed by content: the retail install's prepared `navkit\common`, `mp_005` and 12
 more Dist levels (`bfbc2 prepare_level <lv> --opfor <game install>`, 113 s, +4.7 GB, 6.3 GB in all) hold 31,066 of
 the 31,404 (the test asks for 31,000; Project OPFOR's work held 31,082, the other 16 in Dist levels not prepared here).
+
+## HK-CODE (2026-12-16): the BF1943 work reports in the Python's JSON form (branch `hk-code`)
+
+BF43-P4L left 14 work reports of the vehicles' and objects' roots equal to the Python rebuild's as parsed JSON but
+not byte for byte: `serde_json` pretty output (indent 2, LF, sorted keys) against `json.dump(..., indent=1)` in text
+mode on Windows (indent 1, CRLF, insertion order). `xenolith-port-bf1943` (and the app, so every build of it has one
+key order) turns on `serde_json`'s `preserve_order`; `families::py_dump_value` writes a value as `json.dump` does
+(`ensure_ascii`, Python's float `repr`); `objects.json` inserts `failed` before `part_materials`, the Python's order.
+The install ledger now writes its lock, journal and records through `ledger::sorted_keys`, so its bytes do not depend
+on the feature (Cargo unifies it across a build).
+
+`xenolith bf1943-made --producers p4 --families vehicles,objects,anims` (`--work` a copy of the rebuild's
+`bf1943_fx`, `--ww2` a scratch folder; the stock BFBC2 install, battlefield-opfor's extracted BF1943 and ported
+`dist/xenon`), each root compared by SHA-1 with the Python rebuild's (`_data/work/opfor-bfbc2/ww2`, read only):
+
+| Root | BF43-P4L | HK-CODE |
+|---|---|---|
+| `bf1943_vehicles` | 137 / 149 identical (12 reports differ) | 149 / 149 |
+| `bf1943_objects` | 625 / 627 (`objects.json`, `twins.json`) | 627 / 627 |
+| `anims` | 12 / 12 | 12 / 12 |
+
+774 entries made, 0 refused, as before. The other roots' JSON is written by the ordered writers (`PyJson`,
+`levelbuild::atlas::J`), which `preserve_order` does not touch. `cargo test --workspace`: 593 passed, 0 failed,
+4 of them new. The crates without `xenolith-port-bf1943` in the build (`xenolith-ledger`, `x360-xenos-shader`,
+`x360-xma`, `x360-frostbite`, `x360-frostbite-shaders`, the feature off): 328 passed.
