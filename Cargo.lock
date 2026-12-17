@@ -1138,7 +1138,7 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 
 [[package]]
 name = "frostbite-core"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "proptest",
@@ -3827,7 +3827,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
 name = "x360-containers"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "sha1_smol",
  "thiserror 2.0.21",
@@ -3835,7 +3835,7 @@ dependencies = [
 
 [[package]]
 name = "x360-frostbite"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "frostbite-core",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "x360-frostbite-shaders"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "bumpalo",
  "libloading",
@@ -3874,7 +3874,7 @@ dependencies = [
 
 [[package]]
 name = "x360-granny"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "flate2",
  "rayon",
@@ -3883,7 +3883,7 @@ dependencies = [
 
 [[package]]
 name = "x360-havok"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "proptest",
  "thiserror 2.0.21",
@@ -3891,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "x360-xenos-shader"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "proptest",
  "rayon",
@@ -3903,14 +3903,14 @@ dependencies = [
 
 [[package]]
 name = "x360-xenos-texture"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "x360-xma"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3926,7 +3926,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xenolith"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "eframe",
  "egui_dock",
@@ -3947,7 +3947,7 @@ dependencies = [
 
 [[package]]
 name = "xenolith-ledger"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "regex",
  "serde",
@@ -3957,7 +3957,7 @@ dependencies = [
 
 [[package]]
 name = "xenolith-port-bf1943"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "frostbite-core",
  "rayon",
@@ -3973,14 +3973,14 @@ dependencies = [
 
 [[package]]
 name = "xenolith-port-bfbc1"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "x360-frostbite",
 ]
 
 [[package]]
 name = "xenolith-port-bfbc2-console"
-version = "0.1.0"
+version = "0.3.2"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
