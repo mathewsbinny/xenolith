@@ -1,7 +1,10 @@
 ---
 title: The restored console Onslaught port (14 stages)
-kind: reference
+type: reference
 audience: developer
+status: current
+owner: ports
+last-reviewed: 2026-12-18
 ---
 
 # The restored console Onslaught port (14 stages)
