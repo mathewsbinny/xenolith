@@ -21,13 +21,15 @@ no-output-change: register-level v1 97ad6876b2be
 no-output-change: register-level v1 d8c45693e645
 stage sector-offsets 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
 stage shaderdb.strip 1 aa217c20d84fc0c1e0bf04ce78b7cb167aaa121ae1ff5832e74d6e59c2048743
-stage shaders.bfbc1-level 1 70465dc0feeece9fc8e6a8703dc9f32295c7774643785ebae810a0ce7140c489
+stage shaders.bfbc1-level 1 3b4c0fcfce51b3c80265e97e34811ca59bfb9e042deb0f993a518e9f393df5b1
 no-output-change: shaders.bfbc1-level v1 78437583e8cb
 no-output-change: shaders.bfbc1-level v1 70465dc0feee
+no-output-change: shaders.bfbc1-level v1 3b4c0fcfce51
 check shadow-check 1 a819b06d15333c51cebbad71529409aeb48248585eed6c5fa3617901a826a664
 stage sound.template 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
 stage streaming.xma 1 9dec98840b6839f49bc0296e3038130eca5cf1c5e1c73c912c5b637cfe133662
 stage terrain 1 9051cfe15abe807a25a81255ad41a4e489f659625aaa2e9952806ee2a9ff2abe
 stage texture.x360 1 8dde3b678cf9b3614f075401dc6e04e48fb34e49cc6758aecab0682183047895
 stage wave 1 858c65d62224c6ded0a9b2fa2877ca49d5c543fa7873171c1c87e0ed79be4e05
-stage xenos.hlsl 1 290784efb43d53fa96bb78557ab575755c11d5aab92dc8905e9948fe863e274c
+stage xenos.hlsl 1 1262600e262b6059b8d37c1c41abdb895b5a92ef0799c08a5d73fa8be0c203b3
+no-output-change: xenos.hlsl v1 1262600e262b

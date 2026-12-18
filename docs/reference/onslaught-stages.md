@@ -91,7 +91,7 @@ Identical: all 16 `dist` bundles, all 8 AI navmeshes, all 4 terrain bundles. Eve
 
 | entries | root cause | kind |
 |---|---|---|
-| 24 shader databases (`Levels/MP_00N` and `Levels/ONS_MP_00N` `Dx9/10/11_Single.res`) | bfo's shader pass (`xenolith port-onslaught`) is **not idempotent**: each run adds to the databases again (`ONS_MP_002` Dx9: port 19.98 MB, one pass 22.49, two 24.91, three 27.33; reference 25.10). The reference's `MP_002` Dx9 (19.34 MB) lies midway between one pass (19.06) and three (19.62), i.e. two passes: it got the pass twice, by a translator of 2026-12-02 that differs a little from today's | post-step lineage + a translator defect |
+| 24 shader databases (`Levels/MP_00N` and `Levels/ONS_MP_00N` `Dx9/10/11_Single.res`) | bfo's shader pass (`xenolith port-onslaught`) was **not idempotent** (fixed in ONS-RESTORE-MERGE, see [The shader pass](#the-shader-pass)): each run added to the databases again (`ONS_MP_002` Dx9: port 19.98 MB, one pass 22.49, two 24.91, three 27.33; reference 25.10). The reference's `MP_002` Dx9 (19.34 MB) lies midway between one pass (19.06) and three (19.62), i.e. two passes: it got the pass twice, by a translator of 2026-12-02 that differs a little from today's | post-step lineage + a translator defect |
 | 3 `Levels/ONS_MP_00N.dbx` (002, 004, 005) | the XML is identical; only the order of the external-reference strings differs: the loading movie's reference (stage 12) sits before the stage-6 soldier references in the reference, after them here. The reference's soldier stage ran after its loading stage | build-order lineage |
 | `Levels/ONS_MP_008.dbx`, `ONS_MP_008/StaticCullTree_Exclusive.dbx` | the reference's 008 gameplay is the hand-built console level of 2026-10-15 (without 7 `SquadEntityData`, 3 motion sensors, 2 change-orders, 2 waypoints, 5 `ExplosiveObjectData`; 10 spawns differ), which also changes its cull tree | reference lineage |
 | 6 WeaponIcon entries in `ons_mp_002` ingame and loader | stage 14's Mark V picture; the reference has none | reference defect (match first, fix after) |
@@ -106,6 +106,35 @@ Two runs on the same inputs (before and after the CV6 change) gave the same byte
 (`tests/onslaught_e2e.rs`, ignored by default) checks every output file's SHA-256 against
 `tests/data/onslaught_module_sha256.json`. The output depends on the PC install's state: stage 10 pulls partitions
 from the stock DLC levels (`mp_005gr`, `nam_common`, `sp_005_b`, `mp_012gr`).
+
+## The shader pass
+
+battlefield-opfor's Onslaught step runs a post-step on the module after the port: the shader translation
+(`xenolith port-onslaught`, `translate_onslaught_levels`). It translates the console entries of each level's six
+databases (`Levels/MP_00N` and `Levels/ONS_MP_00N`, Dx9 / 10 / 11) in place.
+
+- **Defect (before ONS-RESTORE-MERGE):** a run over its own output grew the databases again. The translation replaces
+  an entry's programs whole and drops the old program records. Its new vertex and pixel shaders, with their own
+  parameter blocks and binding tables, are always appended, so the previous run's shaders stayed in the file with no
+  program pointing at them. Measured on `ONS_MP_002` Dx9: port 19.98 MB, one run 22.49, two 24.91, three 27.33.
+  battlefield-opfor runs the pass in place every time its `onslaught-port` install step runs (`--repair`, or a changed
+  step key such as another `--onslaught-dir`), so a user's install grew on each repair.
+- **Fix:** before it commits, the translation pools the shaders of the programs it replaces, by content: GUID, code,
+  input description, and the bytes (not the indices) of the shader's parameter block, binding table and register
+  table. A shader it makes again byte for byte takes the replaced one's index, once each, lowest index first. It
+  appends nothing new for it. The run then writes the same records into the same places.
+- **Proof** (`ons_mp_002`, the restored port's level-00): the first run gives the same bytes as before the fix
+  (level-00 SHA-256 `87df2db1035aaadb...`, 38,400,795 B). A second and a third run give the same bytes again. A run
+  of the fixed pass over the old pass's one-run output also gives those bytes. The old pass's second run gave
+  39,615,553 B. Tests: `translate.rs` `replaced_shaders_are_reused_by_content_once_each` (the pool, synthetic), and
+  `tests/onslaught_shader_pass.rs` (run twice, compare SHA-256; ignored by default, needs the player's data).
+- **What the fix does not do:** it does not repair a database that is already grown. The orphaned shaders of earlier
+  runs stay; a fresh port gets rid of them.
+- **The reference keeps its two passes.** The reference module (2026-12-18) got the pass twice, by the translator of
+  2026-12-02. Its 24 databases are in that double-applied state, and that is the state r1 matches (defects included,
+  by the user's ruling). The recipe derive must take those databases **as they are** from the reference. It must not
+  re-run the pass to reach them: the fixed pass can no longer grow a database, and today's translator differs a little
+  from the one of 2026-12-02. Every other output is derived from its stages as before.
 
 ## Stage 2's Linux data
 

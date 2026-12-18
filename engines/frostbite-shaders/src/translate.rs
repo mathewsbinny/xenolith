@@ -925,9 +925,73 @@ struct Out<'a, 's> {
     regs_ix: HashMap<&'a [u8], usize>,
     empty_block: usize,
     dx: u32,
+    prev: Prev,
+}
+
+/// ONS-RESTORE-MERGE: the shaders of the programs a translation replaces, by content ([`shader_digest`]), each
+/// digest's indices in ascending order. A shader the translation makes again, byte for byte (its code, input
+/// description, own parameter block, binding and register tables), takes the replaced one's index instead of a new
+/// copy: run over its own output, the pass made every shader, block and binding table once more and left the first
+/// run's unreferenced (bfo's Onslaught shader pass: `ONS_MP_002` Dx9 19.98 MB, one run 22.49, two 24.91, three
+/// 27.33). A shader of a DICE template is never the same bytes as a translation compiled from the Xbox code, so a
+/// first run is unchanged.
+#[derive(Default)]
+struct Prev {
+    vs: HashMap<[u8; 16], std::collections::VecDeque<usize>>,
+    ps: HashMap<[u8; 16], std::collections::VecDeque<usize>>,
+}
+
+impl Prev {
+    /// The pool of the shaders the programs `programs` of `db` use.
+    fn of(db: &ShaderDb<'_>, programs: &BTreeSet<usize>) -> Self {
+        let (mut vs, mut ps) = (BTreeSet::new(), BTreeSet::new());
+        for &i in programs {
+            if let Ok([v, p, _, _]) = refs(db, i) {
+                vs.insert(v);
+                ps.insert(p);
+            }
+        }
+        let mut out = Self::default();
+        for (set, map, list) in [(vs, &mut out.vs, &db.vs), (ps, &mut out.ps, &db.ps)] {
+            for i in set {
+                if let Some(d) = list.get(i).and_then(|s| stored_digest(db, s)) {
+                    map.entry(d).or_default().push_back(i);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A shader's content digest: GUID, code, input description and the bytes of its parameter block, binding table and
+/// register table (not their indices).
+fn shader_digest(guid: &[u8], code: &[u8], tail: &[u8], param: &[u8], binding: &[u8], regs: &[u8]) -> [u8; 16] {
+    let mut all =
+        Vec::with_capacity(guid.len() + code.len() + tail.len() + param.len() + binding.len() + regs.len() + 48);
+    for part in [guid, code, tail, param, binding, regs] {
+        all.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        all.extend_from_slice(part);
+    }
+    md5(&all)
+}
+
+/// [`shader_digest`] of a shader stored in `db` (`None` when an index is past its section).
+fn stored_digest(db: &ShaderDb<'_>, s: &Shader<'_>) -> Option<[u8; 16]> {
+    Some(shader_digest(
+        s.guid,
+        s.code,
+        s.tail,
+        db.params.get(s.param as usize)?,
+        db.bindings.get(s.binding as usize)?,
+        db.regs.get(s.regs as usize)?,
+    ))
 }
 
 impl<'a> Out<'a, '_> {
+    /// The replaced shader of digest `d` in `pool` ([`Prev`]), taken once.
+    fn reuse(pool: &mut HashMap<[u8; 16], std::collections::VecDeque<usize>>, d: &[u8; 16]) -> Option<usize> {
+        pool.get_mut(d).and_then(std::collections::VecDeque::pop_front)
+    }
     fn keep(&self, b: &[u8]) -> &'a [u8] {
         self.store.keep(b)
     }
@@ -1191,15 +1255,22 @@ pub fn translate_db<'a>(
         .iter()
         .position(|p| p.len() == 32 && p.get(0x18) == Some(&0) && p.get(0x1b..0x1f) == Some(&[0, 0, 0, 0]))
         .ok_or("no empty parameter block in the PC database")?;
+    let pg: HashMap<Vec<u8>, Vec<u16>> = db.groups.iter().map(|(g, v)| (g.to_vec(), v.clone())).collect();
+    let replaced: BTreeSet<usize> = todo
+        .iter()
+        .filter_map(|e| pg.get(&e.guid))
+        .flatten()
+        .map(|&i| usize::from(i))
+        .collect();
     let mut out = Out {
         param_ix: db.params.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
         regs_ix: db.regs.iter().enumerate().rev().map(|(i, p)| (*p, i)).collect(),
+        prev: Prev::of(db, &replaced),
         db,
         store,
         empty_block,
         dx,
     };
-    let pg: HashMap<Vec<u8>, Vec<u16>> = out.db.groups.iter().map(|(g, v)| (g.to_vec(), v.clone())).collect();
     let mut drop: HashSet<usize> = HashSet::new();
     let mut new: Vec<(&'a [u8], &'a [u8])> = Vec::new();
     let mut vs_objs: HashMap<String, usize> = HashMap::new();
@@ -1571,7 +1642,6 @@ fn commit<'a>(
                 vfirst.unwrap_or(c.vn),
                 if matches!(m.kind, 1 | 4) { 3 } else { 1 },
             );
-            let bi = out.binding(&bt);
             let donor = *out
                 .db
                 .params
@@ -1579,7 +1649,6 @@ fn commit<'a>(
                 .ok_or("template VS block past its section")?;
             let vrec = (!c.vrec.is_empty() || m.strip || m.patch).then_some(c.vrec.as_slice());
             let own = pc::own_block(donor, c.vn, vrec, vfirst, &c.vetex, rs)?;
-            let pi = out.own_param(&own);
             let tail = if let Some(t) = m.vtail {
                 t.to_vec()
             } else if out.dx == 9 {
@@ -1596,18 +1665,26 @@ fn commit<'a>(
             let mut g = code.clone();
             g.extend_from_slice(&tail);
             let rt = out.reg_table(&c.vcode)?;
-            let ri = out.regs(&rt);
-            let sh = Shader {
-                guid: out.keep(&md5(&g)),
-                code: out.keep(&code),
-                param: pi as u32,
-                binding: bi as u32,
-                regs: ri as u32,
-                tail: out.keep(&tail),
+            let guid = md5(&g);
+            let i = if let Some(i) = Out::reuse(&mut out.prev.vs, &shader_digest(&guid, &code, &tail, &own, &bt, &rt)) {
+                i
+            } else {
+                let bi = out.binding(&bt);
+                let pi = out.own_param(&own);
+                let ri = out.regs(&rt);
+                let sh = Shader {
+                    guid: out.keep(&guid),
+                    code: out.keep(&code),
+                    param: pi as u32,
+                    binding: bi as u32,
+                    regs: ri as u32,
+                    tail: out.keep(&tail),
+                };
+                out.db.vs.push(sh);
+                out.db.vs.len() - 1
             };
-            out.db.vs.push(sh);
-            vs_objs.insert(vk, out.db.vs.len() - 1);
-            out.db.vs.len() - 1
+            vs_objs.insert(vk, i);
+            i
         };
         let rt_p = out.reg_table(&c.pcode)?;
         let src_recs: Vec<u8> = if out.dx == 9 && !m.recs.is_empty() {
@@ -1625,7 +1702,6 @@ fn commit<'a>(
         } else {
             let pfirst = c.pfirst();
             let bt = pc::binding_table(&c.pconsts, pfirst.unwrap_or(c.pn), 1);
-            let bi = out.binding(&bt);
             let donor = *out
                 .db
                 .params
@@ -1635,20 +1711,27 @@ fn commit<'a>(
             if !src_recs.is_empty() {
                 own = pc::apply_sampler_block(&own, &src_recs, rs);
             }
-            let pi = out.own_param(&own);
             let code = out.stored(&c.pcode);
-            let ri = out.regs(&rt_p);
-            let sh = Shader {
-                guid: out.keep(&md5(&code)),
-                code: out.keep(&code),
-                param: pi as u32,
-                binding: bi as u32,
-                regs: ri as u32,
-                tail: &[],
+            let guid = md5(&code);
+            let i = if let Some(i) = Out::reuse(&mut out.prev.ps, &shader_digest(&guid, &code, &[], &own, &bt, &rt_p)) {
+                i
+            } else {
+                let bi = out.binding(&bt);
+                let pi = out.own_param(&own);
+                let ri = out.regs(&rt_p);
+                let sh = Shader {
+                    guid: out.keep(&guid),
+                    code: out.keep(&code),
+                    param: pi as u32,
+                    binding: bi as u32,
+                    regs: ri as u32,
+                    tail: &[],
+                };
+                out.db.ps.push(sh);
+                out.db.ps.len() - 1
             };
-            out.db.ps.push(sh);
-            ps_objs.insert(pk, out.db.ps.len() - 1);
-            out.db.ps.len() - 1
+            ps_objs.insert(pk, i);
+            i
         };
         let mut blk = if !m.tex.is_empty() || !c.prec.is_empty() || !c.etex.is_empty() || m.strip || m.patch {
             pc::program_block(tb2_block, &m.tex, c.pn, &c.prec, &c.etex, c.pfirst(), rs)?
@@ -1979,6 +2062,7 @@ pub fn translate_dx9_patches<'a>(
         store,
         empty_block,
         dx: 9,
+        prev: Prev::default(),
     };
     let mut drop = HashSet::new();
     let mut new = Vec::new();
@@ -2163,6 +2247,48 @@ mod sc1b_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ONS-RESTORE-MERGE: the replaced programs' shaders pool by content (code, tail and the bytes of their blocks,
+    /// not the indices), lowest index first, each taken once; a shader only other programs use is not in the pool.
+    #[test]
+    fn replaced_shaders_are_reused_by_content_once_each() {
+        let prog = |vs: u32, ps: u32| -> &'static [u8] {
+            let mut r = vec![0u8; 0x30];
+            r[0x20..0x24].copy_from_slice(&vs.to_le_bytes());
+            r[0x24..0x28].copy_from_slice(&ps.to_le_bytes());
+            Box::leak(r.into_boxed_slice())
+        };
+        let sh = |code: &'static [u8], param: u32| Shader {
+            guid: b"0123456789abcdef",
+            code,
+            param,
+            binding: 0,
+            regs: 0,
+            tail: b"",
+        };
+        // params 0 and 1 hold the same bytes: shaders 0 and 1 have the same content, shader 2 other code, shader 3
+        // another block
+        let db = ShaderDb {
+            params: vec![b"blockA", b"blockA", b"blockB"],
+            bindings: vec![b"bind"],
+            regs: vec![b"regs"],
+            vs: vec![sh(b"code", 0), sh(b"code", 1), sh(b"other", 0), sh(b"code", 2)],
+            ps: vec![sh(b"pix", 0)],
+            programs: vec![prog(1, 0), prog(0, 0), prog(3, 0), prog(2, 0)],
+            ..ShaderDb::default()
+        };
+        let mut prev = Prev::of(&db, &[0, 1, 2].into_iter().collect());
+        let d = |code: &[u8], param: &[u8]| shader_digest(b"0123456789abcdef", code, b"", param, b"bind", b"regs");
+        assert_eq!(Out::reuse(&mut prev.vs, &d(b"code", b"blockA")), Some(0));
+        assert_eq!(Out::reuse(&mut prev.vs, &d(b"code", b"blockA")), Some(1));
+        assert_eq!(Out::reuse(&mut prev.vs, &d(b"code", b"blockA")), None);
+        assert_eq!(Out::reuse(&mut prev.vs, &d(b"code", b"blockB")), Some(3));
+        // shader 2 belongs to program 3 only, which is not replaced
+        assert_eq!(Out::reuse(&mut prev.vs, &d(b"other", b"blockA")), None);
+        assert_eq!(Out::reuse(&mut prev.ps, &d(b"pix", b"blockA")), Some(0));
+        // a length prefix keeps the fields apart
+        assert_ne!(d(b"codeb", b"lockA"), d(b"code", b"blockA"));
+    }
 
     /// DX9-EMIT: a Dx9 patch template program takes BF1943's main program of its own point-light permutation (key
     /// byte 0x38), wherever it is among the entry's programs; none of it -> `None` (the caller's first main program).
