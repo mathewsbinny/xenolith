@@ -1147,6 +1147,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "frostbite-recipe"
+version = "0.3.2"
+dependencies = [
+ "frostbite-core",
+ "sha1_smol",
+ "xenolith-ledger",
+ "xenolith-recipe",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3987,6 +3997,15 @@ dependencies = [
  "serde",
  "thiserror 2.0.21",
  "x360-frostbite-shaders",
+]
+
+[[package]]
+name = "xenolith-recipe"
+version = "0.3.2"
+dependencies = [
+ "flate2",
+ "sha1_smol",
+ "xenolith-ledger",
 ]
 
 [[package]]

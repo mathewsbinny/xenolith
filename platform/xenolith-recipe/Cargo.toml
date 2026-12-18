@@ -1,0 +1,16 @@
+[package]
+name = "xenolith-recipe"
+description = "Install recipes (format 2, reads BF1943's format 1): an output file described entry by entry as checked operations over the player's own bytes, and a streaming assembler (round ONS-PORT-01a)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+flate2.workspace = true
+sha1_smol.workspace = true
+xenolith-ledger.workspace = true
+
+[lints]
+workspace = true

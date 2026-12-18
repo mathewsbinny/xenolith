@@ -140,3 +140,31 @@ on the feature (Cargo unifies it across a build).
 `levelbuild::atlas::J`), which `preserve_order` does not touch. `cargo test --workspace`: 593 passed, 0 failed,
 4 of them new. The crates without `xenolith-port-bf1943` in the build (`xenolith-ledger`, `x360-xenos-shader`,
 `x360-xma`, `x360-frostbite`, `x360-frostbite-shaders`, the feature off): 328 passed.
+
+## Recipe assembler (ONS-PORT-01a, 2026-12-18): `xenolith-recipe` + `frostbite-recipe` (branch `ons-port-01a`)
+
+`engines/frostbite-recipe/examples/recipe_proof.rs`, release build, BelowNormal, peak working set sampled every
+200 ms from outside the process.
+
+BF1943 (battlefield-opfor's `assets/bf1943/recipes`, format 1, 24 recipes, 38,736 entries):
+- every recipe parses and is written back byte for byte (`RECIPE_V1_DIR` test; one ships gzip-compressed);
+- the shipped recipes assemble 4 / 24 targets here: this machine's made store holds only part of the made entries
+  (the producers have not filled it), and 13 / 24 installed targets are no longer the shipped recipes' references
+  (later bfo steps re-made them);
+- full-scale proof instead: copy-only recipes re-derived (`derive_copies`) from the installed targets, using the
+  sources the shipped recipes name (26 s, 79 MB peak). The made store was filled from the installed bundles (4,625
+  entries, 0 differing). The result: **23 / 23 targets byte-identical to the installed files, 38,735 entries, 281 s
+  in all, 27 MB peak**. The largest target, `ww2_common/level-00.fbrb`, took 44 s to stage 493 MB.
+- the 24th, `async/ondemand_awards-00.fbrb`, is refused: the installed copy is a zipped repack, and the container
+  requires DICE's on-demand layout (BF43-UI-02's rule).
+
+Large synthetic file (`recipe_proof bench <dir> 1024`): one stored source bundle of 1.08 GB (64 entries, half
+xorshift, half pattern) copied into a zipped target:
+
+| Run | Time | Output | Stage (scratch disk) | Peak working set |
+|---|---|---|---|---|
+| 1 (`Report`, the source SHA-256 hashed) | 22.8 s | 548 MB | 1,032 MB | 12.9 MB |
+| 2 (`Require`, the first digest, the source hash from the memo) | 22.7 s | identical | 1,032 MB | 12.9 MB |
+
+RAM does not grow with the file: the assembler holds one 1 MiB read chunk and the inflater's and deflater's
+windows. Staged entries go to disk, so the scratch disk a target needs equals its uncompressed payload.

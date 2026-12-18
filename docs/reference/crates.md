@@ -8,7 +8,7 @@ last-reviewed: 2026-12-17
 ---
 # Crates
 
-This page lists the workspace's 14 crates: where each one lives, its licence, its Cargo features, what it depends on
+This page lists the workspace's 16 crates: where each one lives, its licence, its Cargo features, what it depends on
 inside the workspace, and its public modules. The values come from each crate's `Cargo.toml` and `src/lib.rs`. For
 the types and functions themselves, build the API documentation:
 
@@ -26,9 +26,11 @@ The layers and the rules between them are explained in [architecture](../explana
 | `x360-xenos-shader` | `platform/x360-xenos-shader` | MIT | none |
 | `x360-xma` | `platform/x360-xma` | LGPL-2.1-or-later | none |
 | `xenolith-ledger` | `platform/xenolith-ledger` | MIT | none |
+| `xenolith-recipe` | `platform/xenolith-recipe` | MIT | `xenolith-ledger` |
 | `x360-havok` | `middleware/havok` | MIT | none |
 | `x360-granny` | `middleware/granny` | MIT | none |
 | `frostbite-core` | `engines/frostbite-core` | MIT | none |
+| `frostbite-recipe` | `engines/frostbite-recipe` | MIT | `frostbite-core`, `xenolith-recipe` |
 | `x360-frostbite` | `engines/frostbite` | MIT | `frostbite-core`, `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `xenolith-ledger`; `x360-xma` with the `xma` feature |
 | `x360-frostbite-shaders` | `engines/frostbite-shaders` | MIT | `x360-xenos-shader`, `x360-frostbite` |
 | `xenolith-port-bfbc1` | `ports/bfbc1` | MIT | `x360-frostbite` |
@@ -106,6 +108,17 @@ The install-safety layer that xenolith, battlefield-opfor and the bfbc2-tool-sui
 A game file with Project OPFOR's markers beside it (`<file>.opfor-...`, from before the ledger) is refused until they
 are cleared: [clear Project OPFOR's install markers](../how-to/clear-project-opfor-install-markers.md).
 
+### xenolith-recipe
+Install recipes: one output file described entry by entry as checked operations over the player's own bytes, and the
+streaming assembler that rebuilds it. It knows no container: FbRB's is `frostbite-recipe`. Format:
+[recipe format](recipe-format.md).
+
+| Module | What |
+|---|---|
+| `text` | the recipe model; format 2 read and written, BF1943's format 1 read and written back byte for byte |
+| `assemble` | the assembler and its seams: `Container` / `ContainerFile` (a file format), `Sources` (where source files are; `Roots` by kind), `OpHandler` (extension ops such as `dbx`), `Options`, `Outcome` / `Failure` |
+| `hash` | SHA-1 / SHA-256 streaming, a hashing writer, `HashMemo` (source hashes by path, length and modification time) |
+
 ## middleware/
 
 ### x360-havok
@@ -143,6 +156,12 @@ specification (`spec/formats/fbrb.md`, `dbx.md`, `apt.md`, `bigf.md`).
 | `xmlinst` | XML instance helpers for `dbxedit` |
 | `apt`, `aptmodel`, `aptscan`, `bigf` | EA APT movies and their BIGF archives |
 | `varint` | variable-length integers |
+
+### frostbite-recipe
+The FbRB container of `xenolith-recipe`, moved from battlefield-opfor's BF1943 recipes: source bundles streamed entry
+by entry through the gzip member, targets packed by `fbrb::stream::pack_rows_stream`, FbrbTool's layout tokens, DICE's
+on-demand layout rule, and `derive_copies` (format 1's copy-only derivation). `examples/recipe_proof.rs` holds the
+real-data proof (BF1943's format-1 recipes) and the large-file benchmark.
 
 ### x360-frostbite
 Frostbite 1 / 1.5 Xbox 360 to PC conversion. It re-exports `frostbite-core`'s `fbrb`, `dbx`, `dbxedit` and `bigf`,
