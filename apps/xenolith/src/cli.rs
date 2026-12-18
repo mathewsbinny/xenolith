@@ -33,6 +33,13 @@ Usage:
                                                Clone donor LevelDescription + register in LevelListQuery
   xenolith export-atlas-sprite <fbrb> <prefix> <id> <out.png>
                                                Crop a UI.UITextureAtlasInfo sprite to RGBA PNG
+  xenolith port-onslaught-stages --xbox <454108A800000003> --pc <bfbc2_dir> --scratch <dir> --out <module_dir>
+        [--linux <linux levels dir>] [--level <ons_mp_00N>]... [--culltree <exe> [--aptcheck <exe>]] [--to <stage>]
+        [--report <file.json>]               The restored 14-stage console Onslaught port (ONS-RESTORE-1)
+  xenolith onslaught-module-diff <reference_module> <module> <out.json> [skip...]
+                                               Per-file SHA-256 and per-entry diff of two Onslaught modules
+  xenolith onslaught-bfo-enrich <module_levels_dir> <bfbc2_dir>
+                                               battlefield-opfor's loader / ingame step, replayed on a module
 
 Shader inspection:
   xenolith shaderdb-stats <bundle|db> [dx]     Entries, programs, compilers and checks of PC shader databases
@@ -202,6 +209,9 @@ fn contract() -> serde_json::Value {
             "port-streaming-sounds",
             "port-bf1943-soldier-sounds",
             "port-onslaught",
+            "port-onslaught-stages",
+            "onslaught-module-diff",
+            "onslaught-bfo-enrich",
             "port-bf1943",
             "upgrade-bfbc1-sound-templates",
             "bfbc1-level-shaders",
@@ -510,6 +520,35 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             outln(&format!(
                 "XM6 port-onslaught complete: {} level(s) translated",
                 res.len()
+            ));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "port-onslaught-stages" => cmd_port_onslaught_stages(args.get(1..).unwrap_or_default()),
+        #[cfg(feature = "frostbite")]
+        "onslaught-module-diff" => {
+            let (Some(a), Some(b), Some(o)) = (args.get(1), args.get(2), args.get(3)) else {
+                return Err(
+                    "usage: xenolith onslaught-module-diff <reference_module> <module> <out.json> [skip...]".into(),
+                );
+            };
+            let skip: Vec<&str> = args.get(4..).unwrap_or_default().iter().map(String::as_str).collect();
+            let d = xenolith_port_bfbc2_console::onslaught::compare::modules(Path::new(a), Path::new(b), &skip);
+            let same = d.iter().filter(|f| f.same()).count();
+            fs::write(o, xenolith_port_bfbc2_console::onslaught::compare::report_json(&d))
+                .map_err(|e| format!("write {o}: {e}"))?;
+            outln(&format!("{same} of {} files identical; {o}", d.len()));
+            Ok(())
+        }
+        #[cfg(feature = "frostbite")]
+        "onslaught-bfo-enrich" => {
+            let (Some(levels), Some(pc)) = (args.get(1), args.get(2)) else {
+                return Err("usage: xenolith onslaught-bfo-enrich <module_levels_dir> <bfbc2_dir>".into());
+            };
+            let n = xenolith_port_bfbc2_console::onslaught::compare::bfo_enrich(Path::new(levels), Path::new(pc))
+                .map_err(|e| e.to_string())?;
+            outln(&format!(
+                "{n} level(s) enriched as battlefield-opfor does after the port"
             ));
             Ok(())
         }
@@ -1855,6 +1894,63 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         other => Err(format!("unknown subcommand `{other}` (run `xenolith --help`)")),
     }
+}
+
+/// `xenolith port-onslaught-stages ...`: the restored 14-stage console Onslaught port (round ONS-RESTORE-1). `--culltree`
+/// / `--aptcheck` name the suite's `bfbc2.exe` (run as `<exe> culltree ...` / `<exe> aptcheck ...`); the stages they
+/// serve (11, 14) are skipped without them. `--linux` is the optional DICE Linux server levels folder (stage 2).
+#[cfg(feature = "frostbite")]
+fn cmd_port_onslaught_stages(args: &[String]) -> Result<(), String> {
+    use std::path::PathBuf;
+    use xenolith_port_bfbc2_console::onslaught::driver;
+    let mut xbox = None;
+    let mut pc = None;
+    let mut scratch = None;
+    let mut out = None;
+    let mut linux = None;
+    let mut levels = Vec::new();
+    let mut cull = None;
+    let mut apt = None;
+    let mut report = None;
+    let mut last = 14u32;
+    let mut i = 0usize;
+    while let Some(a) = args.get(i) {
+        let v = args.get(i + 1).cloned().ok_or_else(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--xbox" => xbox = Some(PathBuf::from(v)),
+            "--pc" => pc = Some(PathBuf::from(v)),
+            "--scratch" => scratch = Some(PathBuf::from(v)),
+            "--out" => out = Some(PathBuf::from(v)),
+            "--linux" => linux = Some(PathBuf::from(v)),
+            "--level" => levels.push(v),
+            "--culltree" => cull = Some(vec![v, "culltree".to_owned()]),
+            "--aptcheck" => apt = Some(vec![v, "aptcheck".to_owned()]),
+            "--report" => report = Some(PathBuf::from(v)),
+            "--to" => last = v.parse().map_err(|_| format!("--to {v}: not a stage number"))?,
+            other => return Err(format!("port-onslaught-stages: unknown flag `{other}`")),
+        }
+        i += 2;
+    }
+    let need = |o: Option<PathBuf>, f: &str| o.ok_or_else(|| format!("port-onslaught-stages: {f} is required"));
+    let inp = driver::Inputs {
+        xbox_package: need(xbox, "--xbox")?,
+        pc_game: need(pc, "--pc")?,
+        linux_levels: linux,
+        scratch: need(scratch, "--scratch")?,
+        out: need(out, "--out")?,
+        levels,
+        culltree: cull,
+        aptcheck: apt,
+        last_stage: last,
+    };
+    let mut log = |m: &str| outln(m);
+    let runs = driver::run(&inp, &mut log);
+    let runs = runs.map_err(|e| e.to_string())?;
+    if let Some(r) = report {
+        fs::write(&r, driver::report_json(&runs)).map_err(|e| format!("write {}: {e}", r.display()))?;
+    }
+    outln(&format!("port-onslaught-stages: {} level(s) built", runs.len()));
+    Ok(())
 }
 
 #[cfg(test)]

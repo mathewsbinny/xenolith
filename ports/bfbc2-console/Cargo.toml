@@ -11,6 +11,17 @@ publish.workspace = true
 x360-frostbite-shaders.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+# the restored 14-stage port (src/onslaught, round ONS-RESTORE-1)
+frostbite-core.workspace = true
+x360-frostbite = { workspace = true, default-features = false }
+x360-containers.workspace = true
+xenolith-ledger.workspace = true
+regex.workspace = true
+rayon.workspace = true
+sha1_smol.workspace = true
+bumpalo.workspace = true
+png.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [lints]
 workspace = true

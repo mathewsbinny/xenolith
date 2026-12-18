@@ -28,6 +28,7 @@ This is the home of xenolith's documentation. New to the project? Start with the
 |---|---|
 | [Crates](reference/crates.md) | every crate: folder, licence, features, dependencies and modules |
 | [Command line](reference/cli.md) | every `xenolith` subcommand |
+| [Console Onslaught stages](reference/onslaught-stages.md) | the restored 14-stage console Onslaught port: inputs, outputs, DICE ground truth per stage |
 
 ## Explanation
 | Page | What |

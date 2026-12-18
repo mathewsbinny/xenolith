@@ -50,6 +50,7 @@ design/        tokens.json, the colours of the desktop window
 - [Architecture](docs/explanation/architecture.md): the layers and the licence split.
 - [Crates](docs/reference/crates.md): every crate, its features and its dependencies.
 - [Command line](docs/reference/cli.md): every `xenolith` subcommand.
+- [Console Onslaught stages](docs/reference/onslaught-stages.md): the restored 14-stage port, stage by stage.
 - [BENCHMARKS.md](BENCHMARKS.md): measurements and proofs.
 
 ## Contributing
