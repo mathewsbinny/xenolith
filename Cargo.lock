@@ -3984,9 +3984,19 @@ dependencies = [
 name = "xenolith-port-bfbc2-console"
 version = "0.3.2"
 dependencies = [
+ "bumpalo",
+ "frostbite-core",
+ "png",
+ "rayon",
+ "regex",
  "serde",
+ "serde_json",
+ "sha1_smol",
  "thiserror 2.0.21",
+ "x360-containers",
+ "x360-frostbite",
  "x360-frostbite-shaders",
+ "xenolith-ledger",
 ]
 
 [[package]]

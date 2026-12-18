@@ -85,6 +85,9 @@ wrong.
 |---|---|---|
 | `port-onslaught <xbox_levels_dir> <stock_pc_levels_dir> <pc_onslaught_levels_dir> [--out <dir>] [--level <ons_mp_002>] [--filter <prefix>]` | frostbite | translates the Onslaught levels' shaders onto BFBC2's PC base levels, for one level or all four |
 | `onslaught-level-shaders <xbox.fbrb> <pc.fbrb> <out.fbrb> [shared.fbrb ...] [--filter <prefix>] [--stock <list>]` | frostbite | builds one Onslaught level's PC shader databases |
+| `port-onslaught-stages --xbox <stfs> --pc <bfbc2> --scratch <dir> --out <module> [--linux <levels>] [--level <ons_mp_00N>]... [--culltree <bfbc2.exe>] [--aptcheck <bfbc2.exe>] [--report <json>] [--to <n>]` | frostbite | the restored 14-stage console Onslaught port, run on the player's Xbox DLC and PC install into a module folder ([onslaught-stages.md](onslaught-stages.md)) |
+| `onslaught-module-diff <reference_module> <module> <out.json> [skip...]` | frostbite | two Onslaught modules compared: every file's SHA-256, and the entries of each bundle that differs |
+| `onslaught-bfo-enrich <module_levels_dir> <bfbc2_dir>` | frostbite | replays battlefield-opfor's step after the port (the PC loading music into `loader-00`, the PC minimap texture into `ingame-00`) on a module, so it compares with a module bfo installed |
 
 ## Menus
 | Subcommand | Feature | What it does |

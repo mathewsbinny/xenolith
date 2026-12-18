@@ -12,6 +12,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use x360_frostbite_shaders::bundles;
 
+pub mod onslaught;
+
 /// One console Onslaught level and its stock PC BFBC2 base level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OnslaughtLevelSpec {
@@ -64,77 +66,78 @@ pub struct StageSpec {
     pub summary: &'static str,
 }
 
-/// Canonical 14-stage console Onslaught pipeline (`OR13` -> `XM6`).
+/// The 14 console Onslaught stages in the real driver order
+/// (`onslaught::driver::STAGES`, recovered from the suite in ONS-RESTORE-1).
 pub const ONSLAUGHT_STAGES: &[StageSpec] = &[
     StageSpec {
         index: 1,
-        id: "extract",
-        summary: "Extract Xbox 360 Onslaught DLC bundles",
+        id: "onslaught",
+        summary: "Unpack the Xbox level + AI, convert it onto the PC level (stage 1)",
     },
     StageSpec {
         index: 2,
-        id: "deps",
-        summary: "Resolve console-only bundle dependencies",
+        id: "linux",
+        summary: "Merge DICE Linux-server physics/partitions (optional input)",
     },
     StageSpec {
         index: 3,
-        id: "soldiers",
-        summary: "Convert console Onslaught AI soldier partitions",
+        id: "mode",
+        summary: "Wire the Onslaught game mode into the PC level",
     },
     StageSpec {
         index: 4,
+        id: "loadset",
+        summary: "Build the per-level loadset and streaming manifests",
+    },
+    StageSpec {
+        index: 5,
         id: "vehicles",
         summary: "Convert console Onslaught vehicle partitions",
     },
     StageSpec {
-        index: 5,
-        id: "markv",
-        summary: "Port Mark V gunboat meshes, physics, and seats",
-    },
-    StageSpec {
         index: 6,
-        id: "squads",
-        summary: "Wire Onslaught AI squad spawns and fireteams",
+        id: "soldiers",
+        summary: "Convert console Onslaught AI soldier partitions",
     },
     StageSpec {
         index: 7,
         id: "shaders",
-        summary: "Translate console-only & Mark V shaders (Dx9/10/11)",
+        summary: "Merge console-only shader programs into the PC shader databases",
     },
     StageSpec {
         index: 8,
-        id: "sectoroff",
-        summary: "Compute and inject HPD SectorOffsets",
+        id: "markv",
+        summary: "Port the Mark V gunboat (ons_mp_002 only)",
     },
     StageSpec {
         index: 9,
-        id: "cull",
-        summary: "Rebuild level culltrees for Onslaught placements",
+        id: "input",
+        summary: "Add the Onslaught input bindings",
     },
     StageSpec {
         index: 10,
-        id: "mode",
-        summary: "Wire Onslaught game-mode logic and objectives",
+        id: "deps",
+        summary: "Resolve console-only bundle dependencies",
     },
     StageSpec {
         index: 11,
-        id: "loading",
-        summary: "Stage Onslaught loading screens and descriptions",
+        id: "cull",
+        summary: "Rebuild level culltrees (needs the culltree tool)",
     },
     StageSpec {
         index: 12,
-        id: "loadset",
-        summary: "Build per-level loadset and streaming manifests",
+        id: "loading",
+        summary: "Stage loading screens and descriptions",
     },
     StageSpec {
         index: 13,
-        id: "hud-icons-input",
-        summary: "Graft Onslaught HUD, minimap icons, and input",
+        id: "hud",
+        summary: "Graft the Onslaught HUD movies",
     },
     StageSpec {
         index: 14,
-        id: "audit-napisal",
-        summary: "Apply Napisal fixes and run OR13 parity audit",
+        id: "icons",
+        summary: "Add minimap icons (needs the aptcheck tool)",
     },
 ];
 
@@ -414,6 +417,7 @@ mod tests {
         assert_eq!(ONSLAUGHT_STAGES.len(), 14);
         for (i, st) in ONSLAUGHT_STAGES.iter().enumerate() {
             assert_eq!(usize::from(st.index), i + 1);
+            assert_eq!(Some(st.id), onslaught::driver::STAGES.get(i).map(|s| s.1));
         }
     }
 
