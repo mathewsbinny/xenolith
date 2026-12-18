@@ -7,7 +7,9 @@
 //! Where the reference raises (a header shorter than its fields, a file table entry cut short) or never finishes (a
 //! folder that is its own ancestor) this returns an [`Error`] and the Python reads the package itself.
 
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 /// A data block's size.
 pub const BLOCK: u64 = 0x1000;
@@ -377,6 +379,72 @@ impl<R: Read + Seek> Package<R> {
     }
 }
 
+/// The folder holding a package's files when `source` is a package already extracted: `source` itself when it holds
+/// `dist/xenon/` (the package's root), `None` for anything else (a package file, or a folder that is not one).
+#[must_use]
+pub fn extracted_root(source: &Path) -> Option<&Path> {
+    (source.is_dir() && source.join("dist").join("xenon").is_dir()).then_some(source)
+}
+
+/// `rel` (a `/`-separated path inside the package, matched without case) under `root`, as it is on disk.
+fn find_in_folder(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut at = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        let exact = at.join(part);
+        at = if exact.exists() {
+            exact
+        } else {
+            std::fs::read_dir(&at)
+                .ok()?
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(part))?
+                .path()
+        };
+    }
+    at.is_file().then_some(at)
+}
+
+/// One file of an Xbox 360 package, `rel` (`/`-separated, matched without case, e.g.
+/// `dist/xenon/menu/main/mainmenu-00.fbrb`), from either form the player may hand over: the STFS package file itself,
+/// or a folder the package was extracted into (one holding `dist/xenon/`, see [`extracted_root`]). Both are only
+/// read: the folder's file is opened for reading alone, so a read-only folder, or a file another process holds open
+/// for reading, is fine. `None` when the package has no such file.
+///
+/// # Errors
+/// A folder that is not an extracted package ([`Error::Io`], `InvalidInput`), a package or file that cannot be read.
+pub fn read_package_file(source: &Path, rel: &str) -> Result<Option<Vec<u8>>, Error> {
+    if source.is_dir() {
+        let Some(root) = extracted_root(source) else {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a folder but not an extracted Xbox 360 package (no dist/xenon/ in it)",
+                    source.display()
+                ),
+            )));
+        };
+        return match find_in_folder(root, rel) {
+            Some(p) => Ok(Some(std::fs::read(p)?)),
+            None => Ok(None),
+        };
+    }
+    let mut pkg = Package::open(BufReader::new(File::open(source)?))?;
+    let Some(e) = pkg
+        .entries
+        .iter()
+        .find(|e| !e.dir && String::from_utf8_lossy(&e.path).eq_ignore_ascii_case(rel))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    Ok(Some(pkg.read(
+        u64::from(e.start),
+        u64::from(e.count),
+        e.consecutive,
+        u64::from(e.size),
+    )?))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -450,6 +518,112 @@ mod tests {
             Package::open(Cursor::new(f[..0xB000 + 0x50].to_vec())),
             Err(Error::Table)
         ));
+    }
+
+    /// A fresh scratch folder under the temp folder.
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("x360c-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Every file and folder under `d` made read-only (or writable again, to delete it).
+    fn set_readonly(d: &Path, ro: bool) {
+        for e in std::fs::read_dir(d).unwrap().filter_map(Result::ok) {
+            if e.path().is_dir() {
+                set_readonly(&e.path(), ro);
+            }
+            let mut perm = std::fs::metadata(e.path()).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(ro);
+            std::fs::set_permissions(e.path(), perm).unwrap();
+        }
+    }
+
+    /// Every file under `d` with its bytes, to prove a folder unchanged.
+    fn listing(d: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        let mut es: Vec<_> = std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect();
+        es.sort();
+        for p in es {
+            if p.is_dir() {
+                listing(&p, out);
+            } else {
+                out.push((p.clone(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn reads_a_file_from_a_read_only_extracted_folder() {
+        let root = scratch("extracted");
+        let menu = root.join("dist").join("xenon").join("Menu").join("main");
+        std::fs::create_dir_all(&menu).unwrap();
+        std::fs::write(menu.join("mainmenu-00.fbrb"), b"menu bytes").unwrap();
+        std::fs::write(root.join("default.xex"), b"xex").unwrap();
+        set_readonly(&root, true);
+        let mut before = Vec::new();
+        listing(&root, &mut before);
+        // held open for reading by another handle, as the train's locked source was
+        let held = File::open(menu.join("mainmenu-00.fbrb")).unwrap();
+
+        assert_eq!(extracted_root(&root), Some(root.as_path()));
+        let got = read_package_file(&root, "dist/xenon/menu/main/mainmenu-00.fbrb").unwrap();
+        assert_eq!(got.as_deref(), Some(&b"menu bytes"[..]));
+        assert_eq!(
+            read_package_file(&root, "DIST/XENON/MENU/MAIN/MAINMENU-00.FBRB")
+                .unwrap()
+                .as_deref(),
+            Some(&b"menu bytes"[..])
+        );
+        assert_eq!(
+            read_package_file(&root, "dist/xenon/menu/main/nope.fbrb").unwrap(),
+            None
+        );
+        // a folder named like the file is not the file
+        assert_eq!(read_package_file(&root, "dist/xenon/menu").unwrap(), None);
+        let mut after = Vec::new();
+        listing(&root, &mut after);
+        assert_eq!(before, after);
+        assert!(
+            std::fs::metadata(menu.join("mainmenu-00.fbrb"))
+                .unwrap()
+                .permissions()
+                .readonly()
+        );
+
+        drop(held);
+        set_readonly(&root, false);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_without_dist_xenon_and_a_package_file() {
+        let root = scratch("notpkg");
+        std::fs::write(root.join("a.txt"), b"x").unwrap();
+        assert_eq!(extracted_root(&root), None);
+        let err = read_package_file(&root, "dist/xenon/a.txt").unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(e) if e.kind() == io::ErrorKind::InvalidInput),
+            "{err}"
+        );
+
+        // the STFS package file itself still reads
+        let pkg = root.join("pkg.bin");
+        std::fs::write(&pkg, package()).unwrap();
+        assert_eq!(extracted_root(&pkg), None);
+        assert_eq!(
+            read_package_file(&pkg, "content/A.BIN").unwrap().as_deref(),
+            Some(&b"hello"[..])
+        );
+        assert_eq!(read_package_file(&pkg, "b.bin").unwrap().as_deref(), Some(&b"bye"[..]));
+        assert_eq!(read_package_file(&pkg, "Content").unwrap(), None);
+        assert_eq!(read_package_file(&pkg, "c.bin").unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
