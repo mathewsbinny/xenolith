@@ -14,6 +14,7 @@
 pub mod assemble;
 pub mod hash;
 pub mod text;
+pub mod xbox;
 
 use std::io::{Read, Write};
 use std::path::Path;

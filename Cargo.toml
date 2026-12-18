@@ -47,6 +47,7 @@ x360-xenos-shader = { path = "platform/x360-xenos-shader" }
 x360-xenos-texture = { path = "platform/x360-xenos-texture" }
 xenolith-ledger = { path = "platform/xenolith-ledger" }
 xenolith-recipe = { path = "platform/xenolith-recipe" }
+frostbite-recipe = { path = "engines/frostbite-recipe" }
 x360-havok = { path = "middleware/havok" }
 x360-granny = { path = "middleware/granny" }
 frostbite-core = { path = "engines/frostbite-core" }

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use x360_frostbite_shaders::bundles;
 
 pub mod onslaught;
+#[cfg(feature = "xma")]
+pub mod xbox_port;
 
 /// One console Onslaught level and its stock PC BFBC2 base level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

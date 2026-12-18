@@ -199,3 +199,23 @@ Whole recipes for the 4 levels (copy entries + `dbx` bodies): 35.6 MB raw, **3.1
 004 0.64, 005 0.77, 008 0.95 MB). The made partitions' own bytes are not counted here; they are what the bodies
 replace. Earlier passes of the round, for scale: positional alignment 7.20 MB gzip, hash-anchored alignment 3.99 MB,
 two bases 3.44 MB, GUID-ancestry bases 3.14 MB.
+
+## Xbox sources and the port cache (ONS-PORT-01b, 2026-12-18, branch `ons-port-01b`)
+Package set `ports/bfbc2-console/data/onslaught-xbox-1.set`: one package, `454108A800000003` ("Battlefield Bad
+Company 2 Update #3", content id `0c5869b3...e51f`, 1,765,335,040 bytes). It pins 37 inner files (258 MB): the 4
+levels' `level/ingame/loader/terrain` bundles and `vo/*`, `aerialheightmap.res` (004, 005), `mp2_common`'s 4 bundles
+and `vo/*`, and the 8 `ai/levels/ons_mp_00N/{infantry,vehicle}/pathdata.hpd`. Update #2 (`...02`) holds older
+revisions of every level bundle (all 16 differ) and the same path data; Update #1 and "VIP Access" hold no
+Onslaught file.
+
+Proof tool `ports/bfbc2-console/examples/ons_xbox_port.rs` (release, BelowNormal, under a build slot, run twice in two
+processes):
+
+| Step | Result |
+|---|---|
+| Extract 37 files from the STFS file into the store, each checked by SHA-256 | 2.8 s (OS cache warm) |
+| Port 27 bundles twice into two empty caches, then a cache hit | 27/27 byte-identical in both cold runs, both processes (4 runs); hit < 2 ms |
+| Port times, cold | `mp2_common/level-00` 80 MB -> 22-26 s; `ons_mp_00N/level-00` 16-24 MB -> 2.5-3.3 s; all others < 4.3 s |
+| Equal to bfo's shipped `utility/xenolith.exe port-fbrb` (Dec 6) | 4/4 `level-00` |
+| Assemble each `level-00` (5) from `copy` ops of a `port` source over an `xbox` source | 5/5 byte-identical (6,582-7,343 entries, 3.4-15.4 s); a wrong pin refused before any read 5/5 |
+| Peak working set (whole run) | 548 / 553 MB (the porter holds one bundle in and out; `mp2_common` is the largest) |

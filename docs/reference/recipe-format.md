@@ -42,8 +42,8 @@ file sha256:<64 hex> 18234567
 layout zipped=1
 needs stage fbrb.container 1
 src S1 stock Dist/win32/levels/mp_002/level-00.fbrb sha256:<64 hex>
-src X1 xbox 454108A800000002:levels/ons_mp_002/level-00.fbrb sha256:<64 hex>
-src P1 port X1
+src X1 xbox 454108A800000003:levels/ons_mp_002/level-00.fbrb sha256:<64 hex>
+src P1 port X1 sha256:<64 hex>
 e copy S1|<sha1>|Levels/MP_002/MP_002.dbx|<non-resource>|00010000|5123|5123
 e copy P1=Levels/ONS_MP_002/x.dbx|<sha1>|Levels/MP_002/x.dbx|<non-resource>|00010000|812|812
 e made shaders|<sha1>|Levels/MP_002/Shaders/Dx9.res|ShaderDatabase|00010000|900|900
@@ -74,8 +74,8 @@ has forward slashes, no spaces, no empty, `.` or `..` parts, and no `:` except i
 |---|---|---|
 | `stock` | under the player's BFBC2 folder (build 795745) | `<stock root>/<path>` |
 | `ported` | under a module's `ported` folder (format 1: xenolith `port-fbrb` output already on disk) | `<ported root>/<path>` |
-| `xbox` | `<package id>:<path inside the package>`, for example `454108A800000002:levels/...`. The file is named by its content hash, never by the STFS container. | `<xbox root>/<package id>/<path>` (the extracted inner files; ONS-PORT-01b) |
-| `port` | the id of an earlier `xbox` source | the port cache: xenolith `port-fbrb` of that source (ONS-PORT-01b) |
+| `xbox` | `<package id>:<path inside the package>`, for example `454108A800000003:levels/...`. The file is named by its content hash, never by the STFS container. | `XboxSources`: the store, `<store>/<sha256[..2]>/<sha256>` (see Xbox sources). `Roots`: `<xbox root>/<package id>/<path>`. |
+| `port` | the id of an earlier `xbox` source; its hash is the ported output's | `XboxSources`: the port cache, xenolith `port-fbrb` of that source (see Xbox sources) |
 | `linux` | a file of DICE's BFBC2 Linux server | `<linux root>/<path>`. Used only if the user allows it (ONS-RECIPE-0 §2.8). |
 
 A source with a hash is hashed before any entry is read from it. A different hash is refused, naming the source:
@@ -212,7 +212,60 @@ stock PC bundles; the same with `levels/ons_mp_00N` read as `levels/mp_00N`; the
 uuid5 seeds above). It also tries each ported + stock pair, and keeps the smallest body. Round ONS-PORT-01e decides
 which of these rules the generator keeps.
 
-## Assembly and its checks
+## Xbox sources (round ONS-PORT-01b)
+`xenolith_recipe::xbox` turns the player's Xbox 360 packages into `xbox` and `port` sources.
+
+**The package set** (`# xbox-set 1`, one per recipe set; Onslaught's is
+`ports/bfbc2-console/data/onslaught-xbox-1.set`) pins the packages and the inner files the recipes read. It holds
+hashes and names, no bytes:
+
+```text
+# xbox-set 1
+set onslaught-xbox-1
+package 454108A800000003 454108A8 00000002 0c5869b3...e51f 1765335040 Battlefield Bad Company 2 Update #3
+file 454108A800000003:levels/ons_mp_002/level-00.fbrb sha256:<64 hex> 23588789
+```
+
+A `package` line gives the id the recipes use (the file name the console stores the package under), the title id,
+the content type, the content id, the package file's length and its display name. A `file` line gives
+`<package id>:<path inside>` (spelt as the package's file table spells it), the SHA-256 and the length.
+
+**Identifying a package.** `identify` reads the STFS header. A package file is matched to a pinned package by title id,
+content type and **content id**. The content id (header `0x32C`) is the SHA-1 of the header's signed part, which
+carries the top hash table's hash. So it changes with any byte of the package's files, and it does not change with
+the licence or signature blocks: one content id is one revision of the files. The package file's own length and hash
+are not checked, because two copies of one revision can differ in those blocks. A folder the package was extracted
+into has no header: it may serve any pinned file, and each file is checked by its SHA-256 alone.
+
+**The store.** `XboxStore::extract(set, inputs, wanted)` reads each wanted file once from a matching package file (in
+1 MiB runs, `stfs::Package::read_to`) or from a folder (path matched without case). It hashes the file as it writes
+`<sha256>.part`, and renames it to `<store>/<sha256[..2]>/<sha256>` only when the SHA-256 and length are the pin's. A
+file already in the store with its length is kept. Each failure is a `Refusal` that names the file and says what the
+player should give: the package id, display name and content id, or "is revision X; this set needs Y" for another
+revision of a pinned package. Package files of the title that the set does not read are listed with the packages it
+does read.
+
+**The port cache.** A `Porter` (in xenolith, `xenolith_port_bfbc2_console::xbox_port::FbrbPorter`:
+`port-fbrb --game bfbc2 --platform x360`, the command's own call, built with the `xma` feature) converts a stored
+inner file. `PortCache` files the output under
+`sha256("xenolith port cache 1\n" + porter id + "\n" + versions + "\n" + input sha256)`. Here `versions` is the
+`id=version` list of the stages the porter runs (`PORT_STAGES`, from `xenolith contract`'s `stage_versions`). A stage
+bump gives a new key, so the bundle is ported again. A `<key>.txt` record beside the output names the porter,
+versions, input and output hash. An output whose length is not the record's is made again.
+
+**Resolving sources.** `XboxSources { roots, set, store, cache, porter }` implements `Sources`. An `xbox` source
+resolves to the store by its hash, or by the pin's hash when it names none. A `port` source resolves to the cache
+entry of its `xbox` source. Every other kind resolves through `Roots`. `prepare(recipes, inputs)` runs design steps
+2-3 before `assemble`:
+1. It collects the `xbox` sources. A source the set does not pin, or that names another hash, is an error before
+   anything is read.
+2. It files their inner files into the store.
+3. It makes each `port` source in the cache, once per input.
+4. It reports a port whose output hash is not the one the recipe names (`port_mismatch`): the recipes were derived
+   with another converter revision.
+
+`assemble` then checks every source's hash as usual.
+
 `assemble(recipe, container, sources, options, memo, out)` works through these steps in order:
 
 1. The container checks the layout and every entry's columns. For FbRB, an `async/ondemand_*` target must have

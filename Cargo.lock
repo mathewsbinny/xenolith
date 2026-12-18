@@ -3998,6 +3998,7 @@ version = "0.3.2"
 dependencies = [
  "bumpalo",
  "frostbite-core",
+ "frostbite-recipe",
  "png",
  "rayon",
  "regex",
@@ -4009,6 +4010,7 @@ dependencies = [
  "x360-frostbite",
  "x360-frostbite-shaders",
  "xenolith-ledger",
+ "xenolith-recipe",
 ]
 
 [[package]]
@@ -4017,6 +4019,7 @@ version = "0.3.2"
 dependencies = [
  "flate2",
  "sha1_smol",
+ "x360-containers",
  "xenolith-ledger",
 ]
 

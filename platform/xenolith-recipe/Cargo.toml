@@ -11,6 +11,7 @@ publish.workspace = true
 flate2.workspace = true
 sha1_smol.workspace = true
 xenolith-ledger.workspace = true
+x360-containers.workspace = true
 
 [lints]
 workspace = true

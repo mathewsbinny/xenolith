@@ -26,7 +26,7 @@ The layers and the rules between them are explained in [architecture](../explana
 | `x360-xenos-shader` | `platform/x360-xenos-shader` | MIT | none |
 | `x360-xma` | `platform/x360-xma` | LGPL-2.1-or-later | none |
 | `xenolith-ledger` | `platform/xenolith-ledger` | MIT | none |
-| `xenolith-recipe` | `platform/xenolith-recipe` | MIT | `xenolith-ledger` |
+| `xenolith-recipe` | `platform/xenolith-recipe` | MIT | `xenolith-ledger`, `x360-containers` |
 | `x360-havok` | `middleware/havok` | MIT | none |
 | `x360-granny` | `middleware/granny` | MIT | none |
 | `frostbite-core` | `engines/frostbite-core` | MIT | none |
@@ -35,7 +35,7 @@ The layers and the rules between them are explained in [architecture](../explana
 | `x360-frostbite-shaders` | `engines/frostbite-shaders` | MIT | `x360-xenos-shader`, `x360-frostbite` |
 | `xenolith-port-bfbc1` | `ports/bfbc1` | MIT | `x360-frostbite` |
 | `xenolith-port-bf1943` | `ports/bf1943` | MIT | `x360-frostbite`, `frostbite-core`, `x360-frostbite-shaders`, `xenolith-ledger` |
-| `xenolith-port-bfbc2-console` | `ports/bfbc2-console` | MIT | `x360-frostbite-shaders` |
+| `xenolith-port-bfbc2-console` | `ports/bfbc2-console` | MIT; links `x360-xma` with its `xma` feature (the recipe porter) | `x360-frostbite-shaders`, `x360-frostbite`, `x360-containers`, `frostbite-core`, `xenolith-ledger`, `xenolith-recipe` |
 | `xenolith` (the app) | `apps/xenolith` | MIT; links `x360-xma` with the `xma` feature | `x360-containers`, `x360-xenos-texture`, `x360-xenos-shader`, `x360-havok`, `x360-granny`, `x360-frostbite`, `x360-frostbite-shaders`, `xenolith-port-bf1943`, `xenolith-port-bfbc2-console`, `xenolith-ledger` |
 
 No crate is published to crates.io. Other projects depend on them by git URL and tag:
@@ -118,6 +118,7 @@ streaming assembler that rebuilds it. It knows no container: FbRB's is `frostbit
 | `text` | the recipe model; format 2 read and written, BF1943's format 1 read and written back byte for byte |
 | `assemble` | the assembler and its seams: `Container` / `ContainerFile` (a file format), `Sources` (where source files are; `Roots` by kind), `OpHandler` (extension ops such as `dbx`), `Options`, `Outcome` / `Failure` |
 | `hash` | SHA-1 / SHA-256 streaming, a hashing writer, `HashMemo` (source hashes by path, length and modification time) |
+| `xbox` | the player's Xbox 360 packages as sources: `PackageSet` (`# xbox-set 1` pins), `identify` (STFS header: title, content type, content id), `XboxStore` (checked, content-addressed inner files), `Porter` + `PortCache`, `XboxSources` (`xbox` / `port` sources) |
 
 ## middleware/
 
@@ -194,7 +195,7 @@ and the level builders (`bundles`).
 |---|---|---|
 | `xenolith-port-bfbc1` | Battlefield: Bad Company (BFBC1), Xbox 360 | re-exports `x360_frostbite::bfbc1`; `default_port_options` |
 | `xenolith-port-bf1943` | Battlefield 1943, Xbox 360 | `run_bf1943_port`, `find_level`, the `levelbuild`, `made`, `families`, `leveldesc`, `loadscreen` and `fire_inputs` modules |
-| `xenolith-port-bfbc2-console` | BFBC2's Xbox 360 Onslaught levels | `translate_onslaught_levels`, `find_level` |
+| `xenolith-port-bfbc2-console` | BFBC2's Xbox 360 Onslaught levels | `translate_onslaught_levels`, `find_level`; `xbox_port::FbrbPorter` (feature `xma`: `port-fbrb` as the recipes' porter) |
 
 ## apps/
 
