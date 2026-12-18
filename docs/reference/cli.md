@@ -78,7 +78,7 @@ wrong.
 | `bf1943-made --bfbc2 <dir> --xbla <dir> --ported <dir> --store <dir> [options]` | frostbite + xma | makes the WW2 rebuild's entries into a store of finished files; the options are in the `usage:` text in `cli.rs` |
 | `bf1943-fire-inputs <level.fbrb> [<out.fbrb>]` | frostbite | reads back the weapons' fire-input actions in a level bundle; with `<out.fbrb>`, writes the fixed bundle |
 | `bf1943-loading-screen <bundle.fbrb> [<out.fbrb>] [--check]` | frostbite | puts BF1943's Air Superiority artwork on BFBC2's loading movie in a bundle; `--check` only reads back, and exits 1 when a copy lacks it |
-| `export-bf1943-menu <stfs_pkg> <module_dir>` | frostbite | exports BF1943's menu art (PNG), fonts, sounds (WAV) and logo from its Xbox 360 package |
+| `export-bf1943-menu <stfs_pkg or extracted folder> <module_dir>` | frostbite | exports BF1943's menu art (PNG), fonts, sounds (WAV) and logo from its Xbox 360 package, or from the folder it was extracted into (one holding `dist\xenon\`); the source is only read |
 
 ## Onslaught
 | Subcommand | Feature | What it does |

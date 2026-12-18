@@ -1,20 +1,24 @@
 //! Pure-Rust exporter for Battlefield 1943 Xbox 360 menu visual (RGBA PNG) and audio (PCM16 WAV)
-//! assets directly from the user's Xbox 360 STFS package.
+//! assets directly from the user's Xbox 360 STFS package, or from the folder it was extracted into (one holding
+//! `dist/xenon/`), read only either way.
 //!
-//! Uses [`x360_containers::stfs::Package`], [`crate::fbrb::Bundle`], [`crate::texture::convert`],
+//! Uses [`x360_containers::stfs::read_package_file`], [`crate::fbrb::Bundle`], [`crate::texture::convert`],
 //! and [`crate::wavport::decode`] with zero external image/audio crates.
 
-use std::fs::{self, File};
-use std::io::{BufReader, Write};
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use x360_containers::stfs::Package;
+use x360_containers::stfs::read_package_file;
 
 use crate::fbrb::{Bundle, FbrbError};
 use crate::texture;
 use crate::wavport;
+
+/// The main menu bundle's path inside the package.
+const MAINMENU_REL: &str = "dist/xenon/menu/main/mainmenu-00.fbrb";
 
 /// Errors returned while exporting BF1943 Xbox 360 menu assets.
 #[derive(Debug, thiserror::Error)]
@@ -26,7 +30,7 @@ pub enum MenuExportError {
     #[error("STFS error: {0}")]
     Stfs(#[from] x360_containers::stfs::Error),
     /// Missing `mainmenu-00.fbrb` inside the STFS container.
-    #[error("mainmenu-00.fbrb not found in STFS package")]
+    #[error("mainmenu-00.fbrb not found in the XBLA package or extracted folder")]
     MissingMainMenu,
     /// `FbRB` archive parse error.
     #[error("FbRB error: {0}")]
@@ -491,7 +495,8 @@ fn crop_rgba_png(
 }
 
 /// Exports BF1943's literal Xbox 360 menu textures (as RGBA PNGs) and UI SFX (as PCM16 WAVs)
-/// from `stfs_path` into `art_out_dir` and `sfx_out_dir`.
+/// from `stfs_path` (the STFS package, or the folder it was extracted into: one holding `dist/xenon/`, only read)
+/// into `art_out_dir` and `sfx_out_dir`.
 ///
 /// # Errors
 /// Returns [`MenuExportError`] if reading the STFS or writing output files fails.
@@ -504,21 +509,8 @@ pub fn export_bf1943_menu_assets(
     fs::create_dir_all(art_out_dir)?;
     fs::create_dir_all(sfx_out_dir)?;
 
-    let file = File::open(stfs_path)?;
-    let mut pkg = Package::open(BufReader::new(file))?;
-    let mm = pkg
-        .entries
-        .iter()
-        .find(|e| String::from_utf8_lossy(&e.path).eq_ignore_ascii_case("dist/xenon/menu/main/mainmenu-00.fbrb"))
-        .cloned()
-        .ok_or(MenuExportError::MissingMainMenu)?;
-
-    let raw_fbrb = pkg.read(
-        u64::from(mm.start),
-        u64::from(mm.count),
-        mm.consecutive,
-        u64::from(mm.size),
-    )?;
+    // the STFS package itself, or the folder it was extracted into (holding dist/xenon/), only read
+    let raw_fbrb = read_package_file(stfs_path, MAINMENU_REL)?.ok_or(MenuExportError::MissingMainMenu)?;
     let arc = Bundle::parse(&raw_fbrb)?;
     let mut report = ExportReport::default();
 
@@ -645,17 +637,7 @@ pub fn export_bf1943_menu_assets(
         }
     }
     // Export BF1943's literal Xbox 360 US bitmap fonts (`EurostileLTStd-BoldCn`) from `build_overlay-00.fbrb`
-    if let Some(ov) = pkg
-        .entries
-        .iter()
-        .find(|e| String::from_utf8_lossy(&e.path).eq_ignore_ascii_case("dist/xenon/build_overlay-00.fbrb"))
-        .cloned()
-        && let Ok(ov_raw) = pkg.read(
-            u64::from(ov.start),
-            u64::from(ov.count),
-            ov.consecutive,
-            u64::from(ov.size),
-        )
+    if let Ok(Some(ov_raw)) = read_package_file(stfs_path, "dist/xenon/build_overlay-00.fbrb")
         && let Ok(ov_arc) = Bundle::parse(&ov_raw)
     {
         let fonts_dir = art_out_dir
@@ -714,6 +696,86 @@ pub fn export_bf1943_menu_assets(
 mod tests {
     use super::*;
     use crate::dbx::{DbxFile, Element};
+    use std::path::PathBuf;
+
+    /// Every file and folder under `d` made read-only (or writable again, to delete it).
+    fn set_readonly(d: &Path, ro: bool) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.path().is_dir() {
+                set_readonly(&e.path(), ro);
+            }
+            if let Ok(m) = fs::metadata(e.path()) {
+                let mut perm = m.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                perm.set_readonly(ro);
+                let _ = fs::set_permissions(e.path(), perm);
+            }
+        }
+    }
+
+    /// Every file under `d` with its bytes and read-only flag.
+    fn listing(d: &Path, out: &mut Vec<(PathBuf, Vec<u8>, bool)>) {
+        let mut es: Vec<PathBuf> = fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        es.sort();
+        for p in es {
+            if p.is_dir() {
+                listing(&p, out);
+            } else {
+                let ro = fs::metadata(&p).is_ok_and(|m| m.permissions().readonly());
+                out.push((p.clone(), fs::read(&p).unwrap_or_default(), ro));
+            }
+        }
+    }
+
+    /// Round FIX-T6-MISC: bfo hands `export-bf1943-menu` (and the menu port) the folder an XBLA package was extracted
+    /// into. Train 6 stopped here with os error 5 (a folder opened as the STFS file). The folder is read-only in the
+    /// test and stays byte-identical.
+    #[test]
+    fn exports_and_ports_from_a_read_only_extracted_folder() {
+        let tmp = std::env::temp_dir().join(format!("xen-menu-extracted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("bf1943");
+        let menu = src.join("dist").join("xenon").join("menu").join("main");
+        assert!(fs::create_dir_all(&menu).is_ok());
+        let bundle = crate::fbrb::build(&[("menu/test.dbx", "<non-resource>", b"plain")], false);
+        assert!(fs::write(menu.join("mainmenu-00.fbrb"), &bundle).is_ok());
+        assert!(fs::write(src.join("default.xex"), b"xex").is_ok());
+        set_readonly(&src, true);
+        let mut before = Vec::new();
+        listing(&src, &mut before);
+        assert!(before.iter().all(|(_, _, ro)| *ro));
+
+        let module = tmp.join("module");
+        let rep = export_bf1943_menu_assets(&src, &module.join("art").join("x360"), &module.join("sfx"));
+        assert!(rep.is_ok(), "{:?}", rep.err());
+        assert!(module.join("art").join("x360").is_dir() && module.join("sfx").is_dir());
+
+        let out = module.join("mainmenu-00.fbrb");
+        let ported = crate::menu_port::convert_bf1943_mainmenu(&src, &out);
+        assert!(ported.is_ok(), "{:?}", ported.err());
+        assert!(out.is_file());
+
+        let mut after = Vec::new();
+        listing(&src, &mut after);
+        assert_eq!(before, after);
+
+        // a folder without the main menu is the menu's own error, not an I/O one
+        let empty = tmp.join("empty");
+        assert!(fs::create_dir_all(empty.join("dist").join("xenon")).is_ok());
+        let miss = export_bf1943_menu_assets(&empty, &tmp.join("a"), &tmp.join("s"));
+        assert!(matches!(miss, Err(MenuExportError::MissingMainMenu)), "{miss:?}");
+        // a folder that is no extracted package at all
+        let none = export_bf1943_menu_assets(&tmp.join("a"), &tmp.join("a2"), &tmp.join("s2"));
+        assert!(matches!(none, Err(MenuExportError::Stfs(_))), "{none:?}");
+
+        set_readonly(&src, false);
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn encodes_png_and_wav_headers() {

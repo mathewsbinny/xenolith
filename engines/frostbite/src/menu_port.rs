@@ -1,7 +1,7 @@
 //! Battlefield 1943 Xbox 360 -> PC `mainmenu-00.fbrb` converter.
 //!
-//! Reads `dist/xenon/menu/main/mainmenu-00.fbrb` from the user's Xbox 360 BF1943 STFS package
-//! (read-only), converts every Xbox 360 resource to PC Win32 format, and writes a native PC
+//! Reads `dist/xenon/menu/main/mainmenu-00.fbrb` from the user's Xbox 360 BF1943 STFS package, or from the folder
+//! it was extracted into (one holding `dist/xenon/`), read-only either way, converts every Xbox 360 resource to PC Win32 format, and writes a native PC
 //! `mainmenu-00.fbrb` bundle:
 //! - `SwfMovie` (`BIGF` `.apt`/`.const`/`.geo`): big-endian -> little-endian via [`crate::apt`]
 //! - `XenonTexture`: Xenos tiled BE -> PC `ITexture` linear LE via [`crate::texture::convert`]
@@ -9,16 +9,18 @@
 //! - `.dbx` (`<non-resource>`): in-place 6-byte length-preserving `_Xenon`/`_xenon` -> `_Win32`/`_win32`
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs;
 use std::path::Path;
 
-use x360_containers::stfs::Package;
+use x360_containers::stfs::read_package_file;
 
 use crate::apt;
 use crate::fbrb::{Bundle, BundleEntry, FbrbError, PackError};
 use crate::texture;
 use crate::wavport;
+
+/// The main menu bundle's path inside the package.
+const MAINMENU_REL: &str = "dist/xenon/menu/main/mainmenu-00.fbrb";
 
 /// Errors returned while porting BF1943's Xbox 360 menu bundle to PC.
 #[derive(Debug, thiserror::Error)]
@@ -30,7 +32,7 @@ pub enum MenuPortError {
     #[error("STFS error: {0}")]
     Stfs(#[from] x360_containers::stfs::Error),
     /// Target `mainmenu-00.fbrb` was not found inside the STFS container.
-    #[error("mainmenu-00.fbrb not found inside STFS package")]
+    #[error("mainmenu-00.fbrb not found inside the XBLA package or extracted folder")]
     MissingMainMenu,
     /// Failed to parse an `FbRB` bundle.
     #[error("FbRB error: {0}")]
@@ -98,21 +100,8 @@ fn rewrite_dbx_xenon_to_win32(data: &[u8]) -> (Vec<u8>, bool) {
 /// # Errors
 /// Returns [`MenuPortError`] if reading the STFS or converting any required asset fails.
 pub fn convert_bf1943_mainmenu(stfs_path: &Path, out_path: &Path) -> Result<MenuPortReport, MenuPortError> {
-    let file = File::open(stfs_path)?;
-    let mut pkg = Package::open(BufReader::new(file))?;
-    let mm_entry = pkg
-        .entries
-        .iter()
-        .find(|e| String::from_utf8_lossy(&e.path).eq_ignore_ascii_case("dist/xenon/menu/main/mainmenu-00.fbrb"))
-        .cloned()
-        .ok_or(MenuPortError::MissingMainMenu)?;
-
-    let raw_fbrb = pkg.read(
-        u64::from(mm_entry.start),
-        u64::from(mm_entry.count),
-        mm_entry.consecutive,
-        u64::from(mm_entry.size),
-    )?;
+    // the STFS package itself, or the folder it was extracted into (holding dist/xenon/), only read
+    let raw_fbrb = read_package_file(stfs_path, MAINMENU_REL)?.ok_or(MenuPortError::MissingMainMenu)?;
     let src_arc = Bundle::parse(&raw_fbrb)?;
     let mut out_entries = Vec::with_capacity(src_arc.entries.len());
     let mut report = MenuPortReport::default();
@@ -223,21 +212,8 @@ pub fn merge_bf1943_into_pc_mainmenu(
     let pc_raw = fs::read(pc_base_mainmenu)?;
     let pc_arc = Bundle::parse(&pc_raw)?;
 
-    let file = File::open(stfs_path)?;
-    let mut pkg = Package::open(BufReader::new(file))?;
-    let mm_entry = pkg
-        .entries
-        .iter()
-        .find(|e| String::from_utf8_lossy(&e.path).eq_ignore_ascii_case("dist/xenon/menu/main/mainmenu-00.fbrb"))
-        .cloned()
-        .ok_or(MenuPortError::MissingMainMenu)?;
-
-    let raw_fbrb = pkg.read(
-        u64::from(mm_entry.start),
-        u64::from(mm_entry.count),
-        mm_entry.consecutive,
-        u64::from(mm_entry.size),
-    )?;
+    // the STFS package itself, or the folder it was extracted into (holding dist/xenon/), only read
+    let raw_fbrb = read_package_file(stfs_path, MAINMENU_REL)?.ok_or(MenuPortError::MissingMainMenu)?;
     let src_arc = Bundle::parse(&raw_fbrb)?;
 
     let mut report = MenuPortReport::default();
