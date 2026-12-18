@@ -76,5 +76,8 @@ fn shader_pass_run_twice_writes_the_same_bytes() {
         ran += 1;
     }
     std::fs::remove_dir_all(&scratch).expect("scratch");
-    assert!(ran > 0, "no level found in XENOLITH_ONS_SHADER_LEVELS with its Xbox level");
+    assert!(
+        ran > 0,
+        "no level found in XENOLITH_ONS_SHADER_LEVELS with its Xbox level"
+    );
 }
