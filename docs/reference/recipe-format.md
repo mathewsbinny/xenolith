@@ -110,6 +110,108 @@ A body holds the data of a multi-line op, for example a DBX delta's instance ops
 The reader keeps a body's lines exactly. The op's handler gives them meaning, and documents its syntax with the round
 that adds it. Only bodies may follow the first body.
 
+## The `dbx` op (round ONS-PORT-01c)
+`e dbx <body id>|<sha1>|<name>|...` makes a DBX partition from base partitions (none, one, or up to four) and a delta
+body. The handler is `frostbite_recipe::dbx::DbxDelta`; `frostbite_recipe::dbx::derive` writes bodies and checks each
+one by applying it.
+
+A body describes the whole output, so applying it gives back every byte: the header's two free words, the string
+table in its stored order, the tree, and the bytes after the tree. The string table's order is part of the output
+(three of ONS-RESTORE-1's level partitions differed only in the order of their external references) and is carried
+as it is.
+
+```text
+@D17 dbx
+base P1:Levels/ONS_MP_002.dbx
+also S1:Levels/MP_002.dbx
+head 0
+strings fresh
+s =0..412
+s "a new string"
+s u5 "opfor-soldier:objects/soldiers/opfor_ons_us/ons_assault:11111111-2222-3333-4444-555555555555"
+s =413..520
+s =2:96..340
+tree
+~0 partition guid=... primaryInstance=...
+ =0..12
+ ~13 instance guid=... type=Entity.SoldierEntityData
+  =0..3
+  +field name=Name : Levels/ONS_MP_002
+  +field name=Transform : #4 1.0 0 0 0 0 1.0 0 0 0 0 1.0 0 12.5 3.25 -7.0 0
+ +instance guid=... type=...
+  +field name=Enabled : !6:0101
+ =14..900
+ =2:3..1180
+ ~2:1181 instance guid=... type=Entity.ReferenceObjectData
+  =0..2
+  +field name=Enabled : !6:0100
+@end
+```
+
+Header lines, in this order; each is left out when it has its default:
+
+| Line | Meaning | Default |
+|---|---|---|
+| `base new` / `base <src>:<entry>` / `base =<entry>` | No base; an entry of a source; an entry made earlier in the same target | (required, first) |
+| `also <src>:<entry>` / `also =<entry>` | Another base (base 2, 3, 4 in order), for a partition merged from more than one | none |
+| `origin linux` | The partition's content came from DICE's Linux server files: values only (below) | not of Linux origin |
+| `w8 <n>` | The header word at offset 8 | 24 + the string area's length |
+| `head <n>` | The header word at offset 12 (DbxEdit's kept word) | the base's, or 0 |
+| `tail <hex>` | The bytes after the tree (its closing zero and anything after it) | the base's, or `00` |
+| `strings asis` | The base's string area, byte for byte | |
+| `strings fresh [pad <n>]` | A fresh table (offsets, then each string and a zero), then `n` zero bytes, made of the `s` lines | |
+| `tree` | The tree lines follow | (required) |
+
+String lines (`strings fresh` only), in table order:
+- `s =<a>..<z>` or `s =<a>`: base 1's strings `a` to `z`; `s =<k>:<a>..<z>`: base `k`'s.
+- `s <string>`: a new string.
+- `s u5 <seed> [<prefix>]`: `prefix` + `uuid5(NAMESPACE_URL, seed)` in upper case, the port's deterministic GUIDs
+  (`dbxbin.new_guid`). The derive writes a new GUID string this way when one of the restored port's seeds gives it:
+  `opfor-linux:<partition>`, `opfor:<partition>` (renamed partitions), `opfor-soldier:<partition>:<old GUID>`
+  (stage 6's blueprints), `opfor:gamemodes/onslaught:<GUID>` (stage 3). The partition is the entry name in lower
+  case, with or without `.dbx`.
+
+A base string goes to its first place in a run. A base string that no run names goes to the first output string of
+the same text. An element that uses a base string with no place in the output cannot be copied. Each base has its
+own map.
+
+Tree lines describe a container's children in order, one space of indentation per level. Their parent is the
+roots at level 0, a kept container's children below a `~` line, and a new container's children below a `+` line.
+`<k>:` before an index names base `k` (none: base 1). Each line refers to a list of base children per base: at level
+0, each base's roots; below `~<k>:<a>`, base `k`'s element `a`'s children, and when that element is a root, every
+other base's first root's children (a second base's instances join the partition); below a `+` line, none.
+- `=<a>..<z>` or `=<a>`: the base list's children `a` to `z`, copied with their subtrees, string indexes moved to
+  the output's.
+- `~<a> <head>`: the base list's child `a`, with a new head; its children are the lines below.
+- `+<head>`: a new container; its children are the lines below, all `+`.
+- `+<head> : <value>`: a new value.
+
+A head is `<tag> <name>=<value> ...`, then `%<hex>` when a container's flag byte is not 0. Strings are bare when they
+are printable ASCII without `"`, `\` or `=` and do not start with `#`, `!`, `@` or `%`. Otherwise they are quoted,
+with `\\`, `\"`, `\n`, `\r`, `\t` and `\xHH` escapes; `\xHH` also covers bytes that are not UTF-8. A string in a head
+or a text value is the first string of that text in the output's table; `@<n>` names string `n` when an element uses
+a later duplicate.
+
+Values:
+- a string: a text value;
+- `#<size> v ...`: numbers. Sizes 4 and 8 are written as floats in Rust's shortest round-trip text when their
+  exponent is normal, else as signed whole numbers. Hash and id fields are always written as whole numbers. Sizes 1 and
+  2 are written as unsigned whole numbers. A token with `.`, `e`, `inf` or `NaN` reads as a float;
+- `!<kind>:<hex4>`: a two-byte value of that kind;
+- `!!<kind>:<hex>`: raw bytes, for anything stored another way (for example a varint longer than it needs).
+
+**Values only.** A body marked `origin linux` may hold numbers, strings and references, but not `!!` raw bytes, a
+`tail` other than `00`, or number lists of more than 256 values (a blob in all but name). `derive` refuses to write
+such a body, and the handler refuses to apply one. This follows the user's ruling of 2026-12-18 on Linux-origin
+partitions.
+
+**Choosing bases.** `derive` takes the bases it is given; the caller picks them. The round's proof tool
+(`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
+stock PC bundles; the same with `levels/ons_mp_00N` read as `levels/mp_00N`; the `_win32` / `_xenon` sibling of a
+`_linux` partition; and, when no name matches, the partition whose GUID the made one's GUID was seeded from (the
+uuid5 seeds above). It also tries each ported + stock pair, and keeps the smallest body. Round ONS-PORT-01e decides
+which of these rules the generator keeps.
+
 ## Assembly and its checks
 `assemble(recipe, container, sources, options, memo, out)` works through these steps in order:
 

@@ -11,6 +11,10 @@
 //!   files read as the payload reaches them).
 //! - [`derive_copies`] is format 1's derivation (each entry from a source holding it under its own name, else under
 //!   another name, else `made`): the fixture builder of the tests and the first step of ONS-PORT-01e's derive.
+//! - [`dbx`] is the `dbx` op (round ONS-PORT-01c): a DBX partition as a delta against a base partition, derived from
+//!   the reference and applied byte for byte ([`dbx::DbxDelta`] is its handler).
+
+pub mod dbx;
 
 use std::collections::HashMap;
 use std::fs::{self, File};

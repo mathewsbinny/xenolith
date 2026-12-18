@@ -1,0 +1,663 @@
+//! The `dbx` op on synthetic partitions (no EA data): random partitions edited at random as the port edits them
+//! (values, references, instances added / dropped / moved / renamed by a seeded GUID, strings appended or duplicated,
+//! the header word, the bytes after the tree), `apply(derive(a, b), a) == b` byte for byte; determinism; the
+//! values-only rule; the op inside an assembled `FbRB` target.
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::panic,
+    clippy::assert_is_empty,
+    missing_docs
+)]
+
+use std::fs;
+
+use frostbite_core::dbx::edit::{EditDbx, NodeId, varint_bytes};
+use frostbite_core::dbx::{CONTAINER, NUMBERS, TEXT};
+use frostbite_recipe::dbx::{self, BaseRef, DbxDelta, DeriveOptions, uuid5};
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 { 0 } else { (self.next() % n as u64) as usize }
+    }
+
+    fn chance(&mut self, pct: u64) -> bool {
+        self.next() % 100 < pct
+    }
+}
+
+const POOL: [&str; 10] = [
+    "Levels/MP_002/x",
+    "objects/vehicles/a",
+    "true",
+    "",
+    "with space",
+    "quo\"te",
+    "Gr\u{fc}n",
+    "#hash",
+    "@at",
+    "k=v",
+];
+const TYPES: [&str; 4] = [
+    "Entity.ReferenceObjectData",
+    "Entity.SoldierEntityData",
+    "Physics.Asset",
+    "Game.Mode",
+];
+
+fn guid(r: &mut Rng) -> String {
+    uuid5(&format!("test:{}", r.next())).to_lowercase()
+}
+
+fn numbers(r: &mut Rng, size: u32) -> Vec<u8> {
+    let n = r.below(20);
+    let mut raw = varint_bytes(n as u32);
+    raw.extend(varint_bytes(size));
+    for _ in 0..n {
+        let v = r.next();
+        let v = match r.below(4) {
+            0 => u64::from((v as f32 / 7.0).to_bits()),
+            1 => v % 1000,
+            2 => 0,
+            _ => v,
+        };
+        raw.extend_from_slice(&v.to_be_bytes()[8 - size as usize..]);
+    }
+    raw
+}
+
+fn field(d: &mut EditDbx, r: &mut Rng, depth: usize) -> NodeId {
+    let name = format!("F{}", r.below(8));
+    match r.below(if depth > 2 { 3 } else { 5 }) {
+        0 => {
+            let v = POOL[r.below(POOL.len())];
+            d.new_node(b"field", TEXT, &[(b"name", name.as_bytes())], v.as_bytes(), vec![])
+        }
+        1 => {
+            let size = [4, 4, 8, 1, 2][r.below(5)];
+            let raw = numbers(r, size);
+            d.new_node(b"field", NUMBERS, &[(b"name", name.as_bytes())], b"", raw)
+        }
+        2 => {
+            let raw = vec![1, r.below(3) as u8];
+            d.new_node(b"field", 6, &[(b"name", name.as_bytes())], b"", raw)
+        }
+        3 => {
+            let a = d.new_node(b"array", CONTAINER, &[(b"name", name.as_bytes())], b"", vec![]);
+            for _ in 0..r.below(5) {
+                let g = guid(r);
+                let it = d.new_node(
+                    b"item",
+                    TEXT,
+                    &[(b"ref", format!("objects/x/{g}").as_bytes())],
+                    b"",
+                    vec![],
+                );
+                d.children_mut(a).unwrap().push(it);
+            }
+            a
+        }
+        _ => {
+            let c = d.new_node(b"complex", CONTAINER, &[(b"name", name.as_bytes())], b"", vec![]);
+            for _ in 0..r.below(4) {
+                let f = field(d, r, depth + 1);
+                d.children_mut(c).unwrap().push(f);
+            }
+            c
+        }
+    }
+}
+
+fn instance(d: &mut EditDbx, r: &mut Rng) -> NodeId {
+    let g = guid(r).to_uppercase();
+    let ty = TYPES[r.below(TYPES.len())];
+    let i = d.new_node(
+        b"instance",
+        CONTAINER,
+        &[(b"guid", g.as_bytes()), (b"type", ty.as_bytes())],
+        b"",
+        vec![],
+    );
+    for _ in 0..r.below(7) {
+        let f = field(d, r, 0);
+        d.children_mut(i).unwrap().push(f);
+    }
+    i
+}
+
+fn partition(r: &mut Rng) -> Vec<u8> {
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    let g = guid(r);
+    let p = d.new_node(
+        b"partition",
+        CONTAINER,
+        &[(b"guid", g.as_bytes()), (b"primaryInstance", b"x")],
+        b"",
+        vec![],
+    );
+    d.roots_mut().push(p);
+    for _ in 0..r.below(12) {
+        let i = instance(&mut d, r);
+        d.children_mut(p).unwrap().push(i);
+    }
+    d.write().unwrap()
+}
+
+fn values(d: &EditDbx) -> Vec<NodeId> {
+    let mut v = Vec::new();
+    for i in d.instances() {
+        for n in d.walk(i) {
+            if d.children(n).is_none() {
+                v.push(n);
+            }
+        }
+    }
+    v
+}
+
+const NAME: &str = "Objects/Soldiers/OPFOR_ONS_US/ONS_Assault.dbx";
+
+/// One random edit, as the port's stages make them.
+fn edit(d: &mut EditDbx, r: &mut Rng) {
+    let p = d.partition().unwrap();
+    let inst = d.instances();
+    let vals = values(d);
+    match r.below(13) {
+        0 if !vals.is_empty() => {
+            let n = vals[r.below(vals.len())];
+            if d.kind(n) == TEXT {
+                let v = if r.chance(50) {
+                    POOL[r.below(POOL.len())].to_owned()
+                } else {
+                    format!("new value {}", r.next())
+                };
+                d.set_text(n, v.as_bytes()).unwrap();
+            }
+        }
+        1 if !vals.is_empty() => {
+            let n = vals[r.below(vals.len())];
+            if d.kind(n) == NUMBERS {
+                let raw = numbers(r, 4);
+                d.set_raw(n, raw).unwrap();
+            }
+        }
+        2 if !vals.is_empty() => {
+            let n = vals[r.below(vals.len())];
+            if d.kind(n) == 6 {
+                d.set_bool(n, r.below(2) as u8).unwrap();
+            }
+        }
+        3 if !inst.is_empty() => {
+            let k = r.below(inst.len());
+            d.children_mut(p).unwrap().retain(|&x| x != inst[k]);
+        }
+        4 => {
+            let i = instance(d, r);
+            let at = r.below(d.children(p).unwrap().len() + 1);
+            d.children_mut(p).unwrap().insert(at, i);
+        }
+        5 if inst.len() > 1 => {
+            let c = d.children_mut(p).unwrap();
+            let (a, b) = (r.below(c.len()), r.below(c.len()));
+            c.swap(a, b);
+        }
+        6 if !inst.is_empty() => {
+            let i = inst[r.below(inst.len())];
+            let f = field(d, r, 0);
+            let at = r.below(d.children(i).unwrap().len() + 1);
+            d.children_mut(i).unwrap().insert(at, f);
+        }
+        7 if !inst.is_empty() => {
+            let i = inst[r.below(inst.len())];
+            d.set_attr(i, b"type", TYPES[r.below(TYPES.len())].as_bytes()).unwrap();
+        }
+        8 => d.header = r.next() as u32,
+        9 => {
+            // a duplicate string: an entry of the table replaced by the text of another (elements keep their index)
+            let n = d.strings().len();
+            if n > 2 {
+                let a = 1 + r.below(n - 1);
+                let b = 1 + r.below(n - 1);
+                let s = d.strings()[b].clone();
+                d.set_string(a, s);
+            }
+        }
+        10 => {
+            let mut t = vec![0];
+            t.extend((0..r.below(3)).map(|_| r.next() as u8));
+            d.set_trailing(t);
+        }
+        11 if !inst.is_empty() => {
+            // stage 6: a blueprint instance cloned under a seeded GUID, and a reference to it
+            let i = inst[r.below(inst.len())];
+            // (an earlier edit may have replaced the attribute's name string)
+            let Some(old) = d.attr(i, b"guid").map(|g| String::from_utf8_lossy(g).into_owned()) else {
+                return;
+            };
+            let stem = NAME.to_ascii_lowercase();
+            let stem = stem.strip_suffix(".dbx").unwrap();
+            let new = uuid5(&format!("opfor-soldier:{stem}:{old}"));
+            let c = d.clone_node(i);
+            d.set_attr(c, b"guid", new.as_bytes()).unwrap();
+            d.children_mut(p).unwrap().push(c);
+            let refv = format!("{stem}/{new}");
+            let it = d.new_node(b"field", TEXT, &[(b"name", b"Ref")], refv.as_bytes(), vec![]);
+            d.children_mut(c).unwrap().push(it);
+        }
+        12 => {
+            // the partition GUID renamed by a stage (opfor:<name>)
+            let g = uuid5(&format!("opfor:{}", NAME.to_ascii_lowercase()));
+            d.set_attr(p, b"guid", g.as_bytes()).unwrap();
+        }
+        _ => {}
+    }
+}
+
+fn opts(base: &BaseRef) -> DeriveOptions<'static> {
+    DeriveOptions {
+        name: NAME,
+        bases: if *base == BaseRef::New {
+            vec![]
+        } else {
+            vec![base.clone()]
+        },
+        linux: false,
+    }
+}
+
+#[test]
+fn derive_then_apply_reproduces_random_edits_byte_for_byte() {
+    let mut r = Rng(0x9E37_79B9_7F4A_7C15);
+    let base_ref = BaseRef::Source("X1".into(), NAME.into());
+    let mut kinds = [0usize; 4];
+    for case in 0..600 {
+        let a = partition(&mut r);
+        let mut d = EditDbx::parse(&a).unwrap();
+        for _ in 0..r.below(9) {
+            edit(&mut d, &mut r);
+        }
+        let b = d.write().unwrap();
+        let delta = dbx::derive(&[a.as_slice()], &b, &opts(&base_ref)).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        assert_eq!(dbx::apply(&[a.as_slice()], &delta.lines).unwrap(), b, "case {case}");
+        // a body read back from its text (the recipe keeps lines verbatim)
+        let text = delta.lines.join("\n");
+        let back: Vec<String> = text.split('\n').map(str::to_owned).collect();
+        assert_eq!(dbx::apply(&[a.as_slice()], &back).unwrap(), b);
+        // the same delta twice (determinism)
+        assert_eq!(
+            dbx::derive(&[a.as_slice()], &b, &opts(&base_ref)).unwrap().lines,
+            delta.lines
+        );
+        // and from nothing
+        let new = dbx::derive(&[], &b, &opts(&BaseRef::New)).unwrap_or_else(|e| panic!("case {case} new: {e}"));
+        assert_eq!(dbx::apply(&[], &new.lines).unwrap(), b);
+        assert_eq!(new.stats.copied, 0);
+        if a == b {
+            assert!(delta.lines.contains(&"strings asis".to_owned()));
+            kinds[0] += 1;
+        }
+        if delta.stats.seeded_strings > 0 {
+            kinds[1] += 1;
+        }
+        if delta.stats.kept > 0 {
+            kinds[2] += 1;
+        }
+        if delta.lines.iter().any(|l| l.contains(" @") || l.contains("=@")) {
+            kinds[3] += 1;
+        }
+    }
+    // every path was taken: unchanged files, seeded GUIDs, kept containers, duplicate strings named by index
+    assert!(kinds.iter().all(|&k| k > 5), "{kinds:?}");
+}
+
+#[test]
+fn an_unchanged_partition_is_one_copy() {
+    let mut r = Rng(7);
+    let a = partition(&mut r);
+    let d = dbx::derive(&[a.as_slice()], &a, &opts(&BaseRef::Staged("x.dbx".into()))).unwrap();
+    assert_eq!(d.lines, ["base =x.dbx", "strings asis", "tree", "=0"]);
+    assert_eq!(BaseRef::parse("=x.dbx").unwrap(), BaseRef::Staged("x.dbx".into()));
+}
+
+#[test]
+fn a_small_edit_reads_as_one() {
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"P")], b"", vec![]);
+    d.roots_mut().push(p);
+    for k in 0..4 {
+        let g = format!("G{k}");
+        let i = d.new_node(
+            b"instance",
+            CONTAINER,
+            &[(b"guid", g.as_bytes()), (b"type", b"T")],
+            b"",
+            vec![],
+        );
+        let f = d.new_node(
+            b"field",
+            TEXT,
+            &[(b"name", b"Name")],
+            format!("n{k}").as_bytes(),
+            vec![],
+        );
+        d.children_mut(i).unwrap().push(f);
+        d.children_mut(p).unwrap().push(i);
+    }
+    let a = d.write().unwrap();
+    let mut e = EditDbx::parse(&a).unwrap();
+    let i = e.instances()[2];
+    let f = e.children(i).unwrap()[0];
+    e.set_text(f, b"Levels/ONS_MP_002").unwrap();
+    let b = e.write().unwrap();
+    let delta = dbx::derive(
+        &[a.as_slice()],
+        &b,
+        &opts(&BaseRef::Source("P1".into(), "a.dbx".into())),
+    )
+    .unwrap();
+    assert_eq!(
+        delta.lines,
+        [
+            "base P1:a.dbx",
+            "strings fresh",
+            "s =0..17",
+            "s Levels/ONS_MP_002",
+            "tree",
+            "~0 partition guid=P",
+            " =0..1",
+            " ~2 instance guid=G2 type=T",
+            "  +field name=Name : Levels/ONS_MP_002",
+            " =3",
+        ]
+    );
+}
+
+/// A level partition as the port merges it: the console's partition, some of the PC world's instances added, a field
+/// changed; a second base carries the PC instances as copies.
+#[test]
+fn a_second_base_carries_merged_instances() {
+    let mut r = Rng(99);
+    for case in 0..200 {
+        let a = partition(&mut r);
+        let pc = partition(&mut r);
+        let mut d = EditDbx::parse(&a).unwrap();
+        let src = EditDbx::parse(&pc).unwrap();
+        let p = d.partition().unwrap();
+        let pc_inst = src.instances();
+        let mut copied = 0;
+        for &i in &pc_inst {
+            if r.chance(70) {
+                let n = d.copy_from(&src, i);
+                let at = r.below(d.children(p).unwrap().len() + 1);
+                d.children_mut(p).unwrap().insert(at, n);
+                copied += 1;
+            }
+        }
+        for _ in 0..r.below(4) {
+            edit(&mut d, &mut r);
+        }
+        let b = d.write().unwrap();
+        let o = DeriveOptions {
+            name: NAME,
+            bases: vec![
+                BaseRef::Source("P1".into(), "x.dbx".into()),
+                BaseRef::Source("S1".into(), "y.dbx".into()),
+            ],
+            linux: false,
+        };
+        let two = dbx::derive(&[a.as_slice(), pc.as_slice()], &b, &o).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        assert_eq!(dbx::apply(&[a.as_slice(), pc.as_slice()], &two.lines).unwrap(), b);
+        assert_eq!(two.lines[1], "also S1:y.dbx");
+        let one = dbx::derive(
+            &[a.as_slice()],
+            &b,
+            &opts(&BaseRef::Source("P1".into(), "x.dbx".into())),
+        )
+        .unwrap();
+        if copied > 2 {
+            assert!(
+                two.stats.bytes <= one.stats.bytes,
+                "case {case}: {} > {}",
+                two.stats.bytes,
+                one.stats.bytes
+            );
+            assert!(
+                two.lines.iter().any(|l| l.trim_start().starts_with("=2:")),
+                "case {case}"
+            );
+        }
+        // a body that names two bases needs both
+        assert!(
+            dbx::apply(&[a.as_slice()], &two.lines)
+                .unwrap_err()
+                .contains("names 2 bases")
+        );
+    }
+}
+
+#[test]
+fn linux_bodies_hold_values_only() {
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"P")], b"", vec![]);
+    d.roots_mut().push(p);
+    let i = d.new_node(b"instance", CONTAINER, &[(b"guid", b"G"), (b"type", b"T")], b"", vec![]);
+    d.children_mut(p).unwrap().push(i);
+    let f = d.new_node(b"field", NUMBERS, &[(b"name", b"V")], b"", numbers(&mut Rng(3), 4));
+    d.children_mut(i).unwrap().push(f);
+    let ok = d.write().unwrap();
+    let o = DeriveOptions {
+        name: "Levels/MP_002/materials_linux.dbx",
+        bases: vec![],
+        linux: true,
+    };
+    let delta = dbx::derive(&[], &ok, &o).unwrap();
+    assert_eq!(delta.lines[1], "origin linux");
+    assert!(dbx::values_only(&delta.lines).is_empty());
+    assert_eq!(dbx::apply(&[], &delta.lines).unwrap(), ok);
+    // a numbers element stored with a longer varint than it needs is raw bytes: refused
+    let mut raw = vec![0x81, 0x00, 4];
+    raw.extend_from_slice(&1.0f32.to_bits().to_be_bytes());
+    d.set_raw(f, raw).unwrap();
+    let blob = d.write().unwrap();
+    let e = dbx::derive(&[], &blob, &o).unwrap_err();
+    assert!(e.contains("values only"), "{e}");
+    // ... while the same partition not of Linux origin is carried as it is
+    let plain = DeriveOptions {
+        linux: false,
+        ..o.clone()
+    };
+    let delta = dbx::derive(&[], &blob, &plain).unwrap();
+    assert!(delta.lines.iter().any(|l| l.contains(" : !!7:")));
+    // and the assembler refuses a hand-edited Linux body with raw bytes
+    let mut lines = delta.lines.clone();
+    lines.insert(1, "origin linux".into());
+    assert!(dbx::apply(&[], &lines).unwrap_err().contains("values only"));
+    // a long number list is a blob in all but name
+    let big: Vec<[u8; 4]> = (0..300u32).map(|x| (x as f32 + 0.5).to_bits().to_be_bytes()).collect();
+    let mut d2 = EditDbx::parse(&ok).unwrap();
+    let f2 = d2
+        .walk(d2.partition().unwrap())
+        .into_iter()
+        .find(|&n| d2.kind(n) == NUMBERS)
+        .unwrap();
+    d2.set_numbers(f2, &big).unwrap();
+    assert!(
+        dbx::derive(&[], &d2.write().unwrap(), &o)
+            .unwrap_err()
+            .contains("300 numbers")
+    );
+}
+
+#[test]
+fn malformed_bodies_are_refused_with_their_line() {
+    let mut r = Rng(11);
+    let a = partition(&mut r);
+    let good = dbx::derive(&[], &a, &opts(&BaseRef::New)).unwrap().lines;
+    let mut bad = good.clone();
+    bad.push(format!("{}+field name=X : 1", " ".repeat(40)));
+    assert!(dbx::apply(&[], &bad).unwrap_err().contains("indented past its parent"));
+    let mut bad = good.clone();
+    bad.push("=0".into());
+    assert!(dbx::apply(&[], &bad).unwrap_err().contains("base 1 is not given"));
+    assert!(
+        dbx::apply(&[], &["base new".into(), "tree".into()])
+            .unwrap_err()
+            .contains("`tree` before `strings`")
+    );
+    assert!(dbx::apply(&[], &["strings fresh".into()]).is_err());
+    let mut bad = good.clone();
+    bad.insert(3, "s =5".into());
+    assert!(dbx::apply(&[], &bad).unwrap_err().contains("base 1 is not given"));
+    let lines = vec![
+        "base X1:a.dbx".to_owned(),
+        "strings asis".into(),
+        "tree".into(),
+        "=0".into(),
+    ];
+    assert!(dbx::apply(&[], &lines).unwrap_err().contains("none was given"));
+    assert!(
+        dbx::apply(
+            &[a.as_slice()],
+            &[
+                "base X1:a.dbx".into(),
+                "strings asis".into(),
+                "tree".into(),
+                "=3".into()
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        dbx::derive(&[], b"<xml/>", &opts(&BaseRef::New))
+            .unwrap_err()
+            .contains("not a binary")
+    );
+}
+
+/// The op in an assembled target: a stock bundle holds the base, the target's partition is a delta of it, and a
+/// second partition is a delta of the first one staged before it.
+#[test]
+fn the_dbx_op_assembles_inside_an_fbrb_target() {
+    use frostbite_core::fbrb;
+    use xenolith_recipe::text::{Body, Op, Source, SourceKind};
+    use xenolith_recipe::{FileCheck, HashMemo, Options, Recipe, Roots, assemble, sha1_hex};
+
+    let dir = std::env::temp_dir().join(format!("fbrb-recipe-dbx-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("stock")).unwrap();
+    let mut r = Rng(42);
+    let a = partition(&mut r);
+    let mut d = EditDbx::parse(&a).unwrap();
+    for _ in 0..6 {
+        edit(&mut d, &mut r);
+    }
+    let b = d.write().unwrap();
+    let mut d2 = EditDbx::parse(&b).unwrap();
+    edit(&mut d2, &mut r);
+    edit(&mut d2, &mut r);
+    let c = d2.write().unwrap();
+    fs::write(
+        dir.join("stock/level-00.fbrb"),
+        fbrb::build(&[("Levels/MP_002/A.dbx", "<non-resource>", a.as_slice())], true),
+    )
+    .unwrap();
+    let reference = fbrb::build(
+        &[
+            ("Levels/ONS_MP_002/A.dbx", "<non-resource>", b.as_slice()),
+            ("Levels/ONS_MP_002/C.dbx", "<non-resource>", c.as_slice()),
+        ],
+        true,
+    );
+    let want = fbrb::Bundle::parse(&reference).unwrap().to_bytes().unwrap();
+    let refp = dir.join("reference.fbrb");
+    fs::write(&refp, &want).unwrap();
+    let d1 = dbx::derive(
+        &[a.as_slice()],
+        &b,
+        &DeriveOptions {
+            name: "Levels/ONS_MP_002/A.dbx",
+            bases: vec![BaseRef::Source("S1".into(), "Levels/MP_002/A.dbx".into())],
+            linux: false,
+        },
+    )
+    .unwrap();
+    let d2 = dbx::derive(
+        &[b.as_slice()],
+        &c,
+        &DeriveOptions {
+            name: "Levels/ONS_MP_002/C.dbx",
+            bases: vec![BaseRef::Staged("Levels/ONS_MP_002/A.dbx".into())],
+            linux: false,
+        },
+    )
+    .unwrap();
+    // no source holds the partitions: both come out `made`, then become `dbx` ops
+    let ix = frostbite_recipe::SourceIndex::default();
+    let mut rec = frostbite_recipe::derive_copies(
+        &refp,
+        "ons",
+        "levels/ons_mp_002/level-00.fbrb",
+        &ix,
+        xenolith_recipe::HashAlgo::Sha256,
+        &|_: &str| "x".to_owned(),
+    )
+    .unwrap();
+    rec.sources.push(Source {
+        id: "S1".into(),
+        kind: SourceKind::Stock,
+        path: "level-00.fbrb".into(),
+        hash: None,
+    });
+    for (e, (id, data)) in rec.entries.iter_mut().zip([("D1", &b), ("D2", &c)]) {
+        assert_eq!(e.sha1, sha1_hex(data));
+        e.op = Op::Ext {
+            kind: "dbx".into(),
+            arg: id.into(),
+        };
+    }
+    for (id, delta) in [("D1", &d1), ("D2", &d2)] {
+        rec.bodies.push(Body {
+            id: id.into(),
+            kind: "dbx".into(),
+            lines: delta.lines.clone(),
+        });
+    }
+    let rec = Recipe::parse(&rec.to_text()).unwrap();
+    let roots = Roots::new().with(SourceKind::Stock, &dir.join("stock"));
+    let stage = dir.join("stage");
+    let handler = DbxDelta;
+    let handlers: [&dyn xenolith_recipe::OpHandler; 1] = [&handler];
+    let mut o = Options::for_recipe(&rec, &stage);
+    o.handlers = &handlers;
+    o.file_check = FileCheck::Require;
+    let out = dir.join("out.fbrb");
+    let got = assemble(
+        &rec,
+        &frostbite_recipe::Fbrb,
+        &roots,
+        &o,
+        &mut HashMemo::default(),
+        &out,
+    )
+    .unwrap();
+    assert!(got.ok() && got.file_identical, "{:?}", got.failures);
+    assert_eq!(fs::read(&out).unwrap(), want);
+    let _ = fs::remove_dir_all(&dir);
+}

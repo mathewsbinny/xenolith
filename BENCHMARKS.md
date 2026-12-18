@@ -168,3 +168,34 @@ xorshift, half pattern) copied into a zipped target:
 
 RAM does not grow with the file: the assembler holds one 1 MiB read chunk and the inflater's and deflater's
 windows. Staged entries go to disk, so the scratch disk a target needs equals its uncompressed payload.
+
+## The `dbx` delta op (ONS-PORT-01c, 2026-12-18, branch `ons-port-01c`)
+
+`engines/frostbite-recipe/examples/dbx_proof.rs`, release build, BelowNormal. It indexes the stock BFBC2 bundles
+(Package and Dist), the 15 Xbox bundles ported by `port-fbrb` and the raw Xbox partitions (73 s warm), then derives
+and applies a `dbx` body for every partition of the restored Onslaught module that none of them holds (the "made"
+partitions), choosing the smallest body among the candidate bases (198 s).
+
+- **3,814 made partitions; 3,806 derive and apply byte for byte.** The 8 others are refused by the values-only rule:
+  Linux-origin Havok asset partitions whose `Transforms` / `Enums` number lists hold 359-54,448 values, past
+  `MAX_VALUES` (256). All 8 reproduce byte for byte without the rule.
+- Bases chosen: stock partition under the Onslaught name (`levels/ons_mp_00N` read as `levels/mp_00N`) 3,700; the
+  partition whose GUID the made one derives from (uuid5 seeds) 69; ported partition of the same name 25; `_linux`
+  sibling 4; two bases 6; ported renamed 2. No partition needed an empty base.
+
+Body sizes (the 4 levels, 3,806 bodies):
+
+| Kind | Partitions | Raw | gzip |
+|---|---|---|---|
+| Static cull trees | 16 | 24.9 MB | 1.30 MB |
+| Level partitions | 4 | 4.66 MB | 0.67 MB |
+| Havok assets | 20 | 1.43 MB | 0.44 MB |
+| fx | 2,987 | 1.10 MB | 0.22 MB |
+| Soldiers + game mode | 73 | 0.53 MB | 0.10 MB |
+| Other | 702 | 0.28 MB | 0.05 MB |
+| Materials | 4 | 0.19 MB | 0.05 MB |
+
+Whole recipes for the 4 levels (copy entries + `dbx` bodies): 35.6 MB raw, **3.14 MB gzip** (ONS_MP_002 0.78,
+004 0.64, 005 0.77, 008 0.95 MB). The made partitions' own bytes are not counted here; they are what the bodies
+replace. Earlier passes of the round, for scale: positional alignment 7.20 MB gzip, hash-anchored alignment 3.99 MB,
+two bases 3.44 MB, GUID-ancestry bases 3.14 MB.

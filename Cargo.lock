@@ -1150,7 +1150,9 @@ dependencies = [
 name = "frostbite-recipe"
 version = "0.3.2"
 dependencies = [
+ "flate2",
  "frostbite-core",
+ "serde_json",
  "sha1_smol",
  "xenolith-ledger",
  "xenolith-recipe",

@@ -14,6 +14,8 @@ sha1_smol.workspace = true
 
 [dev-dependencies]
 xenolith-ledger.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
