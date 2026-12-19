@@ -872,36 +872,103 @@ fn bodies_over_the_cap_need_proven_bases() {
     assert!(dbx::check_cap(&small, &|_| false).is_ok());
 }
 
+/// A base of one 4 MB number list and one 1 MB string (string 1 of the table): large elements a body names many times.
+fn big_base() -> Vec<u8> {
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    d.intern("y".repeat(1 << 20).as_bytes());
+    let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"G")], b"", vec![]);
+    d.roots_mut().push(p);
+    let count = 1u32 << 20;
+    let mut raw = varint_bytes(count);
+    raw.extend(varint_bytes(4));
+    raw.resize(raw.len() + 4 * count as usize, 7);
+    let f = d.new_node(b"field", NUMBERS, &[(b"name", b"F")], b"", raw);
+    d.children_mut(p).unwrap().push(f);
+    d.write().unwrap()
+}
+
 #[test]
 fn copy_runs_are_bounded() {
-    // round ONS-FIX-2 (review finding S4): a body repeating `=a..z` (elements) or `s =a..z` (strings) is refused
-    // once it copies more than MAX_COPY_FACTOR times its bases (and COPY_SLACK), before it fills memory
-    let a = partition(&mut Rng(5));
+    // round ONS-FIX-2 (review findings S4, R3-S1): a body repeating `=a..z` (elements) or `s =a..z` (strings) is
+    // charged the bytes it copies, before copying, so a large element named many times is refused before memory fills
+    let a = big_base();
     let ok = dbx::derive(
         &[a.as_slice()],
         &a,
         &opts(&BaseRef::Source("S1".into(), "a.dbx".into())),
     )
     .unwrap();
-    assert!(dbx::apply(&[a.as_slice()], &ok.lines).is_ok());
+    assert_eq!(dbx::apply(&[a.as_slice()], &ok.lines).unwrap(), a);
+    // 65,540 copies of the 4 MB partition (about 260 GB) are refused after a few, by bytes, not by count
     let mut bad = ok.lines.clone();
-    let lines = dbx::COPY_SLACK + 10;
-    bad.extend((0..lines).map(|_| "=0".to_owned()));
+    bad.extend((0..65_540).map(|_| "=0".to_owned()));
+    let t = std::time::Instant::now();
     let e = dbx::apply(&[a.as_slice()], &bad).unwrap_err();
-    assert!(e.contains("copies more than"), "{e}");
-    // string runs
+    assert!(e.contains("budget of bytes"), "{e}");
+    assert!(t.elapsed().as_secs() < 30);
+    // the entry's declared size bounds the copies too: one copy fits, a second is refused
+    let mut two = ok.lines.clone();
+    two.push("=0".into());
+    let size = Some(a.len() as u64);
+    assert!(dbx::apply_limited(&[a.as_slice()], &ok.lines, size).is_ok());
+    let e = dbx::apply_limited(&[a.as_slice()], &two, size).unwrap_err();
+    assert!(e.contains("budget of bytes"), "{e}");
+    // string runs: 65,540 copies of the 1 MB string are refused by their bytes
     let fresh: Vec<String> = ["base S1:a.dbx", "strings fresh"]
         .iter()
         .map(|s| (*s).to_owned())
-        .chain((0..2 * dbx::COPY_SLACK + 1024).map(|_| "s =0".to_owned()))
+        .chain((0..65_540).map(|_| "s =1".to_owned()))
         .chain(std::iter::once("tree".to_owned()))
         .collect();
     let e = dbx::apply(&[a.as_slice()], &fresh).unwrap_err();
-    assert!(e.contains("copies more than"), "{e}");
-    // a run backwards is refused, not read as empty
+    assert!(e.contains("budget of bytes"), "{e}");
+    // runs backwards are refused, not read as empty: strings and elements (review finding R3-N3)
     let back: Vec<String> = ["base S1:a.dbx", "strings fresh", "s =3..1", "tree"]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
     assert!(dbx::apply(&[a.as_slice()], &back).unwrap_err().contains("a bad run"));
+    let mut tree_back = ok.lines.clone();
+    tree_back.push("=5..3".into());
+    assert!(
+        dbx::apply(&[a.as_slice()], &tree_back)
+            .unwrap_err()
+            .contains("a bad run")
+    );
+}
+
+#[test]
+fn unmarked_bodies_are_charged_their_bytes() {
+    // review finding R3-S3: a tail, a `!!` value or a long string in a body that is not marked Linux-origin is
+    // charged per four bytes, so `base new` with 4 KiB of tail is over the cap and refused
+    let a = partition(&mut Rng(9));
+    let good = dbx::derive(&[], &a, &opts(&BaseRef::New)).unwrap().lines;
+    let base = dbx::byte_count(&good);
+    assert_eq!(base, dbx::body_count(&good));
+    assert!(dbx::check_cap(&good, &|_| false).is_ok() || base > dbx::MAX_BODY_VALUES);
+    let at = good.iter().position(|l| l.starts_with("strings")).unwrap();
+    let mut tail = good.clone();
+    tail.insert(at, format!("tail {}", "ab".repeat(4096)));
+    assert_eq!(dbx::byte_count(&tail), base + 1024);
+    assert!(
+        dbx::check_cap(&tail, &|_| false)
+            .unwrap_err()
+            .contains("not all proven")
+    );
+    // a long new string: 2,000 bytes are 500 instead of 1
+    let mut long = good.clone();
+    let tree = long.iter().position(|l| l == "tree").unwrap();
+    long.insert(tree, format!("s {}", "x".repeat(2000)));
+    assert_eq!(dbx::byte_count(&long), base + 500);
+    assert_eq!(dbx::body_count(&long), base + 1);
+    // a `!!` value of 64 bytes is 16
+    let raw = vec![
+        "base new".to_owned(),
+        "strings fresh".to_owned(),
+        "s a".to_owned(),
+        "tree".to_owned(),
+        format!("+a : !!6:{}", "00".repeat(64)),
+    ];
+    assert_eq!(dbx::byte_count(&raw), dbx::body_count(&raw) + 15);
 }

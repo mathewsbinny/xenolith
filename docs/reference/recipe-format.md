@@ -225,10 +225,14 @@ A value's kind is one hex digit (0 to F, the element's high nibble); a larger ki
 - tree lines nested at most `frostbite_core::dbxedit::MAX_DEPTH` (256) deep, checked before the applier goes a level
   deeper (a deeper body is an error, not a stack overflow);
 - a base partition whose declared string count is more than its length / 4 is refused before anything is allocated;
-- copy runs (`=a..z` elements, `s =a..z` strings) copy in all at most `MAX_COPY_FACTOR` (4) times the bases' elements
-  (subtrees counted) or strings, plus `COPY_SLACK` (65,536): a run may repeat a base element (the derive copies one
-  twice when the target holds it twice), but a body repeating runs without bound is refused before it fills memory
-  (round ONS-FIX-2, review finding S4). A run whose end is before its start is refused, not read as empty.
+- copy runs (`=a..z` elements, `s =a..z` strings) are charged the bytes they copy, before copying: an element its
+  subtree's payloads plus two bytes per head and attribute, a string its length plus one. In all they copy at most
+  `MAX_COPY_FACTOR` (4) times the bases' bytes (or string bytes) plus `COPY_SLACK` (1 MiB), and never more than the
+  entry's declared size (`OpCx::declared_size`), or `MAX_DBX_BYTES` (256 MiB) when none is declared. A run may repeat
+  a base element (the derive copies one twice when the target holds it twice), but one large element named many times
+  is refused before it is copied (rounds ONS-FIX-2 and ONS-FIX-3, review findings S4 and R3-S1). The partition
+  written is refused past the same limit. A run whose end is before its start, of elements or of strings, is refused,
+  not read as empty (R3-N3).
 
 **Values only.** A body marked `origin linux` may hold numbers, strings and references, but not:
 - `!!` raw bytes, or a `!` value that is not two bytes (a hex blob);
@@ -250,6 +254,10 @@ string (every `s` line that is not a `s =` run: quoted text or a `u5` GUID seed)
 (a number list: its numbers; any other value: its tokens). A `+` element with a value counts its head and its value.
 Copies of a base's elements or strings (`=` runs) count nothing. 256 is accepted, 257 refused.
 
+For a body not marked `origin linux` the cap check counts bytes too (`byte_count`; round ONS-FIX-3, review finding
+R3-S3). Each item the values-only rule would refuse in a marked body is charged per four bytes, not as one: a `tail`
+other than the closing zero, a `!!` raw value, and a new string longer than `MAX_STRING_BYTES`.
+
 **The cap check** (`check_cap`; review finding S2, round ONS-FIX-2). Linux origin is not left to the body's own
 marking. The derive checks every body it keeps, and again every `dbx` body of the written recipes, whatever its
 marking (`ons_recipe::cap_failures`). A body marked `origin linux` must pass the values-only rule. Any other body that
@@ -258,16 +266,38 @@ a `base` / `also` source that is a stock PC bundle, an Xbox file or a ported Xbo
 `base new` and staged bases prove nothing. A body that fails is not kept (the partition stays `run`), and the derive
 refuses to write its output when the recheck of the written recipes finds one.
 
+The recheck also refuses any DICE Linux server file (a `linux` source) that a public recipe's ops use: a `copy` of
+one, or a body of any kind (`dbx`, `shdb`, `apt`, `conv`) naming it (round ONS-FIX-3, review finding R3-N1).
+
+The cap check trusts the `origin linux` marking to choose the values-only rule, and it does not measure where the data
+of an unmarked body came from. A body over the cap on proven bases passes it, even though it may hold Linux data.
+So `over_cap_with_proven_bases` in the report does not prove that those bodies hold no Linux data. The backstop for
+Linux data in a body nothing marked is the strict rule below (review finding R3-N4). It measures data, not bytes:
+the byte rules are the values-only rule's and `byte_count`'s.
+
 **Linux data counts whatever the bases** (the strict rule; round ONS-FIX-2, after review REVIEW-ONS2). Proven bases
 do not exempt what a body writes that came from the Linux file. For each body it keeps, the Onslaught derive
 (`ons_recipe::provenance`) sorts the data its partition holds and its bases do not. A datum is each number of a
-number list, each other value, each text string or each attribute value. Each such datum falls in one of three
-groups:
-- *from a candidate*: a proven PC / Xbox base candidate of the partition holds it (the ported Xbox partition, the
+number list, each other value, each text string or each attribute value.
+
+Since round ONS-FIX-3 (the user's ruling on review finding R3-S2) data are matched as a multiset, not by identity.
+Each occurrence in a pool covers at most one occurrence in the target, so a value the target repeats more often than
+a candidate holds it counts past that. A number list (small-int lists included) is covered whole when a pool holds
+the same list. Otherwise its elements are covered one by one: an element is covered only where a run of 8 elements
+around it (the whole list when it is shorter, at least two) occurs in the same order in a list of the pool. A
+one-element list is covered only by a whole list. So known values in a Linux arrangement count as written.
+
+Each written datum falls in one of three groups, in this order:
+- *from a candidate*: a proven PC / Xbox base candidate of the partition covers it (the ported Xbox partition, the
   stock one, a stock grid revision). That is the player's own data.
-- *Linux-only*: no candidate holds it and the Linux world does. That is the target itself in the Linux mode, and
-  the reference's partition of that name in the Xbox mode.
+- *Linux-only*: no candidate covers it and the Linux world does. In the Linux mode the Linux world is the target
+  itself. In the Xbox mode it is every partition of the reference bundle, under any name (R3-S4), so data moved to
+  another partition still count.
 - *other*: in neither. That is the Xbox world route's own data.
+
+The check fails closed (R3-S4). A body is refused when its target does not read as a binary partition with a root.
+In the Xbox mode, a body is also refused when some of the Linux world does not read and the body writes data of
+neither origin.
 
 A body with more than `MAX_BODY_VALUES` (256) Linux-only data is not kept: the partition becomes a `run` op of
 `onslaught.linux-world`. The derive refuses its output if a kept body passes the cap (`strict_summary`). The report's

@@ -852,7 +852,23 @@ fn stage_and_write(
         ));
     }
     let tmp = PathBuf::from(format!("{}.assembling", out.display()));
-    let file = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // the temporary file is never written through a link either (review finding R3-N2): a link there is refused, a
+    // plain file left by an earlier run is removed, and the file is made new (never opened through one made since)
+    match fs::symlink_metadata(&tmp) {
+        Ok(m) if is_link(&m) => {
+            return Err(format!(
+                "{} is a link: a target is not written through one",
+                tmp.display()
+            ));
+        }
+        Ok(_) => fs::remove_file(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?,
+        Err(_) => {}
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut w = HashingWriter::new(BufWriter::with_capacity(1 << 20, file), recipe.file.algo);
     let written = container
         .write(recipe, staged, &mut w)

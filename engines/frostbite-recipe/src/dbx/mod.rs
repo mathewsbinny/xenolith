@@ -919,7 +919,11 @@ fn parse_body(lines: &[String]) -> Result<Parsed<'_>, String> {
 
 fn range(s: &str) -> Option<(usize, usize)> {
     match s.split_once("..") {
-        Some((a, z)) => Some((a.parse().ok()?, z.parse().ok()?)),
+        // a run backwards is refused, not read as empty (review finding R3-N3)
+        Some((a, z)) => {
+            let (a, z): (usize, usize) = (a.parse().ok()?, z.parse().ok()?);
+            (a <= z).then_some((a, z))
+        }
         None => s.parse().ok().map(|a| (a, a)),
     }
 }
@@ -967,6 +971,49 @@ pub fn body_count(lines: &[String]) -> usize {
     n
 }
 
+/// [`body_count`] made byte-aware for bodies that are not marked Linux-origin (review finding R3-S3): bytes the count
+/// would take as one are charged per four bytes, as many as [`values_only`] refuses outright in a marked body. That is
+/// a `tail` that is not the closing zero, a `!!` raw value, and a new string longer than [`MAX_STRING_BYTES`].
+#[must_use]
+pub fn byte_count(lines: &[String]) -> usize {
+    let per4 = |b: usize| b.div_ceil(4);
+    let mut n = body_count(lines);
+    let mut in_tree = false;
+    for l in lines {
+        if !in_tree {
+            if l == "tree" {
+                in_tree = true;
+            } else if let Some(x) = l.strip_prefix("tail ")
+                && !matches!(x, "" | "00")
+            {
+                n = n.saturating_add(per4(x.len() / 2));
+            } else if let Some(x) = l.strip_prefix("s ")
+                && !x.starts_with('=')
+                && !x.starts_with("u5 ")
+            {
+                let len = token::unquote(x).map_or(x.len(), |v| v.len());
+                if len > MAX_STRING_BYTES {
+                    n = n.saturating_add(per4(len).saturating_sub(1));
+                }
+            }
+            continue;
+        }
+        let Ok(toks) = token::split(l.trim_start_matches(' ')) else {
+            continue;
+        };
+        let Some(at) = toks.iter().position(|&t| t == ":") else {
+            continue;
+        };
+        for t in toks.get(at + 1..).unwrap_or_default() {
+            if let Some(h) = t.strip_prefix("!!") {
+                let hex = h.split_once(':').map_or(h, |(_, x)| x);
+                n = n.saturating_add(per4(hex.len() / 2).saturating_sub(1));
+            }
+        }
+    }
+    n
+}
+
 /// Whether a body's bases are proven to be the player's own PC or Xbox data: given `proven`, which says so for one
 /// base (the caller knows the recipe's sources). `base new` has no base and proves nothing.
 fn bases_proven(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<bool, String> {
@@ -990,7 +1037,7 @@ pub fn check_cap(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<
             Err(format!("a Linux-origin body must hold values only: {}", v.join("; ")))
         };
     }
-    let n = body_count(lines);
+    let n = byte_count(lines);
     if n > MAX_BODY_VALUES && !bases_proven(lines, proven)? {
         return Err(format!(
             "the body takes {n} values from its partition (more than {MAX_BODY_VALUES}) and its bases are not all \
@@ -1091,27 +1138,39 @@ fn new_string_not_value(arg: &str) -> Option<String> {
     None
 }
 
-/// How many times over its bases' elements (or strings) a body may copy in all with `=` runs (round ONS-FIX-2,
-/// review finding S4): a run may repeat a base element (the derive copies one twice when the target holds it twice),
-/// but not without bound.
+/// How many times over its bases' bytes a body may copy in all with `=` runs (round ONS-FIX-2, review findings S4 and
+/// R3-S1): a run may repeat a base element (the derive copies one twice when the target holds it twice), but not
+/// without bound. Copies are charged by their bytes, never by count, so one large element named many times is
+/// refused before it is copied.
 pub const MAX_COPY_FACTOR: usize = 4;
 
-/// What a body may copy beyond [`MAX_COPY_FACTOR`] times its bases (a floor for small bases).
-pub const COPY_SLACK: usize = 1 << 16;
+/// The bytes a body may copy beyond [`MAX_COPY_FACTOR`] times its bases (a floor for small bases).
+pub const COPY_SLACK: usize = 1 << 20;
 
-/// An element and its subtree, counted.
-fn elements(d: &Doc, n: NodeId) -> usize {
-    kids(&d.tree, n)
+/// The most bytes a partition may take when its entry declares no size (review finding R3-S1).
+pub const MAX_DBX_BYTES: usize = 256 << 20;
+
+/// An element and its subtree as bytes the output holds: each element's payload, plus two bytes for its head and
+/// each attribute (never 0, so an empty element still costs).
+fn subtree_bytes(d: &Doc, n: NodeId) -> usize {
+    let t = &d.tree;
+    let own = t
+        .payload(n)
+        .len()
+        .saturating_add(2usize.saturating_mul(t.attr_ids(n).len().saturating_add(1)));
+    kids(t, n)
         .iter()
-        .fold(1usize, |a, &c| a.saturating_add(elements(d, c)))
+        .fold(own, |a, &c| a.saturating_add(subtree_bytes(d, c)))
 }
 
-/// The copy budget of a set of bases: [`MAX_COPY_FACTOR`] times their size, plus [`COPY_SLACK`].
-fn copy_budget(sizes: impl Iterator<Item = usize>) -> usize {
+/// A copy budget in bytes: [`MAX_COPY_FACTOR`] times the bases' `sizes`, plus [`COPY_SLACK`], and never more than
+/// `limit` (the entry's declared size, or [`MAX_DBX_BYTES`]).
+fn copy_budget(sizes: impl Iterator<Item = usize>, limit: usize) -> usize {
     sizes
         .fold(0usize, usize::saturating_add)
         .saturating_mul(MAX_COPY_FACTOR)
         .saturating_add(COPY_SLACK)
+        .min(limit)
 }
 
 struct Builder<'a> {
@@ -1119,15 +1178,18 @@ struct Builder<'a> {
     m: Vec<Vec<Option<u32>>>,
     first: HashMap<Vec<u8>, u32>,
     count: u32,
-    /// Elements `=` runs may still copy (subtrees counted).
+    /// Bytes `=` runs may still copy (subtrees counted, [`subtree_bytes`]).
     budget: std::cell::Cell<usize>,
 }
 
 impl Builder<'_> {
-    /// Takes an element's subtree from the copy budget.
+    /// Takes an element's subtree from the copy budget, before it is copied.
     fn spend(&self, d: &Doc, n: NodeId) -> Result<(), String> {
-        let left = self.budget.get().checked_sub(elements(d, n)).ok_or_else(|| {
-            format!("the body copies more than {MAX_COPY_FACTOR} times its bases' elements (and {COPY_SLACK})")
+        let left = self.budget.get().checked_sub(subtree_bytes(d, n)).ok_or_else(|| {
+            format!(
+                "the body copies more than its budget of bytes ({MAX_COPY_FACTOR} times its bases and {COPY_SLACK}, \
+                 at most the entry's size)"
+            )
         })?;
         self.budget.set(left);
         Ok(())
@@ -1308,13 +1370,14 @@ impl Builder<'_> {
     }
 }
 
-/// A fresh string table's strings (`strings fresh`): base runs (bounded by [`copy_budget`], review finding S4), GUID
-/// seeds and new strings, each with where it comes from.
-fn fresh_strings(p: &Parsed<'_>, bs: &[&Doc]) -> Result<(Vec<Vec<u8>>, Vec<Src>), String> {
+/// A fresh string table's strings (`strings fresh`): base runs (bounded in bytes by [`copy_budget`], review findings
+/// S4 and R3-S1), GUID seeds and new strings, each with where it comes from.
+fn fresh_strings(p: &Parsed<'_>, bs: &[&Doc], limit: usize) -> Result<(Vec<Vec<u8>>, Vec<Src>), String> {
     let mut strings = Vec::new();
     let mut src = Vec::new();
-    // string runs copy at most MAX_COPY_FACTOR times the bases' strings (review finding S4)
-    let mut left = copy_budget(bs.iter().map(|b| b.strings.len()));
+    // string runs copy at most MAX_COPY_FACTOR times the bases' string bytes (each string costs its length and one)
+    let cost = |x: &Vec<u8>| x.len().saturating_add(1);
+    let mut left = copy_budget(bs.iter().map(|b| b.strings.iter().map(cost).sum()), limit);
     for &(no, s) in &p.strings {
         let err = |e: String| format!("body line {no}: {e}");
         if let Some(r) = s.strip_prefix('=') {
@@ -1328,9 +1391,14 @@ fn fresh_strings(p: &Parsed<'_>, bs: &[&Doc]) -> Result<(Vec<Vec<u8>>, Vec<Src>)
             if n > b.strings.len() {
                 return Err(err(format!("base {} has no string {z}", k + 1)));
             }
-            left = left.checked_sub(n).ok_or_else(|| {
+            let bytes = b
+                .strings
+                .get(a..=z)
+                .map_or(0, |x| x.iter().map(cost).fold(0usize, usize::saturating_add));
+            left = left.checked_sub(bytes).ok_or_else(|| {
                 err(format!(
-                    "the body copies more than {MAX_COPY_FACTOR} times its bases' strings (and {COPY_SLACK})"
+                    "the body copies more than its budget of bytes ({MAX_COPY_FACTOR} times its bases' strings and \
+                     {COPY_SLACK}, at most the entry's size)"
                 ))
             })?;
             for i in a..=z {
@@ -1362,11 +1430,24 @@ fn fresh_strings(p: &Parsed<'_>, bs: &[&Doc]) -> Result<(Vec<Vec<u8>>, Vec<Src>)
 }
 
 /// Applies a delta body to its bases (one per `base` / `also` line; none for `base new`): the partition's bytes.
+/// Copies are bounded by [`MAX_DBX_BYTES`] ([`apply_limited`] takes the entry's declared size).
 ///
 /// # Errors
 /// A malformed body (the line named), bases the body does not fit, a values-only body that holds raw bytes or a long
 /// number list.
 pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
+    apply_limited(bases, lines, None)
+}
+
+/// [`apply`] with the copy budget bounded by `limit` bytes (the entry's declared size; `None`: [`MAX_DBX_BYTES`]), and
+/// the output refused past it (review finding R3-S1).
+///
+/// # Errors
+/// As [`apply`], and a body that copies or writes more than the limit.
+pub fn apply_limited(bases: &[&[u8]], lines: &[String], limit: Option<u64>) -> Result<Vec<u8>, String> {
+    let limit = limit.map_or(MAX_DBX_BYTES, |l| {
+        usize::try_from(l).unwrap_or(usize::MAX).min(MAX_DBX_BYTES)
+    });
     let p = parse_body(lines)?;
     if p.bases.len() != bases.len() {
         return Err(if bases.is_empty() {
@@ -1393,7 +1474,7 @@ pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
         let src: Vec<Src> = (0..b.strings.len()).map(|i| Src::Base(0, i)).collect();
         (b.strings.clone(), b.area.clone(), src)
     } else {
-        let (strings, src) = fresh_strings(&p, &bs)?;
+        let (strings, src) = fresh_strings(&p, &bs, limit)?;
         let mut area = fresh_area(&strings);
         area.resize(area.len() + p.pad, 0);
         (strings, area, src)
@@ -1409,12 +1490,7 @@ pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
     for (i, s) in strings.iter().enumerate() {
         first.entry(s.clone()).or_insert(i as u32);
     }
-    let budget = copy_budget(bs.iter().map(|b| {
-        b.tree
-            .roots()
-            .iter()
-            .fold(0usize, |a, &r| a.saturating_add(elements(b, r)))
-    }));
+    let budget = copy_budget(bases.iter().map(|b| b.len()), limit);
     let bld = Builder {
         bs: bs.clone(),
         m,
@@ -1438,7 +1514,14 @@ pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
             .tail
             .unwrap_or_else(|| b0.map_or_else(|| vec![0], |b| b.trailing().to_vec())),
     };
-    out.write()
+    let bytes = out.write()?;
+    if bytes.len() > limit {
+        return Err(format!(
+            "the partition is {} bytes, more than the limit of {limit}",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 // ---------------------------------------------------------------- the op
@@ -1517,7 +1600,7 @@ impl OpHandler for DbxDelta {
             });
         }
         let refs: Vec<&[u8]> = bases.iter().map(Vec::as_slice).collect();
-        let bytes = apply(&refs, &body.lines).map_err(|e| format!("body `{arg}`: {e}"))?;
+        let bytes = apply_limited(&refs, &body.lines, cx.declared_size()).map_err(|e| format!("body `{arg}`: {e}"))?;
         out.write_all(&bytes).map_err(|e| e.to_string())
     }
 }

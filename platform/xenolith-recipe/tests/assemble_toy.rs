@@ -804,3 +804,38 @@ fn a_target_is_not_written_through_a_link_under_the_root() {
         .output();
     let _ = fs::remove_dir_all(&f.dir);
 }
+
+#[test]
+fn the_temporary_file_is_not_written_through_a_link() {
+    // review finding R3-N2: a link (here a junction) at `<out>.assembling` is refused, nothing written through it
+    let f = Fixture::new("tmplink");
+    let (r, _) = f.recipe();
+    let root = f.dir.join("install");
+    let outside = f.dir.join("outside");
+    let dir = root.join("levels").join("x");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let tmp = dir.join("level-00.toy.assembling");
+    if !link_dir(&outside, &tmp) {
+        eprintln!("no link could be made here: skipped");
+        let _ = fs::remove_dir_all(&f.dir);
+        return;
+    }
+    let stage = f.dir.join("stage");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    let e = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap_err();
+    assert!(e.contains("link") && e.contains(".assembling"), "{e}");
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "nothing written outside the root"
+    );
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "rmdir"])
+        .arg(&tmp)
+        .output();
+    let _ = fs::remove_dir_all(&f.dir);
+}
