@@ -39,7 +39,7 @@ use std::sync::mpsc;
 use thiserror::Error;
 
 use super::header::{DELETED, MAGIC};
-use crate::zlib::{gzip_net, gzip_net_stream};
+use crate::zlib::{gzip_net, gzip_net_stream, gzip_zlib9, gzip_zlib9_stream};
 
 /// Why a folder could not be packed (FbrbTool's exceptions: a missing or unreadable file, a malformed manifest, an
 /// unsafe entry name, an old manifest whose size2 cannot be kept).
@@ -219,10 +219,22 @@ impl<'a> Payload<'a> {
 }
 
 /// The bundle's first part (magic, length, the gzip'd header padded to `hdr`) for laid-out entries.
+/// How a zipped bundle's two gzip members are written.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Gzip {
+    /// .NET Framework's `GZipStream` (FbrbTool, DICE's level bundles): zlib level 6 ([`gzip_net`]).
+    #[default]
+    Net,
+    /// `flate2` at its best compression over zlib: level 9, header extra flags 2, OS 255 ([`gzip_zlib9`]); what
+    /// battlefield-opfor's bundle writer of 2026-11 wrote (recipe layout token `gzip=zlib9`).
+    Zlib9,
+}
+
 fn header_part<'a>(
     names: impl Iterator<Item = (&'a str, &'a str)>,
     p: &Payload<'_>,
     layout: Layout,
+    gzip: Gzip,
 ) -> PackResult<Vec<u8>> {
     let mut strings = Vec::new();
     let mut types: Vec<(&str, u32)> = Vec::new();
@@ -261,7 +273,10 @@ fn header_part<'a>(
         _ => u32_of(p.len)?,
     };
     header.extend(plen.to_be_bytes());
-    let mut part1 = gzip_net(&header);
+    let mut part1 = match gzip {
+        Gzip::Net => gzip_net(&header),
+        Gzip::Zlib9 => gzip_zlib9(&header),
+    };
     if layout.header_align > 1 {
         let a = layout.header_align as usize;
         part1.resize(part1.len() + (a - (8 + part1.len()) % a) % a, 0);
@@ -443,8 +458,10 @@ pub const EMPTY_GZIP_MEMBER: [u8; 20] = [
 
 /// The payload's bytes through `out`: gzip'd for a zipped layout, else as they are. A zipped payload of no bytes
 /// is DICE's empty member ([`EMPTY_GZIP_MEMBER`]): every zipped bundle of DICE's has a payload member.
-fn copy_payload(input: &mut dyn io::Read, out: &mut dyn Write, zipped: bool) -> io::Result<u64> {
-    if zipped {
+fn copy_payload(input: &mut dyn io::Read, out: &mut dyn Write, zipped: bool, gzip: Gzip) -> io::Result<u64> {
+    if zipped && gzip == Gzip::Zlib9 {
+        gzip_zlib9_stream(input, out)
+    } else if zipped {
         let n = gzip_net_stream(input, out)?;
         if n == 0 {
             out.write_all(&EMPTY_GZIP_MEMBER)?;
@@ -462,9 +479,10 @@ fn write_bundle<'a>(
     names: impl Iterator<Item = (&'a str, &'a str)>,
     p: &Payload<'_>,
     layout: Layout,
+    gzip: Gzip,
     out: &mut dyn Write,
 ) -> Result<(), StreamError> {
-    let part1 = header_part(names, p, layout).map_err(StreamError::Pack)?;
+    let part1 = header_part(names, p, layout, gzip).map_err(StreamError::Pack)?;
     out.write_all(&part1).map_err(StreamError::Write)?;
     let files = p.segs.iter().any(|s| matches!(s, Seg::File(..)));
     let (copied, err) = if files {
@@ -501,13 +519,13 @@ fn write_bundle<'a>(
                 at: 0,
                 err: None,
             };
-            let copied = copy_payload(&mut ahead, out, layout.zipped);
+            let copied = copy_payload(&mut ahead, out, layout.zipped, gzip);
             // dropping the receiver ends the reader at its next chunk
             (copied, ahead.err)
         })
     } else {
         let mut r = SegReader::new(&p.segs);
-        let copied = copy_payload(&mut r, out, layout.zipped);
+        let copied = copy_payload(&mut r, out, layout.zipped, gzip);
         (copied, r.err)
     };
     match (copied, err) {
@@ -545,7 +563,13 @@ pub fn pack(items: &[PackItem<'_>], layout: &Layout) -> PackResult<Vec<u8>> {
         p.rows.push([it.flags, offset, u32_of(it.data.len())?, it.size2]);
     }
     let mut out = Vec::new();
-    match write_bundle(items.iter().map(|i| (i.name, i.type_name)), &p, *layout, &mut out) {
+    match write_bundle(
+        items.iter().map(|i| (i.name, i.type_name)),
+        &p,
+        *layout,
+        Gzip::Net,
+        &mut out,
+    ) {
         Ok(()) => Ok(out),
         Err(StreamError::Pack(e)) => Err(e),
         Err(StreamError::Write(e)) => Err(PackError::Io {
@@ -904,6 +928,20 @@ pub fn pack_rows_stream(
     rows: &[SourceRow],
     out: &mut dyn Write,
 ) -> Result<PackStats, StreamError> {
+    pack_rows_stream_gzip(manifest, rows, Gzip::Net, out)
+}
+
+/// [`pack_rows_stream`] with the zipped bundle's gzip members written as `gzip` says (round ONS-PORT-01e: recipes of
+/// bundles another writer zipped).
+///
+/// # Errors
+/// As [`pack_rows_stream`].
+pub fn pack_rows_stream_gzip(
+    manifest: &Manifest,
+    rows: &[SourceRow],
+    gzip: Gzip,
+    out: &mut dyn Write,
+) -> Result<PackStats, StreamError> {
     let layout = manifest.layout;
     let mut p = Payload::new();
     for (l, r) in manifest.lines.iter().zip(rows) {
@@ -916,7 +954,7 @@ pub fn pack_rows_stream(
         }
     }
     let names = manifest.lines.iter().map(|l| (l.name.as_str(), l.type_name.as_str()));
-    write_bundle(names, &p, layout, out)?;
+    write_bundle(names, &p, layout, gzip, out)?;
     Ok(PackStats {
         entries: manifest.lines.len(),
         payload_len: p.len as u64,

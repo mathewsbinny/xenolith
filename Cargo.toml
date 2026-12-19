@@ -20,9 +20,11 @@ members = [
     "platform/x360-xenos-shader",
     "platform/x360-xenos-texture",
     "platform/xenolith-ledger",
+    "platform/xenolith-recipe",
     "middleware/havok",
     "middleware/granny",
     "engines/frostbite-core",
+    "engines/frostbite-recipe",
     "engines/frostbite",
     "engines/frostbite-shaders",
     "ports/bfbc2-console",
@@ -44,6 +46,8 @@ x360-xma = { path = "platform/x360-xma" }
 x360-xenos-shader = { path = "platform/x360-xenos-shader" }
 x360-xenos-texture = { path = "platform/x360-xenos-texture" }
 xenolith-ledger = { path = "platform/xenolith-ledger" }
+xenolith-recipe = { path = "platform/xenolith-recipe" }
+frostbite-recipe = { path = "engines/frostbite-recipe" }
 x360-havok = { path = "middleware/havok" }
 x360-granny = { path = "middleware/granny" }
 frostbite-core = { path = "engines/frostbite-core" }

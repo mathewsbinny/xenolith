@@ -353,6 +353,15 @@ pub const UNSTAGED: &[(&str, &str)] = &[
     ("engines/frostbite/src/texcheck.rs", "BF1943 (ISK-5)"),
     ("engines/frostbite/src/texwrite.rs", "BF1943 (ISK-5)"),
     ("engines/frostbite/src/pe.rs", "PE reader no command uses"),
+    (
+        "platform/xenolith-recipe/src/**",
+        "recipe format and assembler: a library bfo's Setup links, the exe runs none of it yet (stage \
+         recipe.assemble joins the table with ONS-PORT-01e/01g)",
+    ),
+    (
+        "engines/frostbite-recipe/src/**",
+        "the recipe assembler's FbRB container: a library, as xenolith-recipe",
+    ),
 ];
 
 /// The workspace folders whose crates' `src/**/*.rs` the tripwire covers.

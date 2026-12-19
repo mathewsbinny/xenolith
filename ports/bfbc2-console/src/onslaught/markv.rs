@@ -274,6 +274,9 @@ fn load_bundle(bundle: &str, dx: u32, folder: &str) -> R<Loaded> {
     })
 }
 
+/// Per LOD, its parts' (console layout, PC layout) pairs.
+type LayoutPairs = Vec<Vec<(Vec<u8>, Vec<u8>)>>;
+
 /// A layout's GUID in each database kind (9, 10, 11).
 type Guids = BTreeMap<u32, Vec<u8>>;
 /// A mesh part's name, its layout's GUIDs and its donor level.
@@ -282,6 +285,8 @@ type PartLayout = (String, Guids, &'static str);
 /// The databases the stage reads (`console_markv.db(spec, dx)`'s cache): the level's own and the donors'.
 struct Dbs {
     loaded: HashMap<(String, u32), Loaded>,
+    /// The spec of the base (the level's own databases).
+    base: String,
 }
 
 impl Dbs {
@@ -303,7 +308,10 @@ impl Dbs {
                 loaded.insert((spec, dx), load_bundle(b, dx, lv)?);
             }
         }
-        Ok(Self { loaded })
+        Ok(Self {
+            loaded,
+            base: p.source.clone(),
+        })
     }
 
     fn get(&self, spec: &str, dx: u32) -> R<&Loaded> {
@@ -599,40 +607,16 @@ fn build_all(p: &Paths) -> R<Built> {
     };
     let set_bytes = read(&need_file(&format!("{MESH}.res"))?.0)?;
     let sets = meshdata::parse_set(&set_bytes, SetKind::Composite, true, None).map_err(|_| set_refused())?;
+    let source = dbs.base.clone();
+    let lod_bytes: Vec<Vec<u8>> = (0..sets.lods.len())
+        .map(|lod| read(&need_file(&format!("{MESH}_lod{lod}_data.res"))?.0))
+        .collect::<R<_>>()?;
+    let (pairs_of, part_layouts) = plan_meshes(&set_bytes, &lod_bytes, &clay, &dbs, &donors)?;
     let mut sizes: Vec<Vec<u8>> = Vec::new();
-    let mut part_layouts: Vec<PartLayout> = Vec::new();
-    for (lod, l) in sets.lods.iter().enumerate() {
+    for (lod, (b, pairs)) in lod_bytes.iter().zip(&pairs_of).enumerate() {
         let name = format!("{MESH}_lod{lod}_data.res");
-        let b = read(&need_file(&name)?.0)?;
-        let m = meshdata::parse_mesh(&b, true).map_err(|_| mesh_refused(&b))?;
-        let shaders: Vec<String> = l.sets.first().map_or_else(Vec::new, |s| {
-            s.1.iter()
-                .map(|x| latin(x).rsplit('/').next().unwrap_or_default().to_owned())
-                .collect()
-        });
-        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        for (part, mat) in m.parts.iter().zip(&shaders) {
-            let pn = latin(&part.name);
-            let key = format!("{MESH}_lod{lod}/{pn}/standard").to_lowercase();
-            let lc = clay
-                .get(&key)
-                .ok_or_else(|| OnsError::Data(format!("KeyError: '{key}'")))?;
-            let d = donors
-                .iter()
-                .find(|d| d.0 == mat)
-                .ok_or_else(|| OnsError::Data(format!("KeyError: '{mat}'")))?;
-            let (rec, guids) = choose(lc, &dbs, d.1, &d.2)?;
-            pairs.push((lc.clone(), rec));
-            part_layouts.push((format!("{MESH}_lod{lod}/{pn}/Standard"), guids, d.1));
-        }
-        let layout_pairs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(a, b)| (a.as_slice(), b.as_slice())).collect();
-        let out =
-            meshconv::convert::<std::collections::hash_map::RandomState>(&b, &layout_pairs, None).map_err(|e| {
-                OnsError::Data(match e {
-                    meshconv::Refusal::Error(m) => format!("ConvertError: {m}"),
-                    meshconv::Refusal::Reference => format!("{name}: a mesh the converter does not read"),
-                })
-            })?;
+        let m = meshdata::parse_mesh(b, true).map_err(|_| mesh_refused(b))?;
+        let out = convert_mesh(&name, b, pairs)?;
         report.push(format!(
             "LOD{lod}: {} parts, {} bytes (console {})",
             m.parts.len(),
@@ -649,7 +633,7 @@ fn build_all(p: &Paths) -> R<Built> {
     // shader databases: the installed ones with the boat's entries and mesh parts
     let mut out_dbs = Vec::new();
     for dx in [9, 10, 11] {
-        out_dbs.push((dx, merged(p, &dbs, &donors, &part_layouts, dx)?));
+        out_dbs.push((dx, merged(&source, &dbs, &donors, &part_layouts, dx)?));
     }
     // textures the cloned entries name: the level's own, else the user's PC copy, else the console's converted
     let mut names: HashSet<String> = HashSet::new();
@@ -720,6 +704,177 @@ fn build_all(p: &Paths) -> R<Built> {
     })
 }
 
+/// Each LOD's (console layout, donor layout) pairs, one per mesh part in the part order, and every part's layout
+/// GUIDs: each part takes the Dx9 layout of its material's donor entry it pairs into ([`choose`]).
+fn plan_meshes(
+    set_bytes: &[u8],
+    lod_bytes: &[Vec<u8>],
+    clay: &HashMap<String, Vec<u8>>,
+    dbs: &Dbs,
+    donors: &[Donor],
+) -> R<(LayoutPairs, Vec<PartLayout>)> {
+    let sets = meshdata::parse_set(set_bytes, SetKind::Composite, true, None).map_err(|_| set_refused())?;
+    let mut pairs_of = Vec::new();
+    let mut part_layouts: Vec<PartLayout> = Vec::new();
+    for (lod, l) in sets.lods.iter().enumerate() {
+        let b = lod_bytes
+            .get(lod)
+            .ok_or_else(|| OnsError::Data(format!("LOD {lod}: no console mesh")))?;
+        let m = meshdata::parse_mesh(b, true).map_err(|_| mesh_refused(b))?;
+        let shaders: Vec<String> = l.sets.first().map_or_else(Vec::new, |s| {
+            s.1.iter()
+                .map(|x| latin(x).rsplit('/').next().unwrap_or_default().to_owned())
+                .collect()
+        });
+        let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for (part, mat) in m.parts.iter().zip(&shaders) {
+            let pn = latin(&part.name);
+            let key = format!("{MESH}_lod{lod}/{pn}/standard").to_lowercase();
+            let lc = clay
+                .get(&key)
+                .ok_or_else(|| OnsError::Data(format!("KeyError: '{key}'")))?;
+            let d = donors
+                .iter()
+                .find(|d| d.0 == mat)
+                .ok_or_else(|| OnsError::Data(format!("KeyError: '{mat}'")))?;
+            let (rec, guids) = choose(lc, dbs, d.1, &d.2)?;
+            pairs.push((lc.clone(), rec));
+            part_layouts.push((format!("{MESH}_lod{lod}/{pn}/Standard"), guids, d.1));
+        }
+        pairs_of.push(pairs);
+    }
+    Ok((pairs_of, part_layouts))
+}
+
+/// One console LOD mesh converted with its parts' layout pairs.
+fn convert_mesh(name: &str, b: &[u8], pairs: &[(Vec<u8>, Vec<u8>)]) -> R<Vec<u8>> {
+    let layout_pairs: Vec<(&[u8], &[u8])> = pairs.iter().map(|(a, b)| (a.as_slice(), b.as_slice())).collect();
+    meshconv::convert::<std::collections::hash_map::RandomState>(b, &layout_pairs, None).map_err(|e| {
+        OnsError::Data(match e {
+            meshconv::Refusal::Error(m) => format!("ConvertError: {m}"),
+            meshconv::Refusal::Reference => format!("{name}: a mesh the converter does not read"),
+        })
+    })
+}
+
+/// The Mark V's console data and its donors' databases, in memory: what the recipe ops (round ONS-PORT-01d) give
+/// stage 8's conversions instead of its work folders.
+pub struct Inputs {
+    /// The console level's shader database (its `Shaders/Single.res`, big-endian): the parts' console layouts.
+    pub console_single: Vec<u8>,
+    /// The console mesh set `MarkV_Mesh.res`.
+    pub set: Vec<u8>,
+    /// The console LOD meshes `MarkV_Mesh_lod<N>_data.res`, in LOD order.
+    pub lods: Vec<Vec<u8>>,
+    /// Each donor level of [`materials`] (lower case): its Dx9, Dx10 and Dx11 databases.
+    pub donors: BTreeMap<String, [Vec<u8>; 3]>,
+}
+
+/// The donor levels [`materials`] names, each once, in its order.
+#[must_use]
+pub fn donor_levels() -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for (_, lv, _, _) in materials() {
+        if !out.contains(&lv) {
+            out.push(lv);
+        }
+    }
+    out
+}
+
+/// The console mesh set's entry name, and each LOD's (`MarkV_Mesh.res`, `MarkV_Mesh_lod<N>_data.res`).
+#[must_use]
+pub fn mesh_entry(lod: Option<usize>) -> String {
+    lod.map_or_else(|| format!("{MESH}.res"), |l| format!("{MESH}_lod{l}_data.res"))
+}
+
+const BASE: &str = "base";
+
+impl Inputs {
+    fn dbs(&self, base: Option<(&[u8], u32)>) -> Dbs {
+        let mut loaded = HashMap::new();
+        for (lv, dbs) in &self.donors {
+            for (dx, data) in [9, 10, 11].into_iter().zip(dbs) {
+                loaded.insert(
+                    (format!("level:{lv}"), dx),
+                    Loaded {
+                        data: data.clone(),
+                        dx,
+                        label: format!("level:{lv}"),
+                    },
+                );
+            }
+        }
+        if let Some((data, dx)) = base {
+            loaded.insert(
+                (BASE.to_owned(), dx),
+                Loaded {
+                    data: data.to_vec(),
+                    dx,
+                    label: BASE.to_owned(),
+                },
+            );
+        }
+        Dbs {
+            loaded,
+            base: BASE.to_owned(),
+        }
+    }
+
+    fn plan(&self, dbs: &Dbs) -> R<(LayoutPairs, Vec<PartLayout>)> {
+        let clay = console_layouts(&self.console_single);
+        plan_meshes(&self.set, &self.lods, &clay, dbs, &materials())
+    }
+
+    /// Stage 8's database: `base` (a Dx`dx` database) with the boat's entries cloned from their donors and its mesh
+    /// parts' layouts.
+    ///
+    /// # Errors
+    /// As stage 8: a donor without the entry or a fitting layout, a database that does not read back.
+    pub fn clone_db(&self, base: &[u8], dx: u32) -> R<Vec<u8>> {
+        let dbs = self.dbs(Some((base, dx)));
+        let (_, part_layouts) = self.plan(&dbs)?;
+        merged(BASE, &dbs, &materials(), &part_layouts, dx)
+    }
+
+    /// Stage 8's LOD mesh `lod`: the console mesh with each part in its donor material's layout.
+    ///
+    /// # Errors
+    /// As stage 8.
+    pub fn lod(&self, lod: usize) -> R<Vec<u8>> {
+        let dbs = self.dbs(None);
+        let (pairs, _) = self.plan(&dbs)?;
+        let b = self
+            .lods
+            .get(lod)
+            .ok_or_else(|| OnsError::Data(format!("LOD {lod}: no console mesh")))?;
+        let p = pairs
+            .get(lod)
+            .ok_or_else(|| OnsError::Data(format!("LOD {lod}: no layout pairs")))?;
+        convert_mesh(&mesh_entry(Some(lod)), b, p)
+    }
+}
+
+/// Stage 8's mesh set: the console set with each LOD's size the converted (PC) LOD's.
+///
+/// # Errors
+/// A set or mesh the reader refuses.
+pub fn convert_set(set: &[u8], lods: &[Vec<u8>]) -> R<Vec<u8>> {
+    meshset_convert(set, lods)
+}
+
+/// Stage 8's physics: the console Havok resource converted with the classes of `BFBC2Game.exe` (`exe`, its bytes).
+///
+/// # Errors
+/// An executable without the Havok class table, a resource the converter refuses.
+pub fn convert_havok(console: &[u8], exe: &[u8]) -> R<Vec<u8>> {
+    let rows = x360_frostbite::hkclasses::classes(exe).ok_or_else(|| {
+        OnsError::Data("BFBC2Game.exe: no Havok class initializers found (not BFBC2Game.exe, or damaged)".into())
+    })?;
+    let classes = x360_frostbite::havok_port::classes_of(rows);
+    x360_frostbite::havok_port::convert(console, &classes).map_err(|m| OnsError::Data(format!("ConvertError: {m}")))
+}
+
 /// `glob(os.path.join(CON, 'levels', '*', 'Shaders', 'Single.res'))[0]`.
 fn first_single(con: &str) -> R<String> {
     let top = join(con, "levels");
@@ -737,11 +892,11 @@ fn first_single(con: &str) -> R<String> {
 }
 
 /// The level's Dx`dx` database with the boat's entries cloned from their donors and its mesh parts' layouts.
-fn merged(p: &Paths, dbs: &Dbs, donors: &[Donor], part_layouts: &[PartLayout], dx: u32) -> R<Vec<u8>> {
+fn merged(source: &str, dbs: &Dbs, donors: &[Donor], part_layouts: &[PartLayout], dx: u32) -> R<Vec<u8>> {
     let msg = |e: crate::onslaught::support::shaderdb_merge::MergeError| OnsError::Exit(format!("ShaderDbError: {e}"));
     let arena = ArenaStore::new();
     let store = &arena;
-    let (base, kind) = dbs.get(&p.source, dx)?.open()?;
+    let (base, kind) = dbs.get(source, dx)?.open()?;
     let mut donor_dbs: HashMap<&str, (ShaderDb<'_>, Kind)> = HashMap::new();
     for (_, lv, _, _) in donors {
         if !donor_dbs.contains_key(lv) {

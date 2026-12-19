@@ -140,3 +140,146 @@ on the feature (Cargo unifies it across a build).
 `levelbuild::atlas::J`), which `preserve_order` does not touch. `cargo test --workspace`: 593 passed, 0 failed,
 4 of them new. The crates without `xenolith-port-bf1943` in the build (`xenolith-ledger`, `x360-xenos-shader`,
 `x360-xma`, `x360-frostbite`, `x360-frostbite-shaders`, the feature off): 328 passed.
+
+## Recipe assembler (ONS-PORT-01a, 2026-12-18): `xenolith-recipe` + `frostbite-recipe` (branch `ons-port-01a`)
+
+`engines/frostbite-recipe/examples/recipe_proof.rs`, release build, BelowNormal, peak working set sampled every
+200 ms from outside the process.
+
+BF1943 (battlefield-opfor's `assets/bf1943/recipes`, format 1, 24 recipes, 38,736 entries):
+- every recipe parses and is written back byte for byte (`RECIPE_V1_DIR` test; one ships gzip-compressed);
+- the shipped recipes assemble 4 / 24 targets here: this machine's made store holds only part of the made entries
+  (the producers have not filled it), and 13 / 24 installed targets are no longer the shipped recipes' references
+  (later bfo steps re-made them);
+- full-scale proof instead: copy-only recipes re-derived (`derive_copies`) from the installed targets, using the
+  sources the shipped recipes name (26 s, 79 MB peak). The made store was filled from the installed bundles (4,625
+  entries, 0 differing). The result: **23 / 23 targets byte-identical to the installed files, 38,735 entries, 281 s
+  in all, 27 MB peak**. The largest target, `ww2_common/level-00.fbrb`, took 44 s to stage 493 MB.
+- the 24th, `async/ondemand_awards-00.fbrb`, is refused: the installed copy is a zipped repack, and the container
+  requires DICE's on-demand layout (BF43-UI-02's rule).
+
+Large synthetic file (`recipe_proof bench <dir> 1024`): one stored source bundle of 1.08 GB (64 entries, half
+xorshift, half pattern) copied into a zipped target:
+
+| Run | Time | Output | Stage (scratch disk) | Peak working set |
+|---|---|---|---|---|
+| 1 (`Report`, the source SHA-256 hashed) | 22.8 s | 548 MB | 1,032 MB | 12.9 MB |
+| 2 (`Require`, the first digest, the source hash from the memo) | 22.7 s | identical | 1,032 MB | 12.9 MB |
+
+RAM does not grow with the file: the assembler holds one 1 MiB read chunk and the inflater's and deflater's
+windows. Staged entries go to disk, so the scratch disk a target needs equals its uncompressed payload.
+
+## The `dbx` delta op (ONS-PORT-01c, 2026-12-18, branch `ons-port-01c`)
+
+`engines/frostbite-recipe/examples/dbx_proof.rs`, release build, BelowNormal. It indexes the stock BFBC2 bundles
+(Package and Dist), the 15 Xbox bundles ported by `port-fbrb` and the raw Xbox partitions (73 s warm), then derives
+and applies a `dbx` body for every partition of the restored Onslaught module that none of them holds (the "made"
+partitions), choosing the smallest body among the candidate bases (198 s).
+
+- **3,814 made partitions; 3,806 derive and apply byte for byte.** The 8 others are refused by the values-only rule:
+  Linux-origin Havok asset partitions whose `Transforms` / `Enums` number lists hold 359-54,448 values, past
+  `MAX_VALUES` (256). All 8 reproduce byte for byte without the rule.
+- Bases chosen: stock partition under the Onslaught name (`levels/ons_mp_00N` read as `levels/mp_00N`) 3,700; the
+  partition whose GUID the made one derives from (uuid5 seeds) 69; ported partition of the same name 25; `_linux`
+  sibling 4; two bases 6; ported renamed 2. No partition needed an empty base.
+
+Body sizes (the 4 levels, 3,806 bodies):
+
+| Kind | Partitions | Raw | gzip |
+|---|---|---|---|
+| Static cull trees | 16 | 24.9 MB | 1.30 MB |
+| Level partitions | 4 | 4.66 MB | 0.67 MB |
+| Havok assets | 20 | 1.43 MB | 0.44 MB |
+| fx | 2,987 | 1.10 MB | 0.22 MB |
+| Soldiers + game mode | 73 | 0.53 MB | 0.10 MB |
+| Other | 702 | 0.28 MB | 0.05 MB |
+| Materials | 4 | 0.19 MB | 0.05 MB |
+
+Whole recipes for the 4 levels (copy entries + `dbx` bodies): 35.6 MB raw, **3.14 MB gzip** (ONS_MP_002 0.78,
+004 0.64, 005 0.77, 008 0.95 MB). The made partitions' own bytes are not counted here; they are what the bodies
+replace. Earlier passes of the round, for scale: positional alignment 7.20 MB gzip, hash-anchored alignment 3.99 MB,
+two bases 3.44 MB, GUID-ancestry bases 3.14 MB.
+
+## Xbox sources and the port cache (ONS-PORT-01b, 2026-12-18, branch `ons-port-01b`)
+Package set `ports/bfbc2-console/data/onslaught-xbox-1.set`: one package, `454108A800000003` ("Battlefield Bad
+Company 2 Update #3", content id `0c5869b3...e51f`, 1,765,335,040 bytes). It pins 37 inner files (258 MB): the 4
+levels' `level/ingame/loader/terrain` bundles and `vo/*`, `aerialheightmap.res` (004, 005), `mp2_common`'s 4 bundles
+and `vo/*`, and the 8 `ai/levels/ons_mp_00N/{infantry,vehicle}/pathdata.hpd`. Update #2 (`...02`) holds older
+revisions of every level bundle (all 16 differ) and the same path data; Update #1 and "VIP Access" hold no
+Onslaught file.
+
+Proof tool `ports/bfbc2-console/examples/ons_xbox_port.rs` (release, BelowNormal, under a build slot, run twice in two
+processes):
+
+| Step | Result |
+|---|---|
+| Extract 37 files from the STFS file into the store, each checked by SHA-256 | 2.8 s (OS cache warm) |
+| Port 27 bundles twice into two empty caches, then a cache hit | 27/27 byte-identical in both cold runs, both processes (4 runs); hit < 2 ms |
+| Port times, cold | `mp2_common/level-00` 80 MB -> 22-26 s; `ons_mp_00N/level-00` 16-24 MB -> 2.5-3.3 s; all others < 4.3 s |
+| Equal to bfo's shipped `utility/xenolith.exe port-fbrb` (Dec 6) | 4/4 `level-00` |
+| Assemble each `level-00` (5) from `copy` ops of a `port` source over an `xbox` source | 5/5 byte-identical (6,582-7,343 entries, 3.4-15.4 s); a wrong pin refused before any read 5/5 |
+| Peak working set (whole run) | 548 / 553 MB (the porter holds one bundle in and out; `mp2_common` is the largest) |
+
+## `onslaught-r1` with the `shdb`, `apt` and `conv` ops (ONS-PORT-01d, 2026-12-18, branch `ons-port-01d`)
+The same derive (release, BelowNormal, under a build slot, on ONS-RECIPE-HARDEN), with round 01d's ops in place of
+the `run` ops they replace:
+
+| Step | Result |
+|---|---|
+| Check | **40/40 byte-identical** to the reference (every recipe read back and assembled from the player-side sources); two derives wrote the same 40 recipes |
+| Ops | `copy` 10,729, `dbx` 3,793, `shdb` 20, `apt` 16, `conv` 4, `run` 39 (was 79) |
+| `run` left | Linux-origin world 35 (01f); shader databases 4 (`ONS_MP_004` Dx9 / 10 / 11, `ONS_MP_008` Dx9: records no stage makes today, see `docs/reference/onslaught-stages.md`) |
+| `shdb` bodies | 387-6,289 lines each; `fix` lines: `MP_00N` 323-628, `ONS_MP_00N` 3,772-5,665 |
+| Recipes | 35.9 MB raw, **3.49 MB gzip** (002 0.91, 004 0.68, 005 0.95, 008 0.95 MB; largest file 0.58 MB); no raw-byte value, no base64-like run, no number list over 256 values, longest line 229 characters |
+| Time | 1,170-2,216 s whole run (machine shared): per `shdb` 12-66 s (pools, plan, and the body run again from its lines), per `apt` 0.1-0.2 s, per `conv` 0.1-2.7 s; the check runs every op once more |
+| Peak working set | 1,436-1,444 MB (an `ONS_MP_00N` Dx10 database's pools, donors and target in memory) |
+
+## `ons-recipe derive` and recipe set `onslaught-r1` (ONS-PORT-01e, 2026-12-18, branch `ons-port-01e`)
+`xenolith ons-recipe derive` (release, BelowNormal, under a build slot) over the archived reference module
+(`onslaught-module-ref-2026-12-18`), the stock PC install (795745) and Update #3:
+
+| Step | Result |
+|---|---|
+| Targets | 40 (4 levels x 8 bundles + 8 path data; `ons_mp_005gr` left out), 14,601 entries |
+| Ops | `copy` 10,729 (stock, raw Xbox, ported), `dbx` 3,793, `run` 79 |
+| `run` ops by producer | shader databases 24 (01d `shdb`), HUD / loading movies 16 (01d `apt`), Mark V 4 (01d `conv`), Linux-origin world 35 (14 Havok resources + 21 world Havok asset partitions whose Linux number lists the values-only rule refuses; 01f) |
+| Check: every recipe read back from its `.gz` and assembled from the player-side sources | **40/40 byte-identical** to the reference |
+| Stability | two derives (before the last rule change) wrote the same 40 recipes and `SET.toml` byte for byte |
+| Ports | 27/27 equal to round 01b's (the recipes' `port` hashes) |
+| Recipes | 34.2 MB raw, **3.11 MB gzip** (002 0.78, 004 0.67, 005 0.80, 008 0.86 MB; largest file 0.47 MB); no raw-byte value, no number list over 256 values, longest line 229 characters |
+| Time | 377-581 s whole run (machine shared): stock index 71-246 s (1,019 bundles, 424,780 entries), derive 142-172 s, check ~157 s; ports from a warm cache |
+| Peak working set | 307-570 MB; largest stage 248 MB (a `levels/ons_mp_00N/level-00`) |
+
+The reference's enriched loader and in-game bundles were zipped by battlefield-opfor's own writer of 2026-11 (gzip
+level 9, header extra flags 2 / OS 255), not FbrbTool's: their recipes carry the layout token `gzip=zlib9`, which the
+packer now writes (`frostbite_core::zlib::gzip_zlib9`, proven by these 8 targets assembling byte for byte). Without
+it the 8 targets' entries all matched and the files did not.
+
+## The MP_005 material grid as a `dbx` op (ONS-MAT-1, 2026-12-19, branch `ons-mat-1`)
+`Levels/MP_005/materials_linux.dbx` (1,156,086 bytes, the level's `MaterialGridData`) was the last Linux-origin `run`
+op over the per-body cap. `ons-recipe derive` now derives it against the stock PC grid of its level with the PC
+level's later grid (`levels/mp_005gr/materials_win32`) beside it:
+
+| Step | Result |
+|---|---|
+| Against the stock `Levels/MP_005/Materials_Win32` alone | 1,306 values (refused: cap 256) |
+| With `levels/mp_005gr/materials_win32` as `also` | **97 values**, 2,033 body lines; no raw byte |
+| `--world xbox` (set `onslaught-r2`) | 40/40 targets byte-identical; `run` 44 -> 43 (Linux-origin world `run` 1 -> 0); bodies over the cap 0 |
+| `--world linux` (set `onslaught-r1`) | 40/40 targets byte-identical; `run` 96 -> 95; bodies over the cap 0 |
+| Other recipes | 39 of 40 recipe files equal to round 01f's, line for line, in both modes; in the 40th (`levels/ons_mp_005/level-00`) only this entry, its body and the source / body numbering change |
+| Recipes, gzip | `xbox` 1,474,580 B (+12.5 KB); `linux` 1,772,253 B (+13.0 KB) |
+
+## The `shdb`, `apt` and `conv` ops with the Xbox world (ONS-INT-1, 2026-12-19, branch `ons-int-1`)
+Rounds ONS-PORT-01d (`shdb`, `apt`, the Mark V `conv` stages) and ONS-PORT-01f / ONS-MAT-1 (`conv havok.550`, the
+world switch, the MP_005 material grid) on one branch, with one `conv` handler for every stage:
+
+| Step | Result |
+|---|---|
+| `--world xbox` (set `onslaught-r2`) | **40/40 targets byte-identical**; `run` 43 -> **4**; `conv` 32 (`havok.550` 29, Mark V LODs and set 3), `shdb` 20, `apt` 16, `dbx` 3,770 |
+| `--world linux` (set `onslaught-r1`) | **40/40 targets byte-identical**; `run` 95 -> **55** (Linux-origin world 51, shader databases 4); `conv` 4 (Mark V), `shdb` 20, `apt` 16, `dbx` 3,777 |
+| Still `run` in both modes | the 4 shader databases ONS_MP_004 Dx9 / Dx10 / Dx11 and ONS_MP_008 Dx9 |
+| Linux-origin bodies over the per-body cap | 0 in both modes; no number list over 256 values |
+| Stability | a second derive in each mode wrote the same 40 recipe files (`.gz` bytes) and `SET.toml` |
+| Recipes, gzip | `xbox` 1,855,037 B; `linux` 2,153,225 B |
+| Time | `xbox` 1,227 s, `linux` 1,933 s (machine shared) |
+| Peak working set | 1,434-1,462 MB (a shader database's pools, donors and target together) |

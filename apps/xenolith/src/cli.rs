@@ -36,6 +36,9 @@ Usage:
   xenolith port-onslaught-stages --xbox <454108A800000003> --pc <bfbc2_dir> --scratch <dir> --out <module_dir>
         [--linux <linux levels dir>] [--level <ons_mp_00N>]... [--culltree <exe> [--aptcheck <exe>]] [--to <stage>]
         [--report <file.json>]               The restored 14-stage console Onslaught port (ONS-RESTORE-1)
+  xenolith ons-recipe derive --reference <module> --bfbc2 <dir> --set <xbox set> --xbox <package|folder>...
+        --scratch <dir> --out <recipes dir> [--level <ons_mp_00N>]... [--reference-name <name>] [--alternate <pkg>]...
+                                               Derive the Onslaught recipes, assemble each and compare (ONS-PORT-01e)
   xenolith onslaught-module-diff <reference_module> <module> <out.json> [skip...]
                                                Per-file SHA-256 and per-entry diff of two Onslaught modules
   xenolith onslaught-bfo-enrich <module_levels_dir> <bfbc2_dir>
@@ -210,6 +213,8 @@ fn contract() -> serde_json::Value {
             "port-bf1943-soldier-sounds",
             "port-onslaught",
             "port-onslaught-stages",
+            "ons-recipe",
+            "ons-world",
             "onslaught-module-diff",
             "onslaught-bfo-enrich",
             "port-bf1943",
@@ -525,6 +530,10 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         }
         #[cfg(feature = "frostbite")]
         "port-onslaught-stages" => cmd_port_onslaught_stages(args.get(1..).unwrap_or_default()),
+        #[cfg(all(feature = "frostbite", feature = "xma"))]
+        "ons-recipe" => cmd_ons_recipe(args.get(1..).unwrap_or_default()),
+        #[cfg(feature = "frostbite")]
+        "ons-world" => cmd_ons_world(args.get(1..).unwrap_or_default()),
         #[cfg(feature = "frostbite")]
         "onslaught-module-diff" => {
             let (Some(a), Some(b), Some(o)) = (args.get(1), args.get(2), args.get(3)) else {
@@ -1951,6 +1960,117 @@ fn cmd_port_onslaught_stages(args: &[String]) -> Result<(), String> {
     }
     outln(&format!("port-onslaught-stages: {} level(s) built", runs.len()));
     Ok(())
+}
+
+/// `xenolith ons-recipe derive ...` (round ONS-PORT-01e): the Onslaught recipes from a reference module, each one
+/// assembled from the player-side sources and compared byte for byte; `derive-report.json` and `SET.toml` beside them.
+/// A developer command: its scratch holds EA bytes (the Xbox store, the port cache, the run store).
+#[cfg(all(feature = "frostbite", feature = "xma"))]
+fn field(v: &serde_json::Value, k: &str) -> String {
+    v.get(k).map_or_else(String::new, ToString::to_string)
+}
+
+/// `xenolith ons-world conv <BFBC2Game.exe> <console.res> <out.res>` | `compare <made.res> <reference.res>` (round
+/// ONS-PORT-01f): the stage-2 world's `conv havok.550` and its semantic compare (JSON on stdout, numbers only).
+#[cfg(feature = "frostbite")]
+fn cmd_ons_world(args: &[String]) -> Result<(), String> {
+    use xenolith_port_bfbc2_console::ons_world;
+    let read = |p: &String| fs::read(p).map_err(|e| format!("{p}: {e}"));
+    match (args.first().map(String::as_str), args.get(1), args.get(2), args.get(3)) {
+        (Some("conv"), Some(exe), Some(inp), Some(out)) => {
+            let classes = ons_world::classes_from_exe(&read(exe)?)?;
+            let pc = ons_world::conv(&read(inp)?, &classes)?;
+            fs::write(out, &pc).map_err(|e| format!("{out}: {e}"))?;
+            outln(&format!("{} -> {out} ({} bytes)", inp, pc.len()));
+            Ok(())
+        }
+        (Some("compare"), Some(a), Some(b), None) => {
+            let v = ons_world::compare(&read(a)?, &read(b)?)?;
+            outln(&serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        _ => Err("usage: xenolith ons-world conv <BFBC2Game.exe> <console.res> <out.res> | compare <made.res> <reference.res>".into()),
+    }
+}
+
+#[cfg(all(feature = "frostbite", feature = "xma"))]
+fn cmd_ons_recipe(args: &[String]) -> Result<(), String> {
+    use std::path::PathBuf;
+    use xenolith_port_bfbc2_console::ons_recipe;
+    use xenolith_port_bfbc2_console::xbox_port::FbrbPorter;
+    use xenolith_recipe::xbox::{Input, PackageSet};
+    if args.first().map(String::as_str) != Some("derive") {
+        return Err("usage: xenolith ons-recipe derive --reference <module> --bfbc2 <dir> --set <xbox set> --xbox <package|folder>... --scratch <dir> --out <dir> [--world xbox|linux]".into());
+    }
+    let (mut reference, mut bfbc2, mut set, mut scratch, mut out, mut name) = (None, None, None, None, None, None);
+    let (mut xbox, mut levels, mut alternates) = (Vec::new(), Vec::new(), Vec::new());
+    let mut world_xbox = false;
+    let mut i = 1usize;
+    while let Some(a) = args.get(i) {
+        let v = args.get(i + 1).cloned().ok_or_else(|| format!("{a} needs a value"))?;
+        match a.as_str() {
+            "--reference" => reference = Some(PathBuf::from(v)),
+            "--bfbc2" => bfbc2 = Some(PathBuf::from(v)),
+            "--set" => set = Some(PathBuf::from(v)),
+            "--xbox" => xbox.push(Input::open(Path::new(&v))?),
+            "--scratch" => scratch = Some(PathBuf::from(v)),
+            "--out" => out = Some(PathBuf::from(v)),
+            "--level" => levels.push(v),
+            "--reference-name" => name = Some(v),
+            "--alternate" => alternates.push(PathBuf::from(v)),
+            "--world" => {
+                world_xbox = match v.as_str() {
+                    "xbox" => true,
+                    "linux" => false,
+                    w => return Err(format!("ons-recipe derive: --world {w}: xbox or linux")),
+                }
+            }
+            other => return Err(format!("ons-recipe derive: unknown flag `{other}`")),
+        }
+        i += 2;
+    }
+    let need = |o: Option<PathBuf>, f: &str| o.ok_or_else(|| format!("ons-recipe derive: {f} is required"));
+    let set_file = need(set, "--set")?;
+    let set = PackageSet::parse(&fs::read_to_string(&set_file).map_err(|e| format!("{}: {e}", set_file.display()))?)?;
+    let versions: std::collections::BTreeMap<String, u32> =
+        stages::built_in().map(|(id, v)| (id.to_owned(), v)).collect();
+    let porter = FbrbPorter::new(&versions)?;
+    let reference = need(reference, "--reference")?;
+    let reference_name = name.unwrap_or_else(|| {
+        reference
+            .file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    });
+    let args = ons_recipe::DeriveArgs {
+        reference,
+        bfbc2: need(bfbc2, "--bfbc2")?,
+        set: &set,
+        inputs: &xbox,
+        porter: &porter,
+        port_needs: ons_recipe::needs_of(&porter)?,
+        scratch: need(scratch, "--scratch")?,
+        out: need(out, "--out")?,
+        levels,
+        tool_rev: format!("xenolith {GIT_REV}{}", if GIT_CLEAN { "" } else { "+dirty" }),
+        reference_name,
+        alternates,
+        world_xbox,
+    };
+    let mut log = |m: &str| outln(m);
+    let report = ons_recipe::derive(&args, &mut log)?;
+    outln(&format!(
+        "ons-recipe derive: {} / {} targets identical, {} entries, ops {}, recipes {} B gz",
+        field(&report, "identical"),
+        field(&report, "targets"),
+        field(&report, "entries"),
+        field(&report, "ops"),
+        field(&report, "recipe_gz")
+    ));
+    if report.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+        Ok(())
+    } else {
+        Err("ons-recipe derive: a target did not assemble byte for byte (derive-report.json)".into())
+    }
 }
 
 #[cfg(test)]

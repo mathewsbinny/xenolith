@@ -8,11 +8,14 @@
 //! folder that is its own ancestor) this returns an [`Error`] and the Python reads the package itself.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// A data block's size.
 pub const BLOCK: u64 = 0x1000;
+
+/// The most bytes [`Package::read_to`] reads at once (256 blocks).
+pub const RUN: u64 = 0x10_0000;
 
 /// Why a package is left to the reference.
 #[derive(Debug)]
@@ -74,6 +77,21 @@ pub struct Header {
     pub magic: Vec<u8>,
     /// The display name.
     pub name: String,
+    /// The content id (`0x32C`): the SHA-1 of the header's signed part, the name the console files the package under
+    /// for most content (not for Marketplace offers, whose file is named by the offer).
+    pub content_id: [u8; 20],
+    /// The content type (`0x344`): 2 Marketplace content, `0x000B0000` a title update.
+    pub content_type: u32,
+    /// The title id (`0x360`), `0x454108A8` for Battlefield: Bad Company 2.
+    pub title_id: u32,
+    /// The media id (`0x354`).
+    pub media_id: u32,
+    /// The version (`0x358`, a title update's executable version).
+    pub version: u32,
+    /// The base version (`0x35C`).
+    pub base_version: u32,
+    /// The title's name (`0x1691`, empty when the header is cut before it).
+    pub title_name: String,
     /// The header's size.
     pub header_size: u32,
     /// The block separation byte.
@@ -150,7 +168,7 @@ impl<R: Read + Seek> Package<R> {
     /// # Errors
     /// Where the reference raises or never finishes ([`Error`]).
     pub fn open(mut f: R) -> Result<Self, Error> {
-        let h = read_at(&mut f, 0, 0x1000)?;
+        let h = read_at(&mut f, 0, 0x1800)?;
         if h.len() < 0x399 {
             return Err(Error::Header);
         }
@@ -161,6 +179,18 @@ impl<R: Read + Seek> Package<R> {
         let header = Header {
             magic: get(0, 4).to_vec(),
             name: utf16_name(get(0x411, 0x491)),
+            content_id: {
+                let mut id = [0u8; 20];
+                let src = get(0x32C, 0x340);
+                id.get_mut(..src.len()).unwrap_or(&mut []).copy_from_slice(src);
+                id
+            },
+            content_type: be(get(0x344, 0x348)) as u32,
+            title_id: be(get(0x360, 0x364)) as u32,
+            media_id: be(get(0x354, 0x358)) as u32,
+            version: be(get(0x358, 0x35C)) as u32,
+            base_version: be(get(0x35C, 0x360)) as u32,
+            title_name: utf16_name(get(0x1691, 0x1711)),
             header_size,
             separation,
             ft_blocks: le(get(0x37C, 0x37E)) as u16,
@@ -332,37 +362,65 @@ impl<R: Read + Seek> Package<R> {
     /// # Errors
     /// When the file cannot be read, or the bytes would not fit in memory (the reference's `MemoryError`).
     pub fn read(&mut self, start: u64, count: u64, consecutive: bool, size: u64) -> io::Result<Vec<u8>> {
-        let len = self.f.seek(SeekFrom::End(0))?;
         let mut out: Vec<u8> = Vec::new();
+        self.read_to(start, count, consecutive, size, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Package::read`]'s bytes written to `out` as they are read, at most [`RUN`] bytes held at a time (an inner
+    /// file of hundreds of MB is hashed or copied in bounded memory). Returns the byte count written.
+    ///
+    /// # Errors
+    /// When the file cannot be read, or `out` cannot be written.
+    pub fn read_to(
+        &mut self,
+        start: u64,
+        count: u64,
+        consecutive: bool,
+        size: u64,
+        out: &mut dyn Write,
+    ) -> io::Result<u64> {
+        let len = self.f.seek(SeekFrom::End(0))?;
+        let mut done = 0u64;
+        let mut buf: Vec<u8> = Vec::new();
+        let mut put = |buf: &[u8], done: &mut u64| -> io::Result<()> {
+            let take = (buf.len() as u64).min(size - *done) as usize;
+            out.write_all(buf.get(..take).unwrap_or(buf))?;
+            *done += take as u64;
+            Ok(())
+        };
         if consecutive {
-            // runs of blocks that lie next to each other in the file (between the hash tables) in one read each:
-            // the bytes the reference's block-by-block reads give
+            // runs of blocks that lie next to each other in the file (between the hash tables) in one read each, at
+            // most RUN bytes: the bytes the reference's block-by-block reads give
             let mut k = 0;
-            while k < count && (out.len() as u64) < size {
+            while k < count && done < size {
                 let at = self.addr(start + k);
                 if at >= len {
                     break; // every later block is further on: nothing more to read
                 }
-                let want = (size - out.len() as u64).div_ceil(BLOCK).max(1);
+                let want = (size - done).div_ceil(BLOCK).clamp(1, RUN / BLOCK);
                 let mut run = 1;
                 while run < want && k + run < count && self.addr(start + k + run) == at + run * BLOCK {
                     run += 1;
                 }
-                read_into(&mut self.f, at, run * BLOCK, &mut out)?;
+                buf.clear();
+                read_into(&mut self.f, at, run * BLOCK, &mut buf)?;
+                put(&buf, &mut done)?;
                 k += run;
             }
-            out.truncate(size.min(out.len() as u64) as usize);
-            return Ok(out);
+            return Ok(done);
         }
         let mut links: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
         let mut b = start;
         for k in 0..count {
-            if out.len() as u64 >= size {
+            if done >= size {
                 break;
             }
             let at = self.addr(b);
             if at < len {
-                read_into(&mut self.f, at, BLOCK, &mut out)?;
+                buf.clear();
+                read_into(&mut self.f, at, BLOCK, &mut buf)?;
+                put(&buf, &mut done)?;
             }
             if k + 1 < count {
                 b = if let Some(&n) = links.get(&b) {
@@ -374,8 +432,29 @@ impl<R: Read + Seek> Package<R> {
                 };
             }
         }
-        out.truncate(size.min(out.len() as u64) as usize);
-        Ok(out)
+        Ok(done)
+    }
+
+    /// The file (not folder) at `path` inside the package, `/`-separated, matched without case.
+    #[must_use]
+    pub fn find(&self, path: &str) -> Option<&Entry> {
+        self.entries
+            .iter()
+            .find(|e| !e.dir && String::from_utf8_lossy(&e.path).eq_ignore_ascii_case(path))
+    }
+
+    /// An entry's bytes written to `out` ([`Package::read_to`] with the entry's blocks and size).
+    ///
+    /// # Errors
+    /// As [`Package::read_to`].
+    pub fn read_entry_to(&mut self, e: &Entry, out: &mut dyn Write) -> io::Result<u64> {
+        self.read_to(
+            u64::from(e.start),
+            u64::from(e.count),
+            e.consecutive,
+            u64::from(e.size),
+            out,
+        )
     }
 }
 
@@ -462,9 +541,16 @@ mod tests {
         h[0x37B] = 1; // read only: one hash table per level
         h[0x37C..0x37E].copy_from_slice(&1u16.to_le_bytes());
         h[0x395..0x399].copy_from_slice(&3u32.to_be_bytes());
+        h[0x32C..0x340].copy_from_slice(&[0xAB; 20]);
+        h[0x344..0x348].copy_from_slice(&2u32.to_be_bytes());
+        h[0x358..0x35C].copy_from_slice(&7u32.to_be_bytes());
+        h[0x360..0x364].copy_from_slice(&0x4541_08A8u32.to_be_bytes());
         let base = 0xA000;
         let mut f = h;
         f.resize(base, 0);
+        for (i, c) in "Game".encode_utf16().enumerate() {
+            f[0x1691 + 2 * i..0x1693 + 2 * i].copy_from_slice(&c.to_be_bytes());
+        }
         // raw block 0: the level-0 hash table; block 1 (data 0) the file table; data 1, 2 the files
         f.resize(base + 4 * 0x1000, 0);
         let entry = |name: &[u8], flags: u8, start: u32, count: u32, parent: u16, size: u32| {
@@ -497,6 +583,62 @@ mod tests {
         assert_eq!(paths, vec![&b"Content"[..], b"Content/a.bin", b"b.bin"]);
         assert_eq!(p.read(1, 1, true, 5).unwrap(), b"hello");
         assert_eq!(p.read(2, 1, true, 3).unwrap(), b"bye");
+        assert_eq!(p.header.content_id, [0xAB; 20]);
+        assert_eq!(p.header.content_type, 2);
+        assert_eq!(p.header.title_id, 0x4541_08A8);
+        assert_eq!(p.header.version, 7);
+        assert_eq!(p.header.title_name, "Game");
+        let e = p.find("CONTENT/a.bin").unwrap().clone();
+        assert!(p.find("Content").is_none());
+        let mut w = Vec::new();
+        assert_eq!(p.read_entry_to(&e, &mut w).unwrap(), 5);
+        assert_eq!(w, b"hello");
+        // chained (not consecutive) reads give the same bytes
+        let mut w = Vec::new();
+        assert_eq!(p.read_to(1, 1, false, 5, &mut w).unwrap(), 5);
+        assert_eq!(w, b"hello");
+    }
+
+    /// A writer that keeps what it is given and counts the writes and the largest one.
+    struct Count(Vec<u8>, usize, usize);
+    impl Write for Count {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(b);
+            self.1 += 1;
+            self.2 = self.2.max(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_to_streams_long_runs_in_pieces() {
+        // a read-only package of one file over 300 consecutive blocks (past RUN), each block's bytes its index
+        let mut f = package();
+        let base = 0xA000usize;
+        let blocks = 300u64;
+        let size = blocks * BLOCK - 17;
+        // data blocks 3.. lie after the hash table every 0xAA blocks: write through the reader's own addressing
+        let p = Package::open(Cursor::new(f.clone())).unwrap();
+        let last = p.addr(3 + blocks - 1) as usize + 0x1000;
+        f.resize(last.max(f.len()), 0);
+        let mut want = Vec::new();
+        for k in 0..blocks {
+            let at = p.addr(3 + k) as usize;
+            let fill = vec![(k % 251) as u8; 0x1000];
+            f[at..at + 0x1000].copy_from_slice(&fill);
+            want.extend_from_slice(&fill);
+        }
+        want.truncate(size as usize);
+        assert!(base < last);
+        let mut p = Package::open(Cursor::new(f)).unwrap();
+        let mut w = Count(Vec::new(), 0, 0);
+        assert_eq!(p.read_to(3, blocks, true, size, &mut w).unwrap(), size);
+        assert!(w.0 == want, "the streamed bytes");
+        assert!(w.1 >= 2 && w.2 as u64 <= RUN, "{} writes, largest {}", w.1, w.2);
+        assert_eq!(p.read(3, blocks, true, size).unwrap(), want);
     }
 
     #[test]

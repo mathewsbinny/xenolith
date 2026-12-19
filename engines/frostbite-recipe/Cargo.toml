@@ -1,0 +1,21 @@
+[package]
+name = "frostbite-recipe"
+description = "The FbRB container of xenolith-recipe: reads source bundles entry by entry and packs targets as FbrbTool does (round ONS-PORT-01a)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+frostbite-core.workspace = true
+xenolith-recipe.workspace = true
+sha1_smol.workspace = true
+
+[dev-dependencies]
+xenolith-ledger.workspace = true
+flate2.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -169,6 +169,53 @@ impl Step {
     }
 }
 
+/// The steps [`patches`] gives a bundle's (`ingame-00`, `loader-00`) movie entry, `None` for a movie the stage does
+/// not patch.
+#[must_use]
+pub fn steps_of(bundle: &str, entry: &str) -> Option<Vec<Step>> {
+    patches()
+        .into_iter()
+        .filter(|(b, _)| b.eq_ignore_ascii_case(bundle))
+        .flat_map(|(_, v)| v)
+        .find(|(e, _)| e.eq_ignore_ascii_case(entry))
+        .map(|(_, s)| s)
+}
+
+/// The steps on a movie held in memory (`movie`, the `.res` bytes), as [`build`] runs them through files: each step
+/// reads the movie the step before wrote ([`GRAFT_LAYOUT`]) and the console's HUD movie (`console`, only the
+/// [`Step::Timer`] reads it). The `apt` recipe op (round ONS-PORT-01d).
+///
+/// # Errors
+/// A movie the model does not read, or a step that does not apply (the message names the step).
+pub fn graft_movie(movie: &[u8], steps: &[Step], console: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    use crate::onslaught::support::graft::{Movie, read_bigf};
+    let mut cur = movie.to_vec();
+    for (k, step) in steps.iter().enumerate() {
+        let fail = |e: crate::onslaught::support::menu_error::MenuError| format!("step {k} ({step:?}): {e}");
+        let mut m = Movie::new(read_bigf(&cur, "movie").map_err(fail)?, "movie").map_err(fail)?;
+        match *step {
+            Step::Timer => {
+                let c = console.ok_or_else(|| format!("step {k}: the timer needs the console's HUD movie"))?;
+                let mut con = Movie::new(read_bigf(c, "console").map_err(fail)?, "console").map_err(fail)?;
+                edit::onslaught_timer(&mut m, &mut con, true, true).map_err(fail)?;
+            }
+            Step::Case {
+                function,
+                key,
+                fallback,
+            } => {
+                edit::add_mode_case(&mut m, function, MODE, key, fallback).map_err(fail)?;
+            }
+            Step::Alias { like, function } => {
+                let funcs = function.map(|f| vec![f.to_owned()]);
+                edit::add_mode_alias(&mut m, MODE, like, funcs.as_deref()).map_err(fail)?;
+            }
+        }
+        cur = m.to_res(m.big, GRAFT_LAYOUT).map_err(fail)?;
+    }
+    Ok(cur)
+}
+
 /// What stage 13 is given.
 #[derive(Debug, Clone)]
 pub struct Args {

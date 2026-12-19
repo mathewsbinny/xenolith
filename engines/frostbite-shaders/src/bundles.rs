@@ -63,14 +63,27 @@ impl TexIndex {
     /// Adds a bundle's textures; a name seen before keeps its first header (the level's own bundles go first).
     pub fn add(&mut self, arc: &Bundle) {
         for e in &arc.entries {
-            let (map, le) = match e.type_name.as_str() {
-                "ITexture" => (&mut self.pc, true),
-                "XenonTexture" => (&mut self.console, false),
-                _ => continue,
-            };
-            if let Some(h) = TexHeader::read(&e.data, le) {
-                map.entry(strip_res(&e.name).into_bytes()).or_insert(h);
+            let _ = self.add_entry(&e.type_name, &e.name, &e.data);
+        }
+    }
+
+    /// Adds one entry (an `ITexture` or `XenonTexture`; any other type is left out) as [`TexIndex::add`] does;
+    /// whether its header is now the one its name finds (a texture's first entry).
+    pub fn add_entry(&mut self, type_name: &str, name: &str, data: &[u8]) -> bool {
+        let (map, le) = match type_name {
+            "ITexture" => (&mut self.pc, true),
+            "XenonTexture" => (&mut self.console, false),
+            _ => return false,
+        };
+        let Some(h) = TexHeader::read(data, le) else {
+            return false;
+        };
+        match map.entry(strip_res(name).into_bytes()) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(h);
+                true
             }
+            std::collections::hash_map::Entry::Occupied(_) => false,
         }
     }
 }
@@ -966,11 +979,6 @@ pub fn onslaught_level(
     drop(xa);
 
     let w = shaderdb::parse(&xenon, 0, true).map_err(|e| format!("xbox shaderdb: {e}"))?;
-    let job_filters: Vec<String> = if filters.is_empty() {
-        vec!["objects/".into(), "characters/".into(), "terrains/".into()]
-    } else {
-        filters.iter().map(|f| f.to_ascii_lowercase()).collect()
-    };
 
     for dx in [9u32, 10, 11] {
         let indices: Vec<usize> = pa
@@ -985,57 +993,82 @@ pub fn onslaught_level(
         }
         for i in indices {
             let db_name = pa.entries[i].name.clone();
-            let base = pa.entries[i].data.clone();
-            let store = shaderdb::merge::ArenaStore::new();
-            let st: &dyn shaderdb::merge::Store<'_> = &&store;
-            let mut db = shaderdb::parse(st.keep(&base), dx, false).map_err(|e| format!("pc dx{dx}: {e}"))?;
-            let only: HashSet<Vec<u8>> = db
-                .entries
-                .iter()
-                .filter(|e| {
-                    let low = e.name.to_ascii_lowercase();
-                    let matches_filter = job_filters.iter().any(|f| low.starts_with(f.as_bytes()));
-                    if !matches_filter {
-                        return false;
-                    }
-                    if !twins.is_empty() {
-                        if twins.contains(&low) {
-                            return false;
-                        }
-                        let mesh = crate::plan::mesh_of(&e.name).to_ascii_lowercase();
-                        if twins.contains(&mesh) {
-                            return false;
-                        }
-                    }
-                    true
-                })
-                .map(|e| e.name.to_vec())
-                .collect();
-            if only.is_empty() {
-                continue;
+            if let Some((data, line, fails)) = onslaught_db(&w, &pa.entries[i].data, dx, filters, twins, &tex)? {
+                log(&format!("{db_name} {line}"));
+                for f in fails {
+                    log(&format!("  {f}"));
+                }
+                pa.entries[i].data = data;
             }
-            let job = crate::translate::Job {
-                dx,
-                filters: job_filters.clone(),
-                only: Some(only),
-                keep_donor: Vec::new(),
-                ..crate::translate::Job::default()
-            };
-            let rep = crate::translate::translate_db(&w, &mut db, st, &job, &tex)?;
-            let sum = Summary {
-                entries: db.entries.len(),
-                programs: db.programs.len(),
-                objects: rep,
-                ..Summary::default()
-            };
-            log(&format!("{db_name} {}", describe(dx, &sum)));
-            for f in failures(&sum) {
-                log(&format!("  {f}"));
-            }
-            pa.entries[i].data = shaderdb::write(&db);
         }
     }
     write(out, &pa)
+}
+
+/// One PC database of an Onslaught level translated as [`onslaught_level`] does (round ONS-PORT-01d: the recipe's
+/// `shdb` op runs it on its own): the console entries (the `filters`' prefixes, default `objects/`, `characters/`,
+/// `terrains/`; no stock `twins` entry or mesh name) of `base`, a Dx`dx` database, translated from the Xbox 360
+/// database `w`. `None` when the database has no such entry (left as it is); else the database, its coverage line and
+/// the coverage failures.
+///
+/// # Errors
+/// A database that does not parse, a translation that fails.
+pub fn onslaught_db(
+    w: &shaderdb::ShaderDb<'_>,
+    base: &[u8],
+    dx: u32,
+    filters: &[String],
+    twins: &HashSet<Vec<u8>>,
+    tex: &dyn Textures,
+) -> Res<Option<(Vec<u8>, String, Vec<String>)>> {
+    let job_filters: Vec<String> = if filters.is_empty() {
+        vec!["objects/".into(), "characters/".into(), "terrains/".into()]
+    } else {
+        filters.iter().map(|f| f.to_ascii_lowercase()).collect()
+    };
+    let store = shaderdb::merge::ArenaStore::new();
+    let st: &dyn shaderdb::merge::Store<'_> = &&store;
+    let mut db = shaderdb::parse(st.keep(base), dx, false).map_err(|e| format!("pc dx{dx}: {e}"))?;
+    let only: HashSet<Vec<u8>> = db
+        .entries
+        .iter()
+        .filter(|e| {
+            let low = e.name.to_ascii_lowercase();
+            let matches_filter = job_filters.iter().any(|f| low.starts_with(f.as_bytes()));
+            if !matches_filter {
+                return false;
+            }
+            if !twins.is_empty() {
+                if twins.contains(&low) {
+                    return false;
+                }
+                let mesh = crate::plan::mesh_of(&e.name).to_ascii_lowercase();
+                if twins.contains(&mesh) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|e| e.name.to_vec())
+        .collect();
+    if only.is_empty() {
+        return Ok(None);
+    }
+    let job = crate::translate::Job {
+        dx,
+        filters: job_filters,
+        only: Some(only),
+        keep_donor: Vec::new(),
+        ..crate::translate::Job::default()
+    };
+    let rep = crate::translate::translate_db(w, &mut db, st, &job, tex)?;
+    let sum = Summary {
+        entries: db.entries.len(),
+        programs: db.programs.len(),
+        objects: rep,
+        ..Summary::default()
+    };
+    Ok(Some((shaderdb::write(&db), describe(dx, &sum), failures(&sum))))
 }
 
 /// A database's coverage line for the proof: entries, programs, shaders by compiler, the checks.
