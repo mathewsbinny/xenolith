@@ -924,15 +924,91 @@ fn range(s: &str) -> Option<(usize, usize)> {
     }
 }
 
+/// What a body takes from the partition it describes rather than from its bases, counted against
+/// [`MAX_BODY_VALUES`] (round ONS-FIX-2, the user's ruling on review finding S1: everything taken from the file
+/// counts): each header word (`w8`, `head`), each new string (an `s` line that is not a `s =` run: text or a GUID
+/// seed), each element head the body writes (`+` new elements and `~` kept containers, whose heads are restated),
+/// and each value after ` : ` (a number list: its numbers). Copies of a base's elements or strings (`=` runs) count
+/// nothing. Lines that do not read count as one each.
+#[must_use]
+pub fn body_count(lines: &[String]) -> usize {
+    let mut n = 0usize;
+    let mut in_tree = false;
+    for l in lines {
+        if !in_tree {
+            if l == "tree" {
+                in_tree = true;
+            } else if l.starts_with("w8 ") || l.starts_with("head ") || (l.starts_with("s ") && !l.starts_with("s =")) {
+                n = n.saturating_add(1);
+            }
+            continue;
+        }
+        let body = l.trim_start_matches(' ');
+        if body.starts_with('=') {
+            continue;
+        }
+        let Ok(toks) = token::split(body) else {
+            n = n.saturating_add(1);
+            continue;
+        };
+        if body.starts_with(['+', '~']) {
+            n = n.saturating_add(1);
+        }
+        if let Some(at) = toks.iter().position(|&t| t == ":") {
+            let val = toks.get(at + 1..).unwrap_or_default();
+            let first = val.first().copied().unwrap_or_default();
+            n = n.saturating_add(if first.starts_with('#') {
+                val.len().saturating_sub(1)
+            } else {
+                val.len()
+            });
+        }
+    }
+    n
+}
+
+/// Whether a body's bases are proven to be the player's own PC or Xbox data: given `proven`, which says so for one
+/// base (the caller knows the recipe's sources). `base new` has no base and proves nothing.
+fn bases_proven(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<bool, String> {
+    let bases = body_bases(lines)?;
+    Ok(!bases.is_empty() && bases.iter().all(proven))
+}
+
+/// The cap check of a derived body (round ONS-FIX-2, review finding S2: Linux origin is not left to the marking
+/// alone). A body marked `origin linux` must be values only ([`values_only`]); any other body that takes more than
+/// [`MAX_BODY_VALUES`] from its partition ([`body_count`]) must have every base proven to be PC or Xbox data
+/// (`proven`), else it is refused. The derive runs it on every body it keeps and again over the written recipes.
+///
+/// # Errors
+/// The body breaks one of those rules (said how), or its `base` / `also` lines do not read.
+pub fn check_cap(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<(), String> {
+    if lines.iter().any(|l| l == "origin linux") {
+        let v = values_only(lines);
+        return if v.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("a Linux-origin body must hold values only: {}", v.join("; ")))
+        };
+    }
+    let n = body_count(lines);
+    if n > MAX_BODY_VALUES && !bases_proven(lines, proven)? {
+        return Err(format!(
+            "the body takes {n} values from its partition (more than {MAX_BODY_VALUES}) and its bases are not all \
+             proven PC or Xbox data"
+        ));
+    }
+    Ok(())
+}
+
 /// What a values-only body may not hold, one line each: raw bytes (`!!`, or a `!` value that is not two bytes),
 /// bytes after the tree other than the closing zero (or none), number lists longer than [`MAX_VALUES`], new strings
 /// longer than [`MAX_STRING_BYTES`] or holding control bytes or bytes that are not UTF-8 (`\xHH`), and more than
-/// [`MAX_BODY_VALUES`] values in all (the per-file cap).
+/// [`MAX_BODY_VALUES`] values in all as [`body_count`] counts them (the per-file cap: values, new strings, written
+/// heads).
 #[must_use]
 pub fn values_only(lines: &[String]) -> Vec<String> {
     let mut v = Vec::new();
     let mut in_tree = false;
-    let mut values = 0usize;
     for (no, l) in lines.iter().enumerate() {
         if !in_tree {
             if l == "tree" {
@@ -958,11 +1034,6 @@ pub fn values_only(lines: &[String]) -> Vec<String> {
         };
         let val = toks.get(at + 1..).unwrap_or_default();
         let first = val.first().copied().unwrap_or_default();
-        values += if first.starts_with('#') {
-            val.len().saturating_sub(1)
-        } else {
-            val.len()
-        };
         if first.starts_with("!!") {
             v.push(format!("line {no}: raw bytes ({} chars)", first.len()));
         } else if let Some(x) = first.strip_prefix('!')
@@ -976,9 +1047,11 @@ pub fn values_only(lines: &[String]) -> Vec<String> {
             v.push(format!("line {no}: a list of {} numbers", val.len() - 1));
         }
     }
+    let values = body_count(lines);
     if values > MAX_BODY_VALUES {
         v.push(format!(
-            "the body holds {values} values in all (at most {MAX_BODY_VALUES} per file)"
+            "the body holds {values} values in all (values, new strings and written heads; at most \
+             {MAX_BODY_VALUES} per file)"
         ));
     }
     v
@@ -1018,14 +1091,48 @@ fn new_string_not_value(arg: &str) -> Option<String> {
     None
 }
 
+/// How many times over its bases' elements (or strings) a body may copy in all with `=` runs (round ONS-FIX-2,
+/// review finding S4): a run may repeat a base element (the derive copies one twice when the target holds it twice),
+/// but not without bound.
+pub const MAX_COPY_FACTOR: usize = 4;
+
+/// What a body may copy beyond [`MAX_COPY_FACTOR`] times its bases (a floor for small bases).
+pub const COPY_SLACK: usize = 1 << 16;
+
+/// An element and its subtree, counted.
+fn elements(d: &Doc, n: NodeId) -> usize {
+    kids(&d.tree, n)
+        .iter()
+        .fold(1usize, |a, &c| a.saturating_add(elements(d, c)))
+}
+
+/// The copy budget of a set of bases: [`MAX_COPY_FACTOR`] times their size, plus [`COPY_SLACK`].
+fn copy_budget(sizes: impl Iterator<Item = usize>) -> usize {
+    sizes
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(MAX_COPY_FACTOR)
+        .saturating_add(COPY_SLACK)
+}
+
 struct Builder<'a> {
     bs: Vec<&'a Doc>,
     m: Vec<Vec<Option<u32>>>,
     first: HashMap<Vec<u8>, u32>,
     count: u32,
+    /// Elements `=` runs may still copy (subtrees counted).
+    budget: std::cell::Cell<usize>,
 }
 
 impl Builder<'_> {
+    /// Takes an element's subtree from the copy budget.
+    fn spend(&self, d: &Doc, n: NodeId) -> Result<(), String> {
+        let left = self.budget.get().checked_sub(elements(d, n)).ok_or_else(|| {
+            format!("the body copies more than {MAX_COPY_FACTOR} times its bases' elements (and {COPY_SLACK})")
+        })?;
+        self.budget.set(left);
+        Ok(())
+    }
+
     fn string(&self, t: &str) -> Result<u32, String> {
         if let Some(i) = t.strip_prefix('@') {
             let i: u32 = i.parse().map_err(|_| format!("a bad string index: {t}"))?;
@@ -1127,6 +1234,7 @@ impl Builder<'_> {
                 let (a, z) = range(r).ok_or_else(|| err(format!("a bad run: {body}")))?;
                 for i in a..=z {
                     let (b, n) = self.base_child(ctx, k, i).map_err(err)?;
+                    self.spend(b, n).map_err(err)?;
                     let m = self.m.get(k).map_or(&[][..], Vec::as_slice);
                     out.push(remap_node(b, n, m).ok_or_else(|| {
                         err(format!(
@@ -1200,6 +1308,59 @@ impl Builder<'_> {
     }
 }
 
+/// A fresh string table's strings (`strings fresh`): base runs (bounded by [`copy_budget`], review finding S4), GUID
+/// seeds and new strings, each with where it comes from.
+fn fresh_strings(p: &Parsed<'_>, bs: &[&Doc]) -> Result<(Vec<Vec<u8>>, Vec<Src>), String> {
+    let mut strings = Vec::new();
+    let mut src = Vec::new();
+    // string runs copy at most MAX_COPY_FACTOR times the bases' strings (review finding S4)
+    let mut left = copy_budget(bs.iter().map(|b| b.strings.len()));
+    for &(no, s) in &p.strings {
+        let err = |e: String| format!("body line {no}: {e}");
+        if let Some(r) = s.strip_prefix('=') {
+            let (k, r) = split_base(r).map_err(err)?;
+            let (a, z) = range(r).ok_or_else(|| err(format!("a bad run: {s}")))?;
+            let b = bs.get(k).ok_or_else(|| err(format!("base {} is not given", k + 1)))?;
+            let n = z
+                .checked_sub(a)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| err(format!("a bad run: {s}")))?;
+            if n > b.strings.len() {
+                return Err(err(format!("base {} has no string {z}", k + 1)));
+            }
+            left = left.checked_sub(n).ok_or_else(|| {
+                err(format!(
+                    "the body copies more than {MAX_COPY_FACTOR} times its bases' strings (and {COPY_SLACK})"
+                ))
+            })?;
+            for i in a..=z {
+                strings.push(
+                    b.strings
+                        .get(i)
+                        .ok_or_else(|| err(format!("base {} has no string {i}", k + 1)))?
+                        .clone(),
+                );
+                src.push(Src::Base(k, i));
+            }
+        } else if let Some(r) = s.strip_prefix("u5 ") {
+            let toks = token::split(r).map_err(err)?;
+            let seed = token::unquote(toks.first().ok_or_else(|| err("a seed missing".into()))?).map_err(err)?;
+            let mut v = match toks.get(1) {
+                Some(px) => token::unquote(px).map_err(err)?,
+                None => Vec::new(),
+            };
+            let seed = String::from_utf8(seed).map_err(|_| err("a seed that is not UTF-8".into()))?;
+            v.extend_from_slice(uuid5(&seed).as_bytes());
+            strings.push(v);
+            src.push(Src::New);
+        } else {
+            strings.push(token::unquote(s).map_err(err)?);
+            src.push(Src::New);
+        }
+    }
+    Ok((strings, src))
+}
+
 /// Applies a delta body to its bases (one per `base` / `also` line; none for `base new`): the partition's bytes.
 ///
 /// # Errors
@@ -1232,39 +1393,7 @@ pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
         let src: Vec<Src> = (0..b.strings.len()).map(|i| Src::Base(0, i)).collect();
         (b.strings.clone(), b.area.clone(), src)
     } else {
-        let mut strings = Vec::new();
-        let mut src = Vec::new();
-        for &(no, s) in &p.strings {
-            let err = |e: String| format!("body line {no}: {e}");
-            if let Some(r) = s.strip_prefix('=') {
-                let (k, r) = split_base(r).map_err(err)?;
-                let (a, z) = range(r).ok_or_else(|| err(format!("a bad run: {s}")))?;
-                let b = bs.get(k).ok_or_else(|| err(format!("base {} is not given", k + 1)))?;
-                for i in a..=z {
-                    strings.push(
-                        b.strings
-                            .get(i)
-                            .ok_or_else(|| err(format!("base {} has no string {i}", k + 1)))?
-                            .clone(),
-                    );
-                    src.push(Src::Base(k, i));
-                }
-            } else if let Some(r) = s.strip_prefix("u5 ") {
-                let toks = token::split(r).map_err(err)?;
-                let seed = token::unquote(toks.first().ok_or_else(|| err("a seed missing".into()))?).map_err(err)?;
-                let mut v = match toks.get(1) {
-                    Some(px) => token::unquote(px).map_err(err)?,
-                    None => Vec::new(),
-                };
-                let seed = String::from_utf8(seed).map_err(|_| err("a seed that is not UTF-8".into()))?;
-                v.extend_from_slice(uuid5(&seed).as_bytes());
-                strings.push(v);
-                src.push(Src::New);
-            } else {
-                strings.push(token::unquote(s).map_err(err)?);
-                src.push(Src::New);
-            }
-        }
+        let (strings, src) = fresh_strings(&p, &bs)?;
         let mut area = fresh_area(&strings);
         area.resize(area.len() + p.pad, 0);
         (strings, area, src)
@@ -1280,11 +1409,18 @@ pub fn apply(bases: &[&[u8]], lines: &[String]) -> Result<Vec<u8>, String> {
     for (i, s) in strings.iter().enumerate() {
         first.entry(s.clone()).or_insert(i as u32);
     }
+    let budget = copy_budget(bs.iter().map(|b| {
+        b.tree
+            .roots()
+            .iter()
+            .fold(0usize, |a, &r| a.saturating_add(elements(b, r)))
+    }));
     let bld = Builder {
         bs: bs.clone(),
         m,
         first,
         count: strings.len() as u32,
+        budget: std::cell::Cell::new(budget),
     };
     let ctx: Vec<Vec<NodeId>> = bs.iter().map(|b| b.tree.roots().to_vec()).collect();
     let mut at = 0;
@@ -1332,6 +1468,27 @@ impl OpHandler for DbxDelta {
                 BaseRef::New | BaseRef::Staged(_) => None,
             })
             .collect()
+    }
+
+    fn check(&self, recipe: &xenolith_recipe::Recipe, entry: &Entry) -> Result<(), String> {
+        let xenolith_recipe::text::Op::Ext { arg, .. } = &entry.op else {
+            return Err("not an extension op".into());
+        };
+        let body = recipe.body(arg).ok_or_else(|| format!("no body `{arg}`"))?;
+        if body.kind != KIND {
+            return Err(format!("body `{arg}` is a `{}` body, not `{KIND}`", body.kind));
+        }
+        let p = parse_body(&body.lines).map_err(|e| format!("body `{arg}`: {e}"))?;
+        if p.linux {
+            let v = values_only(&body.lines);
+            if !v.is_empty() {
+                return Err(format!(
+                    "body `{arg}`: a Linux-origin body must hold values only: {}",
+                    v.join("; ")
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {

@@ -648,3 +648,159 @@ fn a_target_that_leaves_the_out_root_is_refused_before_anything_is_read() {
     assert!(!f.dir.join("escape.toy").exists() && !root.exists() && !stage.exists());
     let _ = fs::remove_dir_all(&f.dir);
 }
+
+/// `refuse` ops: their body check always fails (round ONS-FIX-2, N5).
+struct Refuse;
+
+impl OpHandler for Refuse {
+    fn kind(&self) -> &str {
+        "upper"
+    }
+
+    fn check(&self, _recipe: &Recipe, _entry: &Entry) -> Result<(), String> {
+        Err("a body that does not parse".into())
+    }
+
+    fn produce(&self, _cx: &OpCx<'_>, _entry: &Entry, _out: &mut dyn Write) -> Result<(), String> {
+        Err("never reached".into())
+    }
+}
+
+#[test]
+fn a_body_that_does_not_parse_is_refused_before_any_source_is_read() {
+    // round ONS-FIX-2 (review finding N5): the handler's check runs in step 1
+    let f = Fixture::new("check");
+    let (r, _) = f.recipe();
+    // the sources are gone: a read would fail as a missing source
+    fs::remove_dir_all(&f.stock).unwrap();
+    let root = f.dir.join("o");
+    let stage = f.dir.join("stage");
+    let handlers: [&dyn OpHandler; 1] = [&Refuse];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
+    assert!(!o.written);
+    assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
+    assert_eq!(
+        (o.failures[0].entry.as_str(), o.failures[0].op.as_str()),
+        ("New/upper", "upper")
+    );
+    assert!(o.failures[0].what.contains("does not parse"));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+/// The toy container with a declared size for every entry: its columns' length (`t` is one byte).
+struct Sized;
+
+impl Container for Sized {
+    fn id(&self) -> &str {
+        "toy"
+    }
+
+    fn check(&self, recipe: &Recipe) -> Result<(), String> {
+        Toy.check(recipe)
+    }
+
+    fn open(&self, path: &Path) -> Result<Box<dyn ContainerFile>, String> {
+        Toy.open(path)
+    }
+
+    fn write(&self, recipe: &Recipe, staged: &[Option<(PathBuf, u64)>], out: &mut dyn Write) -> Result<(), String> {
+        Toy.write(recipe, staged, out)
+    }
+
+    fn entry_size(&self, entry: &Entry) -> Option<u64> {
+        Some(entry.meta.len() as u64)
+    }
+}
+
+#[test]
+fn an_op_writing_past_its_declared_size_is_stopped() {
+    // round ONS-FIX-2 (review finding S3): the assembler stops an op's output at the entry's declared size
+    let f = Fixture::new("size");
+    let (r, _) = f.recipe();
+    let root = f.dir.join("o");
+    let stage = f.dir.join("stage");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    let o = assemble(&r, &Sized, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
+    assert!(!o.written);
+    assert_eq!(o.failures.len(), 1, "{:?}", o.failures);
+    assert_eq!(o.failures[0].entry, "New/upper");
+    assert!(o.failures[0].what.contains("declared 1 bytes"), "{}", o.failures[0]);
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn the_callers_stage_folder_is_left_in_place() {
+    // round ONS-FIX-2 (review finding N2): only the process's own `p<pid>` folder is removed
+    let f = Fixture::new("stage");
+    let (r, _) = f.recipe();
+    let stage = f.dir.join("stage");
+    fs::create_dir_all(&stage).unwrap();
+    let root = f.dir.join("out");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
+    assert!(o.ok(), "{:?}", o.failures);
+    assert!(stage.is_dir(), "the caller's folder stays");
+    assert!(!stage.join(format!("p{}", std::process::id())).exists());
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+/// Makes `link` a link to the folder `to`: a junction on Windows, a symbolic link elsewhere.
+fn link_dir(to: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(to, link).is_ok()
+    }
+}
+
+#[test]
+fn a_target_is_not_written_through_a_link_under_the_root() {
+    // round ONS-FIX-2 (review finding N3): a junction under the out root that points outside it
+    let f = Fixture::new("link");
+    let (r, _) = f.recipe();
+    let root = f.dir.join("install");
+    let outside = f.dir.join("outside");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    // the recipe's target is levels/x/level-00.toy: `levels` is the link
+    if !link_dir(&outside, &root.join("levels")) {
+        eprintln!("no link could be made here: skipped");
+        let _ = fs::remove_dir_all(&f.dir);
+        return;
+    }
+    let stage = f.dir.join("stage");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    let e = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap_err();
+    assert!(e.contains("link"), "{e}");
+    assert!(
+        fs::read_dir(&outside).unwrap().next().is_none(),
+        "nothing written outside the root"
+    );
+    // junctions are removed as links, never followed
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/c", "rmdir"])
+        .arg(root.join("levels"))
+        .output();
+    let _ = fs::remove_dir_all(&f.dir);
+}

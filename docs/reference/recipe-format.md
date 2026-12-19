@@ -224,7 +224,11 @@ A value's kind is one hex digit (0 to F, the element's high nibble); a larger ki
 - `strings fresh pad <n>`: `n` at most `MAX_PAD` (64 KiB), refused rather than allocated;
 - tree lines nested at most `frostbite_core::dbxedit::MAX_DEPTH` (256) deep, checked before the applier goes a level
   deeper (a deeper body is an error, not a stack overflow);
-- a base partition whose declared string count is more than its length / 4 is refused before anything is allocated.
+- a base partition whose declared string count is more than its length / 4 is refused before anything is allocated;
+- copy runs (`=a..z` elements, `s =a..z` strings) copy in all at most `MAX_COPY_FACTOR` (4) times the bases' elements
+  (subtrees counted) or strings, plus `COPY_SLACK` (65,536): a run may repeat a base element (the derive copies one
+  twice when the target holds it twice), but a body repeating runs without bound is refused before it fills memory
+  (round ONS-FIX-2, review finding S4). A run whose end is before its start is refused, not read as empty.
 
 **Values only.** A body marked `origin linux` may hold numbers, strings and references, but not:
 - `!!` raw bytes, or a `!` value that is not two bytes (a hex blob);
@@ -235,10 +239,24 @@ A value's kind is one hex digit (0 to F, the element's high nibble); a larger ki
 
 `derive` refuses to write such a body, and the handler refuses to apply one (`values_only` lists every line that
 breaks the rule). This follows the user's ruling of 2026-12-18 on Linux-origin partitions. Since the user's ruling
-on review finding B2 (round ONS-PORT-01f) a body also holds at most `MAX_BODY_VALUES` (256) values in all, counted
-over its number lists and value lines: a Linux-origin partition with more than that is no `dbx` op. Its `run` op
-stays until the round that owns it (the Xbox world route, ONS-PORT-01f; the static cull trees, ONS-CULLTREE-1)
-replaces it.
+on review finding B2 (round ONS-PORT-01f) a body also holds at most `MAX_BODY_VALUES` (256) values in all: a
+Linux-origin partition with more than that is no `dbx` op. Its `run` op stays until the round that owns it (the Xbox
+world route, ONS-PORT-01f; the static cull trees, ONS-CULLTREE-1) replaces it.
+
+**What the cap counts** (`body_count`; the user's ruling on review finding S1, round ONS-FIX-2): everything the body
+takes from the partition it describes rather than from its bases. That is each header word (`w8`, `head`), each new
+string (every `s` line that is not a `s =` run: quoted text or a `u5` GUID seed), each element head the body writes
+(`+` new elements and `~` kept containers, whose tag and attributes the line restates), and each value after ` : `
+(a number list: its numbers; any other value: its tokens). A `+` element with a value counts its head and its value.
+Copies of a base's elements or strings (`=` runs) count nothing. 256 is accepted, 257 refused.
+
+**The cap check** (`check_cap`; review finding S2, round ONS-FIX-2). Linux origin is not left to the body's own
+marking. The derive checks every body it keeps, and again every `dbx` body of the written recipes, whatever its
+marking (`ons_recipe::cap_failures`). A body marked `origin linux` must pass the values-only rule. Any other body that
+takes more than `MAX_BODY_VALUES` from its partition must have every base proven to be the player's PC or Xbox data:
+a `base` / `also` source that is a stock PC bundle, an Xbox file or a ported Xbox bundle, named by its content hash.
+`base new` and staged bases prove nothing. A body that fails is not kept (the partition stays `run`), and the derive
+refuses to write its output when the recheck of the written recipes finds one.
 
 **Choosing bases.** `derive` takes the bases it is given; the caller picks them. The round's proof tool
 (`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
@@ -265,6 +283,16 @@ one pass over each source (see Handlers that read sources).
 ## The `shdb`, `apt` and `conv` ops (round ONS-PORT-01d)
 Three ops of the Onslaught set that run a restored stage on the player's own files. Their bodies name source entries
 (`<src>:<entry>`) and stage table rows; they hold no bytes. Each handler declares what it reads (`OpHandler::reads`).
+
+**Bodies are checked before anything is read** (round ONS-FIX-2, review findings N1 and N5). Each handler's
+`OpHandler::check` reads its body strictly in the assembler's step 2, so a malformed body is a failure named by
+entry and op before any source is read. `apt`: `base` and `steps` once each, a row stage 13's table has, and
+`console` once exactly when the row has the timer step. `conv` (`ons_ops::conv_stage`, the one reader the dispatcher,
+the handlers and the check share): one `stage` line naming a known stage, then only that stage's keys. A single
+key (`src`, `exe`, `from`, `classes`, `mcon`, `mset`) appears at most once. The required ones must be there:
+`havok.550` needs `from` and `classes`; `markv.havok` needs `src` and `exe`; `markv.lod` needs `mcon` and `mset`;
+`markv.set` needs `src`. `classes` and `exe` must name a stock source whose file is `BFBC2Game.exe`. A second
+`stage` line is refused, not silently taken. `shdb`: the limits below.
 
 **`apt`** (`ons_ops::AptOp`): stage 13's movie grafts on one `SwfMovie`.
 
@@ -324,6 +352,20 @@ programs ...
 fix programs 1873 2 1544                                  a reference set by hand: section, record, field, value
 @end
 ```
+
+**Limits** (round ONS-FIX-2, review findings S3 and S5; `ShdbOp::check` and `Body::validate`, before any pool is
+made):
+- at most `MAX_POOLS` (8) pools, of a known kind and with distinct names;
+- a pool that is not `db` names a pool made before it as its base, and each pool is the base of at most one other;
+- a run's end (`first + count`) must fit in `usize` (checked arithmetic, never a wrap or a panic), and a selector
+  `@k` must be below `MAX_SECTION_RECORDS`;
+- the runs write at most `MAX_SECTION_RECORDS` (131,072) records in one section and `MAX_RECORDS` (524,288) in all,
+  counted before anything is pushed;
+- the database stops at the entry's declared size (the FbRB `size` column, `OpCx::declared_size`; `MAX_DB_BYTES`,
+  256 MiB, without one). It is refused when its records alone pass that size, before it is written.
+
+The Onslaught bodies make 4 pools, each the base of one, and write at most 26,386 records in a section and 53,653 in
+all.
 
 A record that names another (a shader its parameter block, binding table and register table; a program its two
 shaders and two parameter blocks; a group its programs) names it by content: the written record with the same bytes
@@ -429,13 +471,22 @@ cause. The report's `world_report` holds the semantic Havok compare of each reso
 DICE's own Linux-vs-PC-client pair as the envelope. `xbox` stays unselected until a live check passes.
 
 **Linux-origin partitions** (`is_linux`, frozen for `onslaught-r1`): `materials_linux`; a partition whose GUID the
-restored port seeded from `opfor-linux:<name>`; every world Havok asset partition of the level. Since round
+restored port seeded from `opfor-linux:<name>` (the GUID is searched for in the whole partition, in either letter
+case; before round ONS-FIX-2 only in the first 64 KiB); every world Havok asset partition of the level. Since round
 ONS-RECIPE-HARDEN a partition is also Linux-origin when it is the *twin* of one seen earlier in the same level
 (`LinuxSeen`): the same entry name, or the same values (a SHA-1 over every non-text value of the tree, in file order,
 with its kind and length; at least 16 values). This marks the `dist` copies of the Linux world partitions
 (`StaticCullTree` ...), which keep the stock GUIDs so the seed test misses them, yet carry the same values. The derive
 lists `levels/<lv>` before `dist/levels/<lv>`, so the `levels` copy is always seen first. Each report row lists its
-twins (`linux_twins`: entry and `name` or `values`), and the report counts them.
+twins (`linux_twins`: entry and `name`, `values` or `shared-values`), and the report counts them.
+
+A copy with one value changed, or under another name, is neither kind of twin. So since round ONS-FIX-2 (review finding
+S2) each Linux-origin partition also keeps its *Linux-only values*: the values it holds that none of its PC / Xbox
+base candidates hold. A later partition of any level that holds at least 16 of them that its own base candidates do
+not hold, and either at least half of them or more than `MAX_BODY_VALUES`, is Linux-origin as well
+(`shared-values`). Within one bundle, the partitions the rules above mark are all found before any twin test, so
+the entry order does not matter. The report's `cap_check` gives the counts of the cap check: dbx bodies, Linux-origin
+ones and their largest count, and the bodies over the cap that pass by their proven bases.
 
 ## Xbox sources (round ONS-PORT-01b)
 `xenolith_recipe::xbox` turns the player's Xbox 360 packages into `xbox` and `port` sources.
@@ -500,13 +551,16 @@ entry of its `xbox` source. Every other kind resolves through `Roots`. `prepare(
    line choose `Report`). The output is `Recipe::out_path(out_root)` (the path rule, checked again).
 1. The container checks the layout and every entry's columns. For FbRB, an `async/ondemand_*` target must have
    DICE's stored on-demand layout.
-2. Every `made` entry is looked up in the store and its SHA-1 checked. Every extension op must have a handler.
-   Missing items are reported before any source is read.
+2. Every `made` entry is looked up in the store and its SHA-1 checked. Every extension op must have a handler, and
+   the handler checks its body (`OpHandler::check`: syntax and limits, round ONS-FIX-2). Missing items and refused
+   bodies are reported before any source is read.
 3. Every source is found. A source that has a hash is hashed and compared.
 4. Each source that `copy` ops use is read once, front to back. Its wanted entries stream into the stage folder and
    are hashed with SHA-1 as they go. A source of any size holds about one 1 MiB chunk plus the inflater's window.
 5. The extension ops run in recipe order into the stage, and each result's SHA-1 is checked. A handler can read
-   earlier staged entries by name, and any source entry.
+   earlier staged entries by name, and any source entry. An op's output stops at the length its entry's columns
+   declare (`Container::entry_size`: FbRB's `size` column, a whole file's length). A byte past it is a failure, and
+   the handler sees the length as `OpCx::declared_size` (round ONS-FIX-2, review finding S3).
 6. The container packs the target into `<out>.assembling` through a hashing writer. The target's digest and length
    are compared with the recipe's.
    - `FileCheck::Require` (every Onslaught install): a mismatch removes the file, and nothing is installed.
@@ -514,6 +568,13 @@ entry of its `xbox` source. Every other kind resolves through `Roots`. `prepare(
      caller chooses it): the file is kept, and the outcome reports whether it matches.
 7. The file is renamed to `<out>`, and the stage folder is emptied. Each process stages in its own `p<pid>` folder
    inside the caller's stage folder, so two installers sharing one stage folder do not clear each other's files.
+   Only the `p<pid>` folder is removed. The caller's folder is removed (when empty) only if this call created it
+   (round ONS-FIX-2, review finding N2).
+
+The target is never written through a link (round ONS-FIX-2, review finding N3). Before and after its folders are
+made, no folder between `out_root` and the target may be a symbolic link or, on Windows, any reparse point (a
+junction). The target's folder, resolved, must lie under `out_root` resolved. A target that is itself a link is
+refused too. `out_root` may itself be a link: that is the caller's choice.
 
 `Outcome::ok()` is true only when the file was written **and** its digest and length are the recipe's
 (`file_identical`): a file kept under `FileCheck::Report` that differs is not ok.

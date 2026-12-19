@@ -92,6 +92,10 @@ impl Container for WholeFile {
         Ok(())
     }
 
+    fn entry_size(&self, entry: &crate::text::Entry) -> Option<u64> {
+        entry.meta.parse().ok()
+    }
+
     fn open(&self, path: &Path) -> Result<Box<dyn ContainerFile>, String> {
         if !path.is_file() {
             return Err(format!("{}: not a file", path.display()));

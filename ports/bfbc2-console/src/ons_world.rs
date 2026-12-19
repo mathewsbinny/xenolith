@@ -455,15 +455,18 @@ impl ConvBody {
     /// Reads a body's lines.
     ///
     /// # Errors
-    /// An unknown key, or no `stage` / `from`.
+    /// An unknown key, a key given twice, or no `stage` / `from`.
     pub fn parse(lines: &[String]) -> Result<Self, String> {
         let (mut stage, mut from, mut classes) = (None, None, None);
         for l in lines {
-            match l.split_once(' ') {
-                Some(("stage", v)) => stage = Some(v.to_owned()),
-                Some(("from", v)) => from = Some(v.to_owned()),
-                Some(("classes", v)) => classes = Some(v.to_owned()),
+            let slot = match l.split_once(' ') {
+                Some(("stage", v)) => (&mut stage, v),
+                Some(("from", v)) => (&mut from, v),
+                Some(("classes", v)) => (&mut classes, v),
                 _ => return Err(format!("conv body line `{l}`")),
+            };
+            if slot.0.replace(slot.1.to_owned()).is_some() {
+                return Err(format!("conv body line `{l}`: its key given twice"));
             }
         }
         Ok(Self {
@@ -1454,6 +1457,10 @@ mod tests {
         assert_eq!(ConvBody::parse(&b.lines()).unwrap(), b);
         assert!(ConvBody::parse(&["stage havok.550".to_owned()]).is_err());
         assert!(ConvBody::parse(&["from X1".to_owned(), "level 3".to_owned()]).is_err());
+        // round ONS-FIX-2 (N1): a key given twice is refused, not the last one taken
+        let mut twice = b.lines();
+        twice.push("stage markv.havok".into());
+        assert!(ConvBody::parse(&twice).unwrap_err().contains("twice"));
     }
 
     #[test]

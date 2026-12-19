@@ -33,7 +33,7 @@
 #![allow(clippy::format_push_string, reason = "SET.toml is a few lines")]
 #![allow(clippy::unnecessary_literal_bound, reason = "the OpHandler trait's signature")]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -389,7 +389,8 @@ impl Write for WriteRef<'_> {
 /// 2026-12-18): `materials_linux`; a partition whose GUID the restored port seeded from `opfor-linux:<name>`; and,
 /// frozen for `onslaught-r1`, every world Havok asset partition of the level (`Levels/ONS_MP_00N/<x>_HavokAsset`,
 /// stage 2's world: the `dist` copies keep the stock GUIDs, so the seed alone misses them, yet they carry the same
-/// Linux number lists as the `levels` copies).
+/// Linux number lists as the `levels` copies). The seed is searched for in the whole partition (round ONS-FIX-2,
+/// review finding S2: not only its first 64 KiB), in either letter case.
 fn is_linux(lv: &str, name: &str, data: &[u8]) -> bool {
     let low = name.to_ascii_lowercase();
     if low.contains("materials_linux") {
@@ -403,7 +404,40 @@ fn is_linux(lv: &str, name: &str, data: &[u8]) -> bool {
     }
     let g = uuid5(&format!("opfor-linux:{low}"));
     let needle = g.as_bytes();
-    data.windows(needle.len()).take(64 * 1024).any(|w| w == needle)
+    data.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// The values of a partition as a set: every element that is neither a container nor text, by its kind and bytes
+/// (as [`values_fingerprint`] reads them). `None` for a partition that does not read.
+fn value_set(data: &[u8]) -> Option<HashSet<u64>> {
+    use frostbite_core::dbx::{CONTAINER, TEXT};
+    use std::hash::{Hash, Hasher};
+    let tree = frostbite_core::dbxedit::read(data).ok()?;
+    let mut out = HashSet::new();
+    for &root in tree.roots() {
+        for node in tree.walk(root) {
+            let kind = tree.kind(node);
+            if kind == CONTAINER || kind == TEXT {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            kind.hash(&mut h);
+            tree.payload(node).hash(&mut h);
+            out.insert(h.finish());
+        }
+    }
+    Some(out)
+}
+
+/// The union of the value sets of some partitions (those that do not read add nothing).
+fn value_union<'d>(parts: impl Iterator<Item = &'d [u8]>) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    for p in parts {
+        if let Some(v) = value_set(p) {
+            out.extend(v);
+        }
+    }
+    out
 }
 
 /// A fingerprint of a partition's values: every element that is neither a container nor text, in file order, with its
@@ -439,32 +473,65 @@ const TWIN_MIN_VALUES: usize = 16;
 /// `dist` copies of the Linux world partitions (`StaticCullTree` ...) keep the stock GUIDs, so the seed test of
 /// [`is_linux`] misses them, yet they carry the same values. [`targets`] lists `levels/<lv>` before
 /// `dist/levels/<lv>`, so the `levels` copy is always seen first.
+///
+/// Round ONS-FIX-2 (review finding S2): a copy with one value changed, or under another name, is neither a name nor
+/// a fingerprint twin, so each Linux-origin partition also keeps its *Linux-only values*: the values it holds that
+/// none of its PC / Xbox base candidates hold. A later partition (any level) that holds at least
+/// [`TWIN_MIN_VALUES`] of one partition's Linux-only values that its own base candidates do not hold, and either at
+/// least half of them or more than [`dbx::MAX_BODY_VALUES`], is Linux-origin as well (`shared-values`).
 #[derive(Default)]
 struct LinuxSeen {
     names: BTreeSet<(String, String)>,
     values: BTreeSet<(String, String)>,
+    /// (partition name, its Linux-only values)
+    unique: Vec<(String, HashSet<u64>)>,
 }
 
 impl LinuxSeen {
-    /// Whether partition `name` of level `lv` is a twin of one already seen; `fp` is filled with its fingerprint
-    /// when one was computed.
-    fn twin(&self, lv: &str, name: &str, data: &[u8], fp: &mut Option<String>) -> Option<&'static str> {
+    /// Whether partition `name` of level `lv` is a twin of one already seen (`bases`: its own base candidates' bytes);
+    /// `fp` is filled with its fingerprint when one was computed.
+    fn twin(&self, lv: &str, name: &str, data: &[u8], bases: &[&[u8]], fp: &mut Option<String>) -> Option<String> {
         if self.names.contains(&(lv.to_owned(), name.to_ascii_lowercase())) {
-            return Some("name");
+            return Some("name".into());
         }
-        if !self.values.iter().any(|(l, _)| l == lv) {
+        if self.values.iter().any(|(l, _)| l == lv) {
+            *fp = values_fingerprint(data);
+            if fp
+                .as_ref()
+                .is_some_and(|f| self.values.contains(&(lv.to_owned(), f.clone())))
+            {
+                return Some("values".into());
+            }
+        }
+        if self.unique.is_empty() {
             return None;
         }
-        *fp = values_fingerprint(data);
-        fp.as_ref()
-            .is_some_and(|f| self.values.contains(&(lv.to_owned(), f.clone())))
-            .then_some("values")
+        let mine = value_set(data)?;
+        let own = value_union(bases.iter().copied());
+        let foreign: Vec<u64> = mine.into_iter().filter(|x| !own.contains(x)).collect();
+        for (of, u) in &self.unique {
+            let shared = foreign.iter().filter(|x| u.contains(x)).count();
+            if shared >= TWIN_MIN_VALUES && (2 * shared >= u.len() || shared > dbx::MAX_BODY_VALUES) {
+                return Some(format!(
+                    "shared-values: {shared} of the {} Linux-only values of {of}",
+                    u.len()
+                ));
+            }
+        }
+        None
     }
 
-    fn add(&mut self, lv: &str, name: &str, data: &[u8], fp: Option<String>) {
+    fn add(&mut self, lv: &str, name: &str, data: &[u8], bases: &[&[u8]], fp: Option<String>) {
         self.names.insert((lv.to_owned(), name.to_ascii_lowercase()));
         if let Some(f) = fp.or_else(|| values_fingerprint(data)) {
             self.values.insert((lv.to_owned(), f));
+        }
+        if let Some(mine) = value_set(data) {
+            let own = value_union(bases.iter().copied());
+            let u: HashSet<u64> = mine.into_iter().filter(|x| !own.contains(x)).collect();
+            if u.len() >= TWIN_MIN_VALUES {
+                self.unique.push((name.to_owned(), u));
+            }
         }
     }
 }
@@ -615,7 +682,12 @@ fn try_bases(
             bases: refs,
             linux,
         };
-        match dbx::derive(&bytes, data, &o) {
+        // round ONS-FIX-2 (S2): every kept body passes the cap check; here every source base is a stock PC or a
+        // ported Xbox partition of the index (proven), `base new` proves nothing
+        match dbx::derive(&bytes, data, &o).and_then(|d| {
+            dbx::check_cap(&d.lines, &|r| matches!(r, BaseRef::Source(..)))?;
+            Ok(d)
+        }) {
             Ok(d) => {
                 if best.as_ref().is_none_or(|(_, _, b)| d.stats.bytes < b.stats.bytes) {
                     *best = Some((kind, locs.iter().map(|l| l.0).collect(), d));
@@ -624,6 +696,104 @@ fn try_bases(
             Err(e) => errs.push(format!("{kind}: {e}")),
         }
     }
+}
+
+/// Round ONS-MAT-1's fallback for a Linux material grid no r1 try reproduced within the values-only rule: the stock
+/// PC sibling `s1` with each of the PC level's later grid revisions `revs` beside it, then (with two or more) with
+/// all of them. Only when nothing was found (`best` empty) and the partition is Linux-origin; `linux` goes to
+/// [`try_bases`] as it is, so the per-body cap applies to these bodies as to any other.
+fn grid_fallback<'b>(
+    name: &str,
+    linux: bool,
+    data: &[u8],
+    s1: Option<&(String, (usize, String), &'b [u8])>,
+    revs: &[(&(usize, String), &'b [u8])],
+    best: &mut Option<(String, Vec<usize>, dbx::Delta)>,
+    errs: &mut Vec<String>,
+) {
+    let (true, true, Some(s1)) = (best.is_none(), linux, s1) else {
+        return;
+    };
+    let mut more = Vec::new();
+    for (l, b) in revs {
+        more.push((
+            format!("{}+revision", s1.0),
+            vec![s1.1.clone(), (*l).clone()],
+            vec![s1.2, *b],
+        ));
+    }
+    if revs.len() > 1 {
+        let all = revs.iter().take(dbx::MAX_BASES - 1);
+        more.push((
+            format!("{}+revisions", s1.0),
+            std::iter::once(s1.1.clone())
+                .chain(all.clone().map(|(l, _)| (*l).clone()))
+                .collect(),
+            std::iter::once(s1.2).chain(all.map(|(_, b)| *b)).collect(),
+        ));
+    }
+    try_bases(name, linux, data, more, best, errs);
+}
+
+/// Every `dbx` body of a written recipe against the cap (round ONS-FIX-2, review finding S2), whatever its marking:
+/// [`dbx::check_cap`] with a base proven when it names a source of the recipe that is a stock PC bundle, an Xbox
+/// file or a ported Xbox bundle, named by its content hash. The derive refuses its output when any body fails.
+#[must_use]
+pub fn cap_failures(r: &Recipe) -> Vec<String> {
+    let proven = |b: &BaseRef| match b {
+        BaseRef::Source(id, _) => r.sources.iter().any(|s| {
+            &s.id == id
+                && s.hash.is_some()
+                && match s.kind {
+                    SourceKind::Stock => s.path.to_ascii_lowercase().ends_with(".fbrb"),
+                    SourceKind::Xbox | SourceKind::Port => true,
+                    // a DICE Linux server file proves nothing; nor does a module's `ported` folder (not hash-pinned
+                    // Xbox data of the player's set)
+                    SourceKind::Ported | SourceKind::Linux => false,
+                }
+        }),
+        BaseRef::New | BaseRef::Staged(_) => false,
+    };
+    r.bodies
+        .iter()
+        .filter(|b| b.kind == dbx::KIND)
+        .filter_map(|b| {
+            dbx::check_cap(&b.lines, &proven)
+                .err()
+                .map(|e| format!("{} body {}: {e}", r.target, b.id))
+        })
+        .collect()
+}
+
+/// The cap check's numbers over a recipe set: dbx bodies, Linux-origin ones and the largest count among them
+/// ([`dbx::body_count`]), and the bodies over the cap that pass by their proven bases (target, body, count, bases).
+fn cap_summary(recipes: &[Recipe]) -> Value {
+    let (mut n, mut linux, mut max_linux) = (0usize, 0usize, 0usize);
+    let mut over = Vec::new();
+    for r in recipes {
+        for b in r.bodies.iter().filter(|b| b.kind == dbx::KIND) {
+            n += 1;
+            let c = dbx::body_count(&b.lines);
+            if b.lines.iter().any(|l| l == "origin linux") {
+                linux += 1;
+                max_linux = max_linux.max(c);
+            } else if c > dbx::MAX_BODY_VALUES {
+                let bases: Vec<&String> = b
+                    .lines
+                    .iter()
+                    .take_while(|l| l.starts_with("base ") || l.starts_with("also "))
+                    .collect();
+                over.push(json!({"target": r.target, "body": b.id, "count": c, "bases": bases}));
+            }
+        }
+    }
+    json!({
+        "dbx_bodies": n,
+        "linux_bodies": linux,
+        "max_linux_count": max_linux,
+        "cap": dbx::MAX_BODY_VALUES,
+        "over_cap_with_proven_bases": over,
+    })
 }
 
 /// Reads entries `(bundle, name)` of the index's bundles, each bundle once.
@@ -875,17 +1045,40 @@ fn derive_bundle(
     }
     let base_bytes = read_entries(ix, &want)?;
     let mut linux_twins = Vec::new();
+    // Linux origin, in two passes (round ONS-FIX-2): the partitions the rules of `is_linux` mark first, all of them,
+    // so a twin test in this bundle sees every one whatever the entry order; then the twins
+    let own_bases = |i: &usize| -> Vec<&[u8]> {
+        let c = cand_of.get(i).map_or(&[][..], Vec::as_slice).iter().map(|(_, l)| l);
+        let r = rev_of.get(i).map_or(&[][..], Vec::as_slice).iter();
+        c.chain(r)
+            .filter_map(|l| base_bytes.get(l).map(Vec::as_slice))
+            .collect()
+    };
+    let mut linux_of: HashMap<usize, bool> = HashMap::new();
+    for (i, data) in &dbx_made {
+        let name = header.entries.get(*i).map_or("", |e| e.name.as_str());
+        let linux = is_linux(lv, name, data);
+        if linux {
+            seen.add(lv, name, data, &own_bases(i), None);
+        }
+        linux_of.insert(*i, linux);
+    }
+    for (i, data) in &dbx_made {
+        if linux_of.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let name = header.entries.get(*i).map_or("", |e| e.name.as_str());
+        let bases = own_bases(i);
+        let mut fp = None;
+        if let Some(why) = seen.twin(lv, name, data, &bases, &mut fp) {
+            linux_twins.push(json!({"entry": name, "by": why}));
+            seen.add(lv, name, data, &bases, fp);
+            linux_of.insert(*i, true);
+        }
+    }
     for (i, data) in &dbx_made {
         let name = header.entries.get(*i).map_or_else(String::new, |e| e.name.clone());
-        let mut linux = is_linux(lv, &name, data);
-        let mut fp = None;
-        if !linux && let Some(why) = seen.twin(lv, &name, data, &mut fp) {
-            linux = true;
-            linux_twins.push(json!({"entry": name, "by": why}));
-        }
-        if linux {
-            seen.add(lv, &name, data, fp);
-        }
+        let linux = linux_of.get(i).copied().unwrap_or(false);
         let singles: Vec<(String, (usize, String), &[u8])> = cand_of
             .get(i)
             .map_or(&[][..], Vec::as_slice)
@@ -917,36 +1110,13 @@ fn derive_bundle(
         // round ONS-MAT-1: a Linux material grid that no r1 try reproduces within the values-only rule is tried
         // against its stock PC sibling with the PC level's later grid revisions beside it (`grid_revisions`); only
         // then, so every partition r1 already derives keeps its body
-        if best.is_none()
-            && linux
-            && let Some(s1) = s1
-        {
-            let revs: Vec<(&(usize, String), &[u8])> = rev_of
-                .get(i)
-                .map_or(&[][..], Vec::as_slice)
-                .iter()
-                .filter_map(|l| base_bytes.get(l).map(|b| (l, b.as_slice())))
-                .collect();
-            let mut more = Vec::new();
-            for (l, b) in &revs {
-                more.push((
-                    format!("{}+revision", s1.0),
-                    vec![s1.1.clone(), (*l).clone()],
-                    vec![s1.2, *b],
-                ));
-            }
-            if revs.len() > 1 {
-                let all = revs.iter().take(dbx::MAX_BASES - 1);
-                more.push((
-                    format!("{}+revisions", s1.0),
-                    std::iter::once(s1.1.clone())
-                        .chain(all.clone().map(|(l, _)| (*l).clone()))
-                        .collect(),
-                    std::iter::once(s1.2).chain(all.map(|(_, b)| *b)).collect(),
-                ));
-            }
-            try_bases(&name, linux, data, more, &mut best, &mut errs);
-        }
+        let revs: Vec<(&(usize, String), &[u8])> = rev_of
+            .get(i)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|l| base_bytes.get(l).map(|b| (l, b.as_slice())))
+            .collect();
+        grid_fallback(&name, linux, data, s1, &revs, &mut best, &mut errs);
         let slot = pending.get_mut(*i).ok_or("entry index")?;
         if let Some((kind, bases, d)) = best {
             *base_kinds.entry(kind).or_default() += 1;
@@ -964,14 +1134,20 @@ fn derive_bundle(
                 },
             );
             let refused = linux && plain.is_ok();
+            // round ONS-FIX-2 (S2): a partition of no marked origin whose only body is over the cap without a
+            // proven base
+            let cap_refused = !linux && errs.iter().any(|x| x.contains("not all proven"));
             let rk = classify_run(&e.type_name, &name, refused);
             exceptions.push(json!({
                 "entry": name,
                 "bytes": data.len(),
                 "linux_origin": linux,
                 "values_only_refusal": refused,
+                "cap_refusal": cap_refused,
                 "root_cause": if refused {
-                    "a Linux-origin partition breaking the values-only rule (lists of at most MAX_VALUES=256, bodies of at most MAX_BODY_VALUES=256 values): kept refused by the user's rulings"
+                    "a Linux-origin partition breaking the values-only rule (lists of at most MAX_VALUES=256, bodies of at most MAX_BODY_VALUES=256 values, new strings and written heads counted): kept refused by the user's rulings"
+                } else if cap_refused {
+                    "a body over MAX_BODY_VALUES=256 whose bases are not proven PC or Xbox data (the S2 cap check)"
                 } else {
                     "no base reproduces it"
                 },
@@ -1684,6 +1860,18 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             ));
         }
     }
+    // round ONS-FIX-2 (S2): every dbx body recounted against the cap, whatever its marking; the derive refuses its
+    // output when one fails
+    let cap_fail: Vec<String> = read_back.iter().flat_map(cap_failures).collect();
+    if !cap_fail.is_empty() {
+        return Err(format!(
+            "the cap check refuses {} dbx bodies: {}",
+            cap_fail.len(),
+            cap_fail.join("; ")
+        ));
+    }
+    let cap_report = cap_summary(&read_back);
+    log(&format!("cap check: {cap_report}"));
     let refs: Vec<&Recipe> = read_back.iter().collect();
     let prep = sources.prepare(&refs, a.inputs)?;
     if !prep.ok() {
@@ -1817,6 +2005,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         "recipe_bytes": raw_total,
         "recipe_gz": gz_total,
         "linux_twins": linux_twins,
+        "cap_check": cap_report,
         "ports": ports,
         "source_keying": "every source names its content SHA-256 (xbox: the inner file; port: the ported output); a package other than the pinned one serves a source when its file hashes the same (the user's ruling of 2026-12-18; acceptance UI: 01g)",
         "alternates": alternates,
@@ -1836,6 +2025,212 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use frostbite_core::dbx::NUMBERS;
+    use frostbite_core::dbx::edit::{EditDbx, varint_bytes};
+
+    /// A synthetic partition (no EA data): one instance with a 4-byte number field per value, named `F<k>`.
+    fn part(guid: &str, values: &[u32]) -> Vec<u8> {
+        let mut d = EditDbx::new();
+        d.intern(b"");
+        let p = d.new_node(
+            b"partition",
+            frostbite_core::dbx::CONTAINER,
+            &[(b"guid", guid.as_bytes())],
+            b"",
+            vec![],
+        );
+        d.roots_mut().push(p);
+        let i = d.new_node(
+            b"instance",
+            frostbite_core::dbx::CONTAINER,
+            &[(b"guid", b"I"), (b"type", b"T")],
+            b"",
+            vec![],
+        );
+        d.children_mut(p).unwrap().push(i);
+        for (k, v) in values.iter().enumerate() {
+            let mut raw = varint_bytes(1);
+            raw.extend(varint_bytes(4));
+            raw.extend_from_slice(&v.to_be_bytes());
+            let name = format!("F{k}");
+            let f = d.new_node(b"field", NUMBERS, &[(b"name", name.as_bytes())], b"", raw);
+            d.children_mut(i).unwrap().push(f);
+        }
+        d.write().unwrap()
+    }
+
+    #[test]
+    fn the_linux_seed_is_found_past_the_first_64_kib() {
+        // review finding S2: the seeded GUID string may sit anywhere in the partition
+        let name = "Levels/ONS_MP_002/StaticCullTree.dbx";
+        let g = uuid5(&format!("opfor-linux:{}", name.to_ascii_lowercase()));
+        let mut data = vec![0u8; 200 * 1024];
+        data.extend_from_slice(g.to_ascii_lowercase().as_bytes());
+        assert!(is_linux("ons_mp_002", name, &data));
+        assert!(!is_linux("ons_mp_002", name, &data[..200 * 1024]));
+    }
+
+    #[test]
+    fn a_linux_copy_with_a_value_changed_or_renamed_is_still_a_twin() {
+        // review finding S2 (a): a `dist` copy of a Linux partition with one value changed, under another name
+        let base: Vec<u32> = (0..40).collect();
+        let mut linux = base.clone();
+        linux.extend(1000..1060); // 60 Linux-only values
+        let b = part("B", &base);
+        let l = part("L", &linux);
+        let mut seen = LinuxSeen::default();
+        seen.add(
+            "ons_mp_002",
+            "Levels/ONS_MP_002/X_HavokAsset.dbx",
+            &l,
+            &[b.as_slice()],
+            None,
+        );
+        let mut copy = linux.clone();
+        copy[45] = 7_777_777;
+        let t = part("T", &copy);
+        let mut fp = None;
+        let why = seen
+            .twin(
+                "ons_mp_002",
+                "Levels/ONS_MP_002/Other.dbx",
+                &t,
+                &[b.as_slice()],
+                &mut fp,
+            )
+            .unwrap();
+        assert!(why.starts_with("shared-values"), "{why}");
+        // another level's copy as well
+        assert!(
+            seen.twin(
+                "ons_mp_008",
+                "Levels/ONS_MP_008/Other.dbx",
+                &t,
+                &[b.as_slice()],
+                &mut None
+            )
+            .is_some()
+        );
+        // the PC partition itself is not; nor one whose own bases hold those values (they are PC / Xbox data there)
+        assert!(
+            seen.twin("ons_mp_002", "Levels/ONS_MP_002/B.dbx", &b, &[b.as_slice()], &mut None)
+                .is_none()
+        );
+        assert!(
+            seen.twin("ons_mp_002", "Levels/ONS_MP_002/Y.dbx", &t, &[l.as_slice()], &mut None)
+                .is_none()
+        );
+        // a few shared values (under TWIN_MIN_VALUES) are a coincidence, not a copy
+        let mut few = base.clone();
+        few.extend(1000..1010);
+        let f = part("F", &few);
+        assert!(
+            seen.twin("ons_mp_002", "Levels/ONS_MP_002/Z.dbx", &f, &[b.as_slice()], &mut None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_materials_linux_fallback_is_capped() {
+        // review finding N4: a material grid found with revision bases is still Linux-origin and capped
+        let name = "Levels/MP_005/materials_linux.dbx";
+        let stock: Vec<u32> = (0..20).collect();
+        let s1b = part("G", &stock);
+        let rev = part("G", &(0..30).collect::<Vec<_>>());
+        let s1 = (
+            "stock-sibling".to_owned(),
+            (1usize, "levels/mp_005/materials_win32.dbx".to_owned()),
+            s1b.as_slice(),
+        );
+        let rl = (2usize, "levels/mp_005gr/materials_win32.dbx".to_owned());
+        let revs = [(&rl, rev.as_slice())];
+        // over the cap: 300 new values (each a written head and its number)
+        let big = part("G", &(0..330).collect::<Vec<_>>());
+        let (mut best, mut errs) = (None, Vec::new());
+        grid_fallback(name, true, &big, Some(&s1), &revs, &mut best, &mut errs);
+        assert!(best.is_none());
+        assert!(
+            !errs.is_empty() && errs.iter().all(|e| e.contains("values only")),
+            "{errs:?}"
+        );
+        // within it: a body, marked Linux-origin
+        let small = part("G", &(0..32).collect::<Vec<_>>());
+        let (mut best, mut errs) = (None, Vec::new());
+        grid_fallback(name, true, &small, Some(&s1), &revs, &mut best, &mut errs);
+        let (kind, _, d) = best.unwrap();
+        assert!(kind.ends_with("+revision"), "{kind}");
+        assert!(d.lines.iter().any(|l| l == "origin linux"));
+        // not Linux-origin, or something already found: the fallback does not run
+        let (mut best, mut errs) = (None, Vec::new());
+        grid_fallback(name, false, &small, Some(&s1), &revs, &mut best, &mut errs);
+        assert!(best.is_none() && errs.is_empty());
+    }
+
+    #[test]
+    fn every_dbx_body_is_recounted_against_the_cap() {
+        // review finding S2: the check after the derive, whatever the body's marking
+        let file = Digest::new(HashAlgo::Sha256, &"a".repeat(64));
+        let mut r = Recipe::new(FAMILY, "levels/ons_mp_002/level-00.fbrb", file.clone(), 1, "zipped=1");
+        let src = |id: &str, kind: SourceKind, path: &str, hash: bool| Source {
+            id: id.into(),
+            kind,
+            path: path.into(),
+            hash: hash.then(|| file.clone()),
+        };
+        r.sources = vec![
+            src("S1", SourceKind::Stock, "Package/levels/mp_002/level-00.fbrb", true),
+            src(
+                "X1",
+                SourceKind::Xbox,
+                "454108A800000003:levels/ons_mp_002/level-00.fbrb",
+                true,
+            ),
+            src("P1", SourceKind::Port, "X1", true),
+            src("S2", SourceKind::Stock, "Package/x.fbrb", false),
+            src("L1", SourceKind::Linux, "levels/x.dbx", true),
+        ];
+        let body = |base: &str, linux: bool, n: usize| {
+            let mut l = vec![format!("base {base}")];
+            if linux {
+                l.push("origin linux".into());
+            }
+            l.push("strings fresh".into());
+            l.push("s a".into());
+            l.push("tree".into());
+            l.extend((0..n).map(|_| " +a : 1".to_owned()));
+            l
+        };
+        let add = |r: &mut Recipe, id: &str, lines: Vec<String>| {
+            r.bodies.push(Body {
+                id: id.into(),
+                kind: dbx::KIND.into(),
+                lines,
+            });
+        };
+        // 200 written heads with a value each: 401 counted
+        add(&mut r, "D1", body("S1:Levels/MP_002.dbx", false, 200));
+        add(&mut r, "D2", body("P1:Levels/ONS_MP_002.dbx", false, 200));
+        assert!(cap_failures(&r).is_empty(), "{:?}", cap_failures(&r));
+        add(&mut r, "D3", body("new", false, 200));
+        add(&mut r, "D4", body("S2:a.dbx", false, 200));
+        add(&mut r, "D5", body("L1:a.dbx", false, 200));
+        add(&mut r, "D6", body("=Levels/A.dbx", false, 200));
+        add(&mut r, "D7", body("S1:Levels/MP_002.dbx", true, 200));
+        // small bodies pass whatever their bases
+        add(&mut r, "D8", body("new", false, 10));
+        add(&mut r, "D9", body("new", true, 10));
+        let f = cap_failures(&r);
+        let ids: Vec<&str> = f
+            .iter()
+            .map(|x| x.split(" body ").nth(1).unwrap().split(':').next().unwrap())
+            .collect();
+        assert_eq!(ids, ["D3", "D4", "D5", "D6", "D7"], "{f:?}");
+        assert!(f[0].contains("not all proven"));
+        assert!(f[4].contains("values only"));
+        let s = cap_summary(std::slice::from_ref(&r));
+        assert_eq!(s["linux_bodies"], 2);
+        assert_eq!(s["over_cap_with_proven_bases"].as_array().unwrap().len(), 6);
+    }
 
     #[test]
     fn grid_revisions_are_the_pc_level_variants_stock_grids() {

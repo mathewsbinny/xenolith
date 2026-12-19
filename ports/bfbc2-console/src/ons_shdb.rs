@@ -72,6 +72,20 @@ const GROUPS: usize = 10;
 /// Runs on one text line at most (the lines stay short).
 const RUNS_PER_LINE: usize = 10;
 
+/// The most pools a body may make (round ONS-FIX-2, review finding S3; the Onslaught bodies make 4). Each pool that
+/// is not `db` runs a whole stage and keeps its database in memory.
+pub const MAX_POOLS: usize = 8;
+/// The most records a body's runs may write in one section (the largest Onslaught section holds 26,386; a group
+/// names its programs with 16-bit indices).
+pub const MAX_SECTION_RECORDS: usize = 1 << 17;
+/// The most records a body's runs may write in all (the largest Onslaught body writes 53,653).
+pub const MAX_RECORDS: usize = 1 << 19;
+/// The largest database a body may write when the entry declares no size (an entry's declared size bounds it
+/// otherwise).
+pub const MAX_DB_BYTES: usize = 256 << 20;
+/// The pool kinds.
+pub const POOL_KINDS: [&str; 4] = ["db", "merge", "markv", "xlat"];
+
 type Key = [u8; 20];
 type Res<T> = Result<T, String>;
 
@@ -213,27 +227,59 @@ impl Occ {
             .ok_or_else(|| format!("{}: a record named that is not written before it", SECTIONS[sec]))?;
         let i = match occ {
             None => l.last(),
-            Some(n) => l.get(l.len().saturating_sub(n + 1)),
+            // `@n` counts back from the last; a content with fewer occurrences takes its first
+            Some(n) => l.get(n.checked_add(1).map_or(0, |m| l.len().saturating_sub(m))),
         };
         i.and_then(|&i| u32::try_from(i).ok())
             .ok_or_else(|| "an empty occurrence list".to_owned())
     }
 }
 
-/// The database a plan writes from its pools.
+/// The records a plan's runs write, per section and in all, checked against [`MAX_SECTION_RECORDS`] and
+/// [`MAX_RECORDS`] (round ONS-FIX-2, review finding S3: a run may repeat a whole pool section, so the counts are
+/// bounded before anything is pushed).
 ///
 /// # Errors
-/// A run past its pool's section, a reference to a record not written before it, a fix past its section.
+/// A count past a limit (or past `usize`).
+pub fn plan_records(plan: &Plan) -> Res<usize> {
+    let mut all = 0usize;
+    for (sec, runs) in plan.runs.iter().enumerate() {
+        let mut n = 0usize;
+        for r in runs {
+            n = n
+                .checked_add(r.len)
+                .filter(|&n| n <= MAX_SECTION_RECORDS)
+                .ok_or_else(|| format!("{}: more than {MAX_SECTION_RECORDS} records", SECTIONS[sec]))?;
+        }
+        all = all
+            .checked_add(n)
+            .filter(|&a| a <= MAX_RECORDS)
+            .ok_or_else(|| format!("more than {MAX_RECORDS} records in all"))?;
+    }
+    if plan.fixes.len() > MAX_RECORDS {
+        return Err(format!("more than {MAX_RECORDS} fixes"));
+    }
+    Ok(all)
+}
+
+/// The database a plan writes from its pools, at most `limit` bytes long (the entry's declared size).
+///
+/// # Errors
+/// A run past its pool's section (or past `usize`), more records than [`plan_records`] allows, a reference to a
+/// record not written before it, a fix past its section, a database longer than `limit`.
 #[allow(clippy::too_many_lines, reason = "the sections, in order")]
-pub fn compose(pools: &[ShaderDb<'_>], keys: &[[Vec<Key>; 11]], plan: &Plan) -> Res<Vec<u8>> {
+pub fn compose(pools: &[ShaderDb<'_>], keys: &[[Vec<Key>; 11]], plan: &Plan, limit: usize) -> Res<Vec<u8>> {
+    plan_records(plan)?;
     let mut occ = Occ::new();
     let each = |sec: usize, f: &mut dyn FnMut(usize, usize, Option<usize>) -> Res<()>| -> Res<()> {
         for r in &plan.runs[sec] {
             let p = pools.get(r.pool).ok_or("a run names no pool")?;
-            if r.start + r.len > section_len(p, sec) {
-                return Err(format!("{}: a run past its pool's section", SECTIONS[sec]));
-            }
-            for i in r.start..r.start + r.len {
+            let end = r
+                .start
+                .checked_add(r.len)
+                .filter(|&e| e <= section_len(p, sec))
+                .ok_or_else(|| format!("{}: a run past its pool's section", SECTIONS[sec]))?;
+            for i in r.start..end {
                 f(r.pool, i, r.occ)?;
             }
         }
@@ -344,8 +390,10 @@ pub fn compose(pools: &[ShaderDb<'_>], keys: &[[Vec<Key>; 11]], plan: &Plan) -> 
             }
             PROGRAMS => {
                 let r = programs.get_mut(i).ok_or_else(bad)?;
-                let at = 0x20 + 4 * field;
-                r.get_mut(at..at + 4).ok_or_else(bad)?.copy_from_slice(&v.to_le_bytes());
+                let at = field.checked_mul(4).and_then(|x| x.checked_add(0x20)).ok_or_else(bad)?;
+                r.get_mut(at..at.checked_add(4).ok_or_else(bad)?)
+                    .ok_or_else(bad)?
+                    .copy_from_slice(&v.to_le_bytes());
             }
             GROUPS => {
                 let g = groups.get_mut(i).ok_or_else(bad)?;
@@ -357,6 +405,21 @@ pub fn compose(pools: &[ShaderDb<'_>], keys: &[[Vec<Key>; 11]], plan: &Plan) -> 
     let [params, bindings, regs] = leaf;
     let [vs, ps] = shaders;
     let [entries, fragments, parts] = names;
+    // the records' own bytes, which the file holds at the least: past `limit`, nothing is written
+    let least = params
+        .iter()
+        .chain(&bindings)
+        .chain(&regs)
+        .chain(&layouts)
+        .map(|x| x.len())
+        .chain(vs.iter().chain(&ps).map(|s| s.code.len()))
+        .chain(entries.iter().chain(&fragments).chain(&parts).map(|n| n.name.len()))
+        .fold(0usize, usize::saturating_add);
+    if least > limit {
+        return Err(format!(
+            "the database would be more than {limit} bytes (the entry's size)"
+        ));
+    }
     let db = ShaderDb {
         big_endian: false,
         version: plan.version,
@@ -374,7 +437,14 @@ pub fn compose(pools: &[ShaderDb<'_>], keys: &[[Vec<Key>; 11]], plan: &Plan) -> 
         parts,
         groups,
     };
-    Ok(shaderdb::write(&db))
+    let out = shaderdb::write(&db);
+    if out.len() > limit {
+        return Err(format!(
+            "the database is {} bytes, more than {limit} (the entry's size)",
+            out.len()
+        ));
+    }
+    Ok(out)
 }
 
 /// The one selector that gives each of a record's reference fields (section, content, index) its record, if there is
@@ -733,7 +803,50 @@ impl Body {
                 }
             }
         }
+        b.validate()?;
         Ok(b)
+    }
+
+    /// The body's limits (round ONS-FIX-2, review finding S3), checked before any pool is made: at most
+    /// [`MAX_POOLS`] pools of a known kind with distinct names; a pool that is not `db` names a pool made before it,
+    /// and each pool is the base of at most one other; runs within `usize` and within [`plan_records`]' limits; a
+    /// selector no deeper than a section can be.
+    ///
+    /// # Errors
+    /// The first limit broken.
+    pub fn validate(&self) -> Res<()> {
+        if self.pools.len() > MAX_POOLS {
+            return Err(format!("{} pools (at most {MAX_POOLS})", self.pools.len()));
+        }
+        let mut based: HashSet<&str> = HashSet::new();
+        for (i, p) in self.pools.iter().enumerate() {
+            if !POOL_KINDS.contains(&p.how.as_str()) {
+                return Err(format!("pool `{}`: unknown kind `{}`", p.name, p.how));
+            }
+            let earlier = self.pools.get(..i).unwrap_or_default();
+            if earlier.iter().any(|q| q.name == p.name) {
+                return Err(format!("pool `{}` is made twice", p.name));
+            }
+            if p.how != "db" {
+                if !earlier.iter().any(|q| q.name == p.arg) {
+                    return Err(format!("pool `{}`: its base `{}` is not made before it", p.name, p.arg));
+                }
+                if !based.insert(p.arg.as_str()) {
+                    return Err(format!("pool `{}` is the base of more than one pool", p.arg));
+                }
+            }
+        }
+        for (sec, runs) in self.plan.runs.iter().enumerate() {
+            for r in runs {
+                if r.start.checked_add(r.len).is_none() {
+                    return Err(format!("{}: a run past `usize`", SECTIONS[sec]));
+                }
+                if r.occ.is_some_and(|o| o >= MAX_SECTION_RECORDS) {
+                    return Err(format!("{}: a selector past any section", SECTIONS[sec]));
+                }
+            }
+        }
+        plan_records(&self.plan).map(|_| ())
     }
 
     /// Every source entry (`(source id, entry)`) the body reads.
@@ -919,15 +1032,17 @@ pub fn make_pools(body: &Body, read: &Reader<'_>, tex: Option<&dyn Textures>) ->
     Ok(out)
 }
 
-/// The database a body writes.
+/// The database a body writes, at most `limit` bytes (the entry's declared size; [`MAX_DB_BYTES`] without one).
 ///
 /// # Errors
-/// As [`make_pools`] and [`compose`].
-pub fn produce(body: &Body, read: &Reader<'_>) -> Res<Vec<u8>> {
+/// As [`Body::validate`], [`make_pools`] and [`compose`].
+pub fn produce(body: &Body, read: &Reader<'_>, limit: Option<u64>) -> Res<Vec<u8>> {
+    body.validate()?;
+    let limit = limit.map_or(MAX_DB_BYTES, |l| usize::try_from(l).unwrap_or(usize::MAX));
     let made = make_pools(body, read, None)?;
     let pools: Vec<ShaderDb<'_>> = made.iter().map(|d| parse_pc(d, body.dx)).collect::<Res<_>>()?;
     let keys: Vec<[Vec<Key>; 11]> = pools.iter().map(keys_of).collect::<Res<_>>()?;
-    compose(&pools, &keys, &body.plan)
+    compose(&pools, &keys, &body.plan, limit)
 }
 
 /// The derive's half: the plan for `target` over the pools made from `body` (its plan empty), checked by
@@ -940,7 +1055,7 @@ pub fn plan_for(body: &Body, made: &[Vec<u8>], target: &[u8]) -> Res<Plan> {
     let keys: Vec<[Vec<Key>; 11]> = pools.iter().map(keys_of).collect::<Res<_>>()?;
     let t = parse_pc(target, body.dx)?;
     let plan = decompose(&t, &keys)?;
-    let again = compose(&pools, &keys, &plan)?;
+    let again = compose(&pools, &keys, &plan, target.len())?;
     if again != target {
         return Err("the composition does not give the database back".into());
     }
@@ -980,9 +1095,23 @@ impl OpHandler for ShdbOp {
     }
 
     fn reads(&self, recipe: &Recipe, entry: &Entry) -> Vec<(String, String)> {
+        // a body that does not parse is refused by `check` before anything is read
         body_of(recipe, entry)
             .and_then(|b| Body::parse(&b.lines).ok())
             .map_or_else(Vec::new, |b| b.reads())
+    }
+
+    fn check(&self, recipe: &Recipe, entry: &Entry) -> Result<(), String> {
+        let Op::Ext { arg, .. } = &entry.op else {
+            return Err("not an extension op".into());
+        };
+        let raw = recipe.body(arg).ok_or_else(|| format!("no body `{arg}`"))?;
+        if raw.kind != KIND {
+            return Err(format!("body `{arg}` is a `{}` body, not `{KIND}`", raw.kind));
+        }
+        Body::parse(&raw.lines)
+            .map(|_| ())
+            .map_err(|e| format!("body `{arg}`: {e}"))
     }
 
     fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
@@ -1000,7 +1129,7 @@ impl OpHandler for ShdbOp {
             cx.read_source_entry(src, n, &mut v)?;
             Ok(v)
         };
-        let bytes = produce(&body, &read).map_err(|e| format!("body `{arg}`: {e}"))?;
+        let bytes = produce(&body, &read, cx.declared_size()).map_err(|e| format!("body `{arg}`: {e}"))?;
         out.write_all(&bytes).map_err(|e| e.to_string())
     }
 }
@@ -1043,6 +1172,109 @@ mod tests {
         assert!(reads.contains(&("S2".to_owned(), "Levels/MP_001/Shaders/Dx10_Single.res".to_owned())));
         assert!(Body::parse(&["params q.0+1".to_owned()]).is_err());
         assert!(Body::parse(&["bogus 1".to_owned()]).is_err());
+    }
+
+    fn plan_of(lines: &[&str]) -> Plan {
+        let mut v = vec!["dx 9".to_owned(), "head 120 0".into(), "pool b db S1:a.res".into()];
+        v.extend(lines.iter().map(|s| (*s).to_owned()));
+        Body::parse(&v).unwrap().plan
+    }
+
+    #[test]
+    fn compose_refuses_runs_and_fixes_past_their_sections_and_output_past_its_size() {
+        // review findings S3 / S5: a pool of two 100-byte parameter blocks
+        let block = [7u8; 100];
+        let db = ShaderDb {
+            params: vec![&block, &block[..99]],
+            ..ShaderDb::default()
+        };
+        let keys = vec![keys_of(&db).unwrap()];
+        let pools = [db];
+        let ok = plan_of(&["params b.0+2"]);
+        assert!(compose(&pools, &keys, &ok, 1 << 20).is_ok());
+        // a run past its section, and one whose end is past usize (built by hand: the parser refuses it)
+        let e = compose(&pools, &keys, &plan_of(&["params b.1+2"]), 1 << 20).unwrap_err();
+        assert!(e.contains("past its pool's section"), "{e}");
+        let mut wrap = ok.clone();
+        wrap.runs[PARAMS] = vec![Run {
+            pool: 0,
+            start: 1,
+            len: usize::MAX,
+            occ: None,
+        }];
+        let e = compose(&pools, &keys, &wrap, 1 << 20).unwrap_err();
+        assert!(e.contains("records") || e.contains("past its pool's section"), "{e}");
+        // a fix past its section, a fix field past any program record
+        let mut fix = ok.clone();
+        fix.fixes = vec![(VS, 0, 0, 1)];
+        assert!(
+            compose(&pools, &keys, &fix, 1 << 20)
+                .unwrap_err()
+                .contains("past its section")
+        );
+        fix.fixes = vec![(PROGRAMS, 0, usize::MAX, 1)];
+        assert!(
+            compose(&pools, &keys, &fix, 1 << 20)
+                .unwrap_err()
+                .contains("past its section")
+        );
+        // the output stops at the entry's size: refused before the database is written
+        let e = compose(&pools, &keys, &ok, 150).unwrap_err();
+        assert!(e.contains("more than 150"), "{e}");
+        // a whole section repeated past the record limit is refused before anything is pushed
+        let mut many = ok;
+        many.runs[PARAMS] = (0..=MAX_SECTION_RECORDS / 2)
+            .map(|_| Run {
+                pool: 0,
+                start: 0,
+                len: 2,
+                occ: None,
+            })
+            .collect();
+        assert!(
+            compose(&pools, &keys, &many, usize::MAX)
+                .unwrap_err()
+                .contains("records")
+        );
+    }
+
+    #[test]
+    fn a_selector_past_usize_takes_the_first_not_a_panic() {
+        // review finding S5: `n + 1` on a recipe number
+        let p = [1u8; 20];
+        let mut occ = Occ::new();
+        for at in [0, 5] {
+            occ.push(PARAMS, p, at);
+        }
+        assert_eq!(occ.pick(PARAMS, &p, Some(usize::MAX)).unwrap(), 0);
+        assert_eq!(occ.pick(PARAMS, &p, Some(usize::MAX - 1)).unwrap(), 0);
+    }
+
+    #[test]
+    fn body_limits_are_checked_when_it_is_read() {
+        let base = ["dx 9", "head 120 0", "pool b db S1:a.res"];
+        let with = |extra: &[&str]| {
+            let mut v: Vec<String> = base.iter().map(|s| (*s).to_owned()).collect();
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            Body::parse(&v)
+        };
+        for (extra, want) in [
+            (&["pool x nope b"][..], "unknown kind"),
+            (&["pool x xlat m"][..], "not made before it"),
+            (&["pool m merge b", "pool n markv b"][..], "base of more than one"),
+            (&["pool b db S1:c.res"][..], "made twice"),
+            (&["params b.1+18446744073709551615"][..], "past `usize`"),
+            (&["params b.0+1@131072"][..], "selector"),
+            (&["programs b.0+131073"][..], "more than"),
+        ] {
+            let e = with(extra).unwrap_err();
+            assert!(e.contains(want), "{extra:?}: {e}");
+        }
+        let pools: Vec<String> = (0..=MAX_POOLS).map(|k| format!("pool p{k} db S1:a.res")).collect();
+        let refs: Vec<&str> = pools.iter().map(String::as_str).collect();
+        assert!(with(&refs).unwrap_err().contains("pools (at most"));
+        // at the limits: accepted
+        assert!(with(&["params b.0+131072@131071"]).is_ok());
     }
 
     #[test]

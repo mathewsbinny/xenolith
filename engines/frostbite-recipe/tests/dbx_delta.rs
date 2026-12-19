@@ -791,3 +791,117 @@ fn a_base_declaring_more_strings_than_it_can_hold_is_refused() {
     let e = dbx::apply(&[a.as_slice()], &lines).unwrap_err();
     assert!(e.contains("strings declared"), "{e}");
 }
+
+/// `good` with `n` unused new strings added at the end of its string table (the tree's indexes do not move).
+fn with_strings(good: &[String], n: usize) -> Vec<String> {
+    let at = good.iter().position(|l| l == "tree").unwrap();
+    let mut v = good.to_vec();
+    for k in 0..n {
+        v.insert(at, format!("s pad{k}"));
+    }
+    v
+}
+
+#[test]
+fn the_body_cap_counts_new_strings_and_written_heads() {
+    // round ONS-FIX-2 (review finding S1, the user's ruling): everything taken from the Linux file counts - values,
+    // new strings, written element heads - at most MAX_BODY_VALUES; 256 accepted, 257 refused
+    let good = linux_body();
+    let c0 = dbx::body_count(&good);
+    assert!(c0 > 0 && c0 < dbx::MAX_BODY_VALUES);
+    let ok = with_strings(&good, dbx::MAX_BODY_VALUES - c0);
+    assert_eq!(dbx::body_count(&ok), dbx::MAX_BODY_VALUES);
+    assert!(dbx::values_only(&ok).is_empty(), "{:?}", dbx::values_only(&ok));
+    assert!(dbx::apply(&[], &ok).is_ok());
+    let over = with_strings(&good, dbx::MAX_BODY_VALUES - c0 + 1);
+    assert_eq!(dbx::body_count(&over), dbx::MAX_BODY_VALUES + 1);
+    let v = dbx::values_only(&over);
+    assert!(v.iter().any(|x| x.contains("per file")), "{v:?}");
+    assert!(dbx::apply(&[], &over).unwrap_err().contains("values only"));
+    // 257 new strings and no value at all
+    let strings_only: Vec<String> = ["base new", "origin linux", "strings fresh"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain((0..=dbx::MAX_BODY_VALUES).map(|k| format!("s n{k}")))
+        .chain(std::iter::once("tree".to_owned()))
+        .collect();
+    assert_eq!(dbx::body_count(&strings_only), dbx::MAX_BODY_VALUES + 1);
+    assert!(!dbx::values_only(&strings_only).is_empty());
+    // written heads count, kept heads count, copies do not
+    let heads = |n: usize, line: &str| -> Vec<String> {
+        let mut v: Vec<String> = ["base S1:a.dbx", "strings asis", "tree"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        v.extend((0..n).map(|_| line.to_owned()));
+        v
+    };
+    assert_eq!(dbx::body_count(&heads(10, " +instance guid=G type=T")), 10);
+    assert_eq!(dbx::body_count(&heads(10, " ~3 instance guid=G type=T")), 10);
+    assert_eq!(dbx::body_count(&heads(10, " +field name=V : #4 1 2 3")), 40);
+    assert_eq!(dbx::body_count(&heads(10, " =0..99")), 0);
+    let mut hdr = heads(0, "");
+    hdr.insert(1, "w8 24".into());
+    hdr.insert(2, "head 7".into());
+    hdr.insert(3, "s =0..5".into());
+    assert_eq!(dbx::body_count(&hdr), 2);
+}
+
+#[test]
+fn bodies_over_the_cap_need_proven_bases() {
+    // round ONS-FIX-2 (review finding S2): the derive's cap check, whatever the body's marking
+    let mut v: Vec<String> = ["base S1:a.dbx", "strings fresh", "s a", "tree"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    v.extend((0..200).map(|_| " +a : 1".to_owned()));
+    let proven = |b: &BaseRef| matches!(b, BaseRef::Source(s, _) if s == "S1");
+    assert!(dbx::check_cap(&v, &proven).is_ok());
+    assert!(dbx::check_cap(&v, &|_| false).unwrap_err().contains("not all proven"));
+    let mut new = v.clone();
+    new[0] = "base new".into();
+    assert!(dbx::check_cap(&new, &|_| true).unwrap_err().contains("not all proven"));
+    let mut two = v.clone();
+    two.insert(1, "also X1:b.dbx".into());
+    assert!(dbx::check_cap(&two, &proven).is_err());
+    let mut linux = v.clone();
+    linux.insert(1, "origin linux".into());
+    assert!(dbx::check_cap(&linux, &|_| true).unwrap_err().contains("values only"));
+    // under the cap: no proof needed
+    let small: Vec<String> = new.iter().take(10).cloned().collect();
+    assert!(dbx::check_cap(&small, &|_| false).is_ok());
+}
+
+#[test]
+fn copy_runs_are_bounded() {
+    // round ONS-FIX-2 (review finding S4): a body repeating `=a..z` (elements) or `s =a..z` (strings) is refused
+    // once it copies more than MAX_COPY_FACTOR times its bases (and COPY_SLACK), before it fills memory
+    let a = partition(&mut Rng(5));
+    let ok = dbx::derive(
+        &[a.as_slice()],
+        &a,
+        &opts(&BaseRef::Source("S1".into(), "a.dbx".into())),
+    )
+    .unwrap();
+    assert!(dbx::apply(&[a.as_slice()], &ok.lines).is_ok());
+    let mut bad = ok.lines.clone();
+    let lines = dbx::COPY_SLACK + 10;
+    bad.extend((0..lines).map(|_| "=0".to_owned()));
+    let e = dbx::apply(&[a.as_slice()], &bad).unwrap_err();
+    assert!(e.contains("copies more than"), "{e}");
+    // string runs
+    let fresh: Vec<String> = ["base S1:a.dbx", "strings fresh"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain((0..2 * dbx::COPY_SLACK + 1024).map(|_| "s =0".to_owned()))
+        .chain(std::iter::once("tree".to_owned()))
+        .collect();
+    let e = dbx::apply(&[a.as_slice()], &fresh).unwrap_err();
+    assert!(e.contains("copies more than"), "{e}");
+    // a run backwards is refused, not read as empty
+    let back: Vec<String> = ["base S1:a.dbx", "strings fresh", "s =3..1", "tree"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert!(dbx::apply(&[a.as_slice()], &back).unwrap_err().contains("a bad run"));
+}

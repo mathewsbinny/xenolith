@@ -623,7 +623,7 @@ pub(super) fn shdb(ix: &Index, t: &mut Target<'_>, name: &str, target: &[u8], lo
         lines.len(),
     ));
     // the handler's own path, once: the pools made again from the body's lines alone
-    let again = ons_shdb::produce(&Body::parse(&lines)?, &read)?;
+    let again = ons_shdb::produce(&Body::parse(&lines)?, &read, Some(target.len() as u64))?;
     if sha1(&again) != sha1(target) {
         return Err("shdb: the body's own run does not give the database back".into());
     }

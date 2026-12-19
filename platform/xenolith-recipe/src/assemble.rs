@@ -49,6 +49,12 @@ pub trait Container {
     /// # Errors
     /// A staged file that cannot be read, a write error.
     fn write(&self, recipe: &Recipe, staged: &[Option<(PathBuf, u64)>], out: &mut dyn Write) -> Result<(), String>;
+
+    /// The length an entry's columns declare for its bytes (`FbRB`: the `size` column), if they declare one. An
+    /// extension op that writes more than this is stopped there ([`OpCx::declared_size`]). Default: none.
+    fn entry_size(&self, _entry: &Entry) -> Option<u64> {
+        None
+    }
 }
 
 /// An open source file of a container.
@@ -129,9 +135,19 @@ pub struct OpCx<'a> {
     staged: &'a HashMap<String, PathBuf>,
     /// Source entries staged for handlers ([`OpHandler::reads`]): (source id, lower-case name) -> file.
     read: &'a HashMap<(String, String), PathBuf>,
+    /// The length the entry's columns declare ([`Container::entry_size`]).
+    size: Option<u64>,
 }
 
 impl OpCx<'_> {
+    /// The length the entry being made declares in its columns ([`Container::entry_size`]), if any. The assembler
+    /// refuses an op's output past it as it is written; a handler that builds its output in memory should stop
+    /// there too, before it allocates more.
+    #[must_use]
+    pub fn declared_size(&self) -> Option<u64> {
+        self.size
+    }
+
     /// An op body by id.
     #[must_use]
     pub fn body(&self, id: &str) -> Option<&crate::text::Body> {
@@ -195,6 +211,85 @@ impl Write for WriteRef<'_> {
     }
 }
 
+/// A writer that refuses bytes past `limit` (an entry's declared size): an op's output stops there, before the rest
+/// of it reaches the disk.
+struct Limited<W> {
+    inner: W,
+    limit: Option<u64>,
+    written: u64,
+}
+
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let after = self.written.saturating_add(buf.len() as u64);
+        if let Some(l) = self.limit
+            && after > l
+        {
+            return Err(std::io::Error::other(format!(
+                "the op wrote more than the entry's declared {l} bytes"
+            )));
+        }
+        let n = self.inner.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Refuses a path from `root` down to `dir` that passes through a link (a symbolic link, or on Windows any reparse
+/// point: a junction), and checks that `dir`, resolved, is still under `root` resolved: a target is written under the
+/// root, never through a link out of it.
+fn check_no_links(root: &Path, dir: &Path) -> Result<(), String> {
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| format!("{} is not under {}", dir.display(), root.display()))?;
+    let mut at = root.to_path_buf();
+    for part in rel.components() {
+        at.push(part);
+        let Ok(m) = fs::symlink_metadata(&at) else {
+            break; // not made yet: create_dir_all makes plain folders
+        };
+        if is_link(&m) {
+            return Err(format!(
+                "{} is a link (a symbolic link or a junction): a target is not written through one",
+                at.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_link(m: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    m.file_type().is_symlink()
+}
+
+/// After the folders are made: `dir` resolved must start with `root` resolved.
+fn check_resolved(root: &Path, dir: &Path) -> Result<(), String> {
+    let r = fs::canonicalize(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    let d = fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if d.starts_with(&r) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} resolves to {}, outside {}",
+            dir.display(),
+            d.display(),
+            r.display()
+        ))
+    }
+}
+
 /// Produces the bytes of one kind of extension op (`dbx`, `shdb`, `apt`, `conv`, `run`).
 pub trait OpHandler {
     /// The op kind it handles.
@@ -206,6 +301,16 @@ pub trait OpHandler {
     /// before the entry), once per op. Default: none.
     fn reads(&self, _recipe: &Recipe, _entry: &Entry) -> Vec<(String, String)> {
         Vec::new()
+    }
+
+    /// Checks the entry's op body without reading anything (its syntax and limits). The assembler calls it for every
+    /// extension op in step 1, before any source is read, so a body that does not parse is refused up front instead
+    /// of after its sources were read. Default: nothing to check.
+    ///
+    /// # Errors
+    /// What is wrong with the body.
+    fn check(&self, _recipe: &Recipe, _entry: &Entry) -> Result<(), String> {
+        Ok(())
     }
 
     /// Writes the entry's bytes to `out` (the assembler checks their SHA-1).
@@ -229,7 +334,8 @@ pub enum FileCheck {
 /// the file check): nothing here is chosen by the recipe file.
 pub struct Options<'a> {
     /// A scratch folder for the staged entries: each process stages in its own `p<pid>` folder inside it, emptied
-    /// before and after (the folder itself is removed when that leaves it empty).
+    /// before and removed after. The folder itself belongs to the caller: it is removed (when empty) only if this
+    /// call created it.
     pub stage: &'a Path,
     /// The made store (`<store>/<sha1[..2]>/<sha1>`), for `made` ops.
     pub made: Option<&'a Path>,
@@ -434,9 +540,17 @@ pub fn assemble(
                     );
                 }
             }
-            Op::Ext { kind, .. } if !handlers.contains_key(kind.as_str()) => {
-                no_handler.insert(kind.as_str());
-            }
+            Op::Ext { kind, .. } => match handlers.get(kind.as_str()) {
+                None => {
+                    no_handler.insert(kind.as_str());
+                }
+                Some(h) => {
+                    // the body's syntax and limits, before any source is read
+                    if let Err(err) = h.check(recipe, e) {
+                        o.fail(&e.name, kind, None, err);
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -509,6 +623,8 @@ pub fn assemble(
 
     // this process's own stage folder: two installers sharing `opts.stage` do not clear each other's files
     let stage = opts.stage.join(format!("p{}", std::process::id()));
+    // the caller's folder is the caller's: removed afterwards only when this call made it
+    let made_stage_root = !opts.stage.exists();
     clear(&stage);
     fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let result = stage_and_write(
@@ -522,9 +638,12 @@ pub fn assemble(
         &mut staged,
         &mut o,
         out,
+        out_root,
     );
     clear(&stage);
-    let _ = fs::remove_dir(opts.stage); // only when no other process stages there
+    if made_stage_root {
+        let _ = fs::remove_dir(opts.stage); // only when empty: no other process stages there
+    }
     result?;
     Ok(o)
 }
@@ -546,6 +665,7 @@ fn stage_and_write(
     staged: &mut [Option<(PathBuf, u64)>],
     o: &mut Outcome,
     out: &Path,
+    out_root: &Path,
 ) -> Result<(), String> {
     // 3. each source read once, its wanted entries (copies, and the entries handlers read) streamed to the stage and
     //    hashed on the way
@@ -678,19 +798,25 @@ fn stage_and_write(
             .ok_or_else(|| format!("no handler for `{kind}`"))?;
         let p = stage.join(format!("op{li}.bin"));
         let file = File::create(&p).map_err(|err| format!("{}: {err}", p.display()))?;
-        let mut w = HashingWriter::new(BufWriter::new(file), HashAlgo::Sha1);
+        let size = container.entry_size(e);
+        let mut w = Limited {
+            inner: HashingWriter::new(BufWriter::new(file), HashAlgo::Sha1),
+            limit: size,
+            written: 0,
+        };
         let cx = OpCx {
             recipe,
             sources,
             container,
             staged: &by_name,
             read: &read_files,
+            size,
         };
         if let Err(err) = h.produce(&cx, e, &mut w) {
             o.fail(&e.name, kind, None, err);
             continue;
         }
-        let (mut bw, d, n) = w.finish();
+        let (mut bw, d, n) = w.inner.finish();
         bw.flush().map_err(|err| err.to_string())?;
         o.stage_bytes += n;
         if d.hex != e.sha1 {
@@ -712,9 +838,18 @@ fn stage_and_write(
         }
     }
 
-    // 5. the target, hashed as it is written
+    // 5. the target, hashed as it is written; never through a link (symbolic link, junction) under the root
     if let Some(p) = out.parent() {
+        check_no_links(out_root, p)?;
         fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        check_no_links(out_root, p)?;
+        check_resolved(out_root, p)?;
+    }
+    if fs::symlink_metadata(out).is_ok_and(|m| is_link(&m)) {
+        return Err(format!(
+            "{} is a link: a target is not written through one",
+            out.display()
+        ));
     }
     let tmp = PathBuf::from(format!("{}.assembling", out.display()));
     let file = File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;

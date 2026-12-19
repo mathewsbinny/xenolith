@@ -228,6 +228,10 @@ impl Container for Fbrb {
         Ok(Box::new(FbrbFile::open(path)?))
     }
 
+    fn entry_size(&self, entry: &RecipeEntry) -> Option<u64> {
+        manifest_line(entry).ok()?.size.map(u64::from)
+    }
+
     fn write(&self, recipe: &Recipe, staged: &[Option<(PathBuf, u64)>], out: &mut dyn Write) -> Result<(), String> {
         let layout = parse_layout(&recipe.layout)?;
         let mut lines = Vec::with_capacity(recipe.entries.len());
