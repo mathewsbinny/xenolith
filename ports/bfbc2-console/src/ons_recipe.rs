@@ -533,6 +533,85 @@ fn dbx_candidates(ix: &Index, lv: &str, name: &str, data: &[u8]) -> Vec<(String,
     c
 }
 
+/// The later PC revisions of a `materials_linux` grid's level (round ONS-MAT-1): the stock `materials_win32`
+/// partitions of the PC level's variants, `levels/<pc><suffix>/materials_win32.dbx` (`mp_005gr`, `mp_005sr` for
+/// `ons_mp_005`), one location each (the variant's own bundle first), in name order. DICE's Linux server grids are a
+/// later data revision than the PC client's grid of the same level: `Levels/MP_005/materials_linux` is the stock
+/// `Levels/MP_005/Materials_Win32` plus the material `Glass_NoPenetrate`, its 82 relations and 16 changed relation
+/// values, and 221 of those 223 instances are in the stock `levels/mp_005gr/materials_win32` byte for byte (same
+/// GUID, same content). Empty for any other partition.
+#[allow(
+    clippy::iter_over_hash_type,
+    reason = "the result is sorted by name before it is returned"
+)]
+fn grid_revisions(ix: &Index, lv: &str, name: &str) -> Vec<(usize, String)> {
+    let low = name.to_ascii_lowercase();
+    if !low.contains("materials_linux") {
+        return Vec::new();
+    }
+    let pc = lv.trim_start_matches("ons_");
+    let mut out: Vec<(String, (usize, String))> = Vec::new();
+    for (n, locs) in &ix.dbx {
+        let Some(folder) = n
+            .strip_prefix("levels/")
+            .and_then(|r| r.strip_suffix("/materials_win32.dbx"))
+        else {
+            continue;
+        };
+        if folder.len() <= pc.len() || !folder.starts_with(pc) || folder.contains('/') {
+            continue;
+        }
+        let own = format!("/levels/{folder}/");
+        let stock = || {
+            locs.iter()
+                .filter(|l| ix.bundles.get(l.0).is_some_and(|b| b.kind == Kind::Stock))
+        };
+        let pick = stock()
+            .find(|l| {
+                ix.bundles
+                    .get(l.0)
+                    .is_some_and(|b| b.rel.to_ascii_lowercase().contains(&own))
+            })
+            .or_else(|| stock().next());
+        if let Some(l) = pick {
+            out.push((n.clone(), l.clone()));
+        }
+    }
+    out.sort();
+    out.into_iter().map(|(_, l)| l).collect()
+}
+
+/// Derives a partition against each try's bases; the smallest body that applies back replaces `best` (ties keep the
+/// earlier one); each failure is added to `errs`.
+fn try_bases(
+    name: &str,
+    linux: bool,
+    data: &[u8],
+    tries: Vec<(String, Vec<(usize, String)>, Vec<&[u8]>)>,
+    best: &mut Option<(String, Vec<usize>, dbx::Delta)>,
+    errs: &mut Vec<String>,
+) {
+    for (kind, locs, bytes) in tries {
+        let refs: Vec<BaseRef> = locs
+            .iter()
+            .map(|(bi, n)| BaseRef::Source(format!("B{bi}"), n.clone()))
+            .collect();
+        let o = DeriveOptions {
+            name,
+            bases: refs,
+            linux,
+        };
+        match dbx::derive(&bytes, data, &o) {
+            Ok(d) => {
+                if best.as_ref().is_none_or(|(_, _, b)| d.stats.bytes < b.stats.bytes) {
+                    *best = Some((kind, locs.iter().map(|l| l.0).collect(), d));
+                }
+            }
+            Err(e) => errs.push(format!("{kind}: {e}")),
+        }
+    }
+}
+
 /// Reads entries `(bundle, name)` of the index's bundles, each bundle once.
 fn read_entries(ix: &Index, want: &BTreeSet<(usize, String)>) -> Result<HashMap<(usize, String), Vec<u8>>, String> {
     let mut by_bundle: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
@@ -761,6 +840,7 @@ fn derive_bundle(
         .filter_map(|m| m.dbx.take().map(|d| (m.entry, d)))
         .collect();
     let mut cand_of: HashMap<usize, Vec<(String, (usize, String))>> = HashMap::new();
+    let mut rev_of: HashMap<usize, Vec<(usize, String)>> = HashMap::new();
     let mut want: BTreeSet<(usize, String)> = BTreeSet::new();
     for (i, data) in &dbx_made {
         let name = header.entries.get(*i).map_or("", |e| e.name.as_str());
@@ -769,6 +849,9 @@ fn derive_bundle(
             want.insert(l.clone());
         }
         cand_of.insert(*i, c);
+        let r = grid_revisions(ix, lv, name);
+        want.extend(r.iter().cloned());
+        rev_of.insert(*i, r);
     }
     let base_bytes = read_entries(ix, &want)?;
     let mut linux_twins = Vec::new();
@@ -810,24 +893,39 @@ fn derive_bundle(
         tries.push(("new".into(), vec![], vec![]));
         let mut best: Option<(String, Vec<usize>, dbx::Delta)> = None;
         let mut errs = Vec::new();
-        for (kind, locs, bytes) in tries {
-            let refs: Vec<BaseRef> = locs
+        try_bases(&name, linux, data, tries, &mut best, &mut errs);
+        // round ONS-MAT-1: a Linux material grid that no r1 try reproduces within the values-only rule is tried
+        // against its stock PC sibling with the PC level's later grid revisions beside it (`grid_revisions`); only
+        // then, so every partition r1 already derives keeps its body
+        if best.is_none()
+            && linux
+            && let Some(s1) = s1
+        {
+            let revs: Vec<(&(usize, String), &[u8])> = rev_of
+                .get(i)
+                .map_or(&[][..], Vec::as_slice)
                 .iter()
-                .map(|(bi, n)| BaseRef::Source(format!("B{bi}"), n.clone()))
+                .filter_map(|l| base_bytes.get(l).map(|b| (l, b.as_slice())))
                 .collect();
-            let o = DeriveOptions {
-                name: &name,
-                bases: refs,
-                linux,
-            };
-            match dbx::derive(&bytes, data, &o) {
-                Ok(d) => {
-                    if best.as_ref().is_none_or(|(_, _, b)| d.stats.bytes < b.stats.bytes) {
-                        best = Some((kind, locs.iter().map(|l| l.0).collect(), d));
-                    }
-                }
-                Err(e) => errs.push(format!("{kind}: {e}")),
+            let mut more = Vec::new();
+            for (l, b) in &revs {
+                more.push((
+                    format!("{}+revision", s1.0),
+                    vec![s1.1.clone(), (*l).clone()],
+                    vec![s1.2, *b],
+                ));
             }
+            if revs.len() > 1 {
+                let all = revs.iter().take(dbx::MAX_BASES - 1);
+                more.push((
+                    format!("{}+revisions", s1.0),
+                    std::iter::once(s1.1.clone())
+                        .chain(all.clone().map(|(l, _)| (*l).clone()))
+                        .collect(),
+                    std::iter::once(s1.2).chain(all.map(|(_, b)| *b)).collect(),
+                ));
+            }
+            try_bases(&name, linux, data, more, &mut best, &mut errs);
         }
         let slot = pending.get_mut(*i).ok_or("entry index")?;
         if let Some((kind, bases, d)) = best {
@@ -1598,6 +1696,45 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_revisions_are_the_pc_level_variants_stock_grids() {
+        let mut ix = Index::default();
+        for (kind, rel) in [
+            (Kind::Stock, "Dist/win32/levels/mp_005/level-00.fbrb"),
+            (Kind::Stock, "Package/levels/mp_005gr/level-00.fbrb"),
+            (Kind::Port, "454108A800000003:levels/ons_mp_005/level-00.fbrb"),
+            (Kind::Stock, "Dist/win32/levels/mp_005sr/level-00.fbrb"),
+        ] {
+            ix.bundles.push(Bundle {
+                kind,
+                rel: rel.into(),
+                file: PathBuf::new(),
+                sha256: None,
+                of: None,
+            });
+        }
+        let mut put = |n: &str, locs: &[usize]| {
+            ix.dbx.insert(
+                n.to_ascii_lowercase(),
+                locs.iter().map(|&b| (b, n.to_owned())).collect(),
+            );
+        };
+        put("Levels/MP_005/Materials_Win32.dbx", &[0]);
+        put("levels/MP_005SR/Materials_Win32.dbx", &[0, 3]);
+        put("levels/mp_005gr/materials_win32.dbx", &[2, 1]);
+        put("levels/mp_008cq/materials_win32.dbx", &[0]);
+        put("levels/mp_005gr/sub/materials_win32.dbx", &[1]);
+        let r = grid_revisions(&ix, "ons_mp_005", "Levels/MP_005/materials_linux.dbx");
+        assert_eq!(
+            r,
+            vec![
+                (1, "levels/mp_005gr/materials_win32.dbx".to_owned()),
+                (3, "levels/MP_005SR/Materials_Win32.dbx".to_owned()),
+            ]
+        );
+        assert_eq!(grid_revisions(&ix, "ons_mp_005", "Levels/ONS_MP_005.dbx"), Vec::new());
+    }
 
     #[test]
     fn base_lines_get_the_recipe_source_ids() {

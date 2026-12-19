@@ -249,6 +249,16 @@ recipe set `onslaught-r1` (`ports/bfbc2-console/src/ons_recipe.rs`, `dbx_candida
 name is the level's own port first, the stock one the PC level's own bundle first; ties keep the first try in the
 order above.
 
+**Linux material grids (round ONS-MAT-1).** DICE's Linux server `materials_linux` grids are a later data revision
+than the PC client's `Materials_Win32` grid of the same level. `Levels/MP_005/materials_linux` is the stock
+`Levels/MP_005/Materials_Win32` plus the material `Glass_NoPenetrate`, its 82 relations and 16 changed relation
+values: 1,306 values against the PC sibling alone, over the per-body cap. 221 of those 223 instances are in the stock
+`levels/mp_005gr/materials_win32` (Atacama Gold Rush) byte for byte, with the same GUIDs. So when no try above
+reproduces a `materials_linux` partition within the values-only rule, the derive tries the stock sibling as `base`
+with the PC level's later grids (`levels/<pc><suffix>/materials_win32.dbx`: `mp_005gr`, `mp_005sr`) as `also`, one at
+a time and all together (`grid_revisions`), and keeps the smallest body. The fallback only runs after those tries
+fail, so every partition the earlier rules already derive keeps its body.
+
 **Base reads.** `DbxDelta` declares its bases through `OpHandler::reads`, so the assembler stages them during its
 one pass over each source (see Handlers that read sources).
 

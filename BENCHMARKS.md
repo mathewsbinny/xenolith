@@ -240,3 +240,17 @@ The reference's enriched loader and in-game bundles were zipped by battlefield-o
 level 9, header extra flags 2 / OS 255), not FbrbTool's: their recipes carry the layout token `gzip=zlib9`, which the
 packer now writes (`frostbite_core::zlib::gzip_zlib9`, proven by these 8 targets assembling byte for byte). Without
 it the 8 targets' entries all matched and the files did not.
+
+## The MP_005 material grid as a `dbx` op (ONS-MAT-1, 2026-12-19, branch `ons-mat-1`)
+`Levels/MP_005/materials_linux.dbx` (1,156,086 bytes, the level's `MaterialGridData`) was the last Linux-origin `run`
+op over the per-body cap. `ons-recipe derive` now derives it against the stock PC grid of its level with the PC
+level's later grid (`levels/mp_005gr/materials_win32`) beside it:
+
+| Step | Result |
+|---|---|
+| Against the stock `Levels/MP_005/Materials_Win32` alone | 1,306 values (refused: cap 256) |
+| With `levels/mp_005gr/materials_win32` as `also` | **97 values**, 2,033 body lines; no raw byte |
+| `--world xbox` (set `onslaught-r2`) | 40/40 targets byte-identical; `run` 44 -> 43 (Linux-origin world `run` 1 -> 0); bodies over the cap 0 |
+| `--world linux` (set `onslaught-r1`) | 40/40 targets byte-identical; `run` 96 -> 95; bodies over the cap 0 |
+| Other recipes | 39 of 40 recipe files equal to round 01f's, line for line, in both modes; in the 40th (`levels/ons_mp_005/level-00`) only this entry, its body and the source / body numbering change |
+| Recipes, gzip | `xbox` 1,474,580 B (+12.5 KB); `linux` 1,772,253 B (+13.0 KB) |
