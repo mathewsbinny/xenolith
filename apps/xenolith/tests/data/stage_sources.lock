@@ -28,12 +28,14 @@ no-output-change: register-level v1 44820c93766d
 no-output-change: register-level v1 4643aa3cf43a
 stage sector-offsets 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f
 stage shaderdb.strip 1 aa217c20d84fc0c1e0bf04ce78b7cb167aaa121ae1ff5832e74d6e59c2048743
-stage shaders.bfbc1-level 1 37dc0eff9b24b14b21e86df2a98b7c65b961a2126e53cb2472f1c5a59357628c
+stage shaders.bfbc1-level 1 74b286dc84833498c4c16dc24a0c6a72d11f94a2abce8652e9bfa4ae0e201020
 no-output-change: shaders.bfbc1-level v1 78437583e8cb
 no-output-change: shaders.bfbc1-level v1 70465dc0feee
 no-output-change: shaders.bfbc1-level v1 3b4c0fcfce51
 no-output-change: shaders.bfbc1-level v1 e0fe7bceb036
 no-output-change: shaders.bfbc1-level v1 37dc0eff9b24
+no-output-change: shaders.bfbc1-level v1 50a505153a17
+no-output-change: shaders.bfbc1-level v1 74b286dc8483
 check shadow-check 1 2336b99fa21c79330eeae425910654838c7ef4b6f0b8ca97ae09edd74ac63759
 no-output-change: shadow-check v1 2336b99fa21c
 stage sound.template 1 9c36e9144e569e7cbe1499578a79ecee70d07c85bf35a49e271e5a1bfdbc460f

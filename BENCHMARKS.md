@@ -220,6 +220,20 @@ processes):
 | Assemble each `level-00` (5) from `copy` ops of a `port` source over an `xbox` source | 5/5 byte-identical (6,582-7,343 entries, 3.4-15.4 s); a wrong pin refused before any read 5/5 |
 | Peak working set (whole run) | 548 / 553 MB (the porter holds one bundle in and out; `mp2_common` is the largest) |
 
+## `onslaught-r1` with the `shdb`, `apt` and `conv` ops (ONS-PORT-01d, 2026-12-18, branch `ons-port-01d`)
+The same derive (release, BelowNormal, under a build slot, on ONS-RECIPE-HARDEN), with round 01d's ops in place of
+the `run` ops they replace:
+
+| Step | Result |
+|---|---|
+| Check | **40/40 byte-identical** to the reference (every recipe read back and assembled from the player-side sources); two derives wrote the same 40 recipes |
+| Ops | `copy` 10,729, `dbx` 3,793, `shdb` 20, `apt` 16, `conv` 4, `run` 39 (was 79) |
+| `run` left | Linux-origin world 35 (01f); shader databases 4 (`ONS_MP_004` Dx9 / 10 / 11, `ONS_MP_008` Dx9: records no stage makes today, see `docs/reference/onslaught-stages.md`) |
+| `shdb` bodies | 387-6,289 lines each; `fix` lines: `MP_00N` 323-628, `ONS_MP_00N` 3,772-5,665 |
+| Recipes | 35.9 MB raw, **3.49 MB gzip** (002 0.91, 004 0.68, 005 0.95, 008 0.95 MB; largest file 0.58 MB); no raw-byte value, no base64-like run, no number list over 256 values, longest line 229 characters |
+| Time | 1,170-2,216 s whole run (machine shared): per `shdb` 12-66 s (pools, plan, and the body run again from its lines), per `apt` 0.1-0.2 s, per `conv` 0.1-2.7 s; the check runs every op once more |
+| Peak working set | 1,436-1,444 MB (an `ONS_MP_00N` Dx10 database's pools, donors and target in memory) |
+
 ## `ons-recipe derive` and recipe set `onslaught-r1` (ONS-PORT-01e, 2026-12-18, branch `ons-port-01e`)
 `xenolith ons-recipe derive` (release, BelowNormal, under a build slot) over the archived reference module
 (`onslaught-module-ref-2026-12-18`), the stock PC install (795745) and Update #3:

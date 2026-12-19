@@ -94,7 +94,7 @@ Identical: all 16 `dist` bundles, all 8 AI navmeshes, all 4 terrain bundles. Eve
 
 | entries | root cause | kind |
 |---|---|---|
-| 24 shader databases (`Levels/MP_00N` and `Levels/ONS_MP_00N` `Dx9/10/11_Single.res`) | bfo's shader pass (`xenolith port-onslaught`) was **not idempotent** (fixed in ONS-RESTORE-MERGE, see [The shader pass](#the-shader-pass)): each run added to the databases again (`ONS_MP_002` Dx9: port 19.98 MB, one pass 22.49, two 24.91, three 27.33; reference 25.10). The reference's `MP_002` Dx9 (19.34 MB) lies midway between one pass (19.06) and three (19.62), i.e. two passes: it got the pass twice, by a translator of 2026-12-02 that differs a little from today's | post-step lineage + a translator defect |
+| 24 shader databases (`Levels/MP_00N` and `Levels/ONS_MP_00N` `Dx9/10/11_Single.res`) | bfo's shader pass (`xenolith port-onslaught`) was **not idempotent** (fixed in ONS-RESTORE-MERGE, see [The shader pass](#the-shader-pass)): each run added to the databases again (`ONS_MP_002` Dx9: port 19.98 MB, one pass 22.49, two 24.91, three 27.33; reference 25.10). The reference's `MP_002` Dx9 (19.34 MB) lies midway between one pass (19.06) and three (19.62), i.e. two passes: it got the pass twice (round ONS-PORT-01d: the pass of 2026-12-02, rebuilt at `5cea8b6` and run twice on the restored port, gives the three `MP_002` databases byte for byte) | post-step lineage + a translator defect |
 | 3 `Levels/ONS_MP_00N.dbx` (002, 004, 005) | the XML is identical; only the order of the external-reference strings differs: the loading movie's reference (stage 12) sits before the stage-6 soldier references in the reference, after them here. The reference's soldier stage ran after its loading stage | build-order lineage |
 | `Levels/ONS_MP_008.dbx`, `ONS_MP_008/StaticCullTree_Exclusive.dbx` | the reference's 008 gameplay is the hand-built console level of 2026-10-15 (without 7 `SquadEntityData`, 3 motion sensors, 2 change-orders, 2 waypoints, 5 `ExplosiveObjectData`; 10 spawns differ), which also changes its cull tree | reference lineage |
 | 6 WeaponIcon entries in `ons_mp_002` ingame and loader | stage 14's Mark V picture; the reference has none | reference defect (match first, fix after) |
@@ -133,11 +133,34 @@ databases (`Levels/MP_00N` and `Levels/ONS_MP_00N`, Dx9 / 10 / 11) in place.
   `tests/onslaught_shader_pass.rs` (run twice, compare SHA-256; ignored by default, needs the player's data).
 - **What the fix does not do:** it does not repair a database that is already grown. The orphaned shaders of earlier
   runs stay; a fresh port gets rid of them.
-- **The reference keeps its two passes.** The reference module (2026-12-18) got the pass twice, by the translator of
-  2026-12-02. Its 24 databases are in that double-applied state, and that is the state r1 matches (defects included,
-  by the user's ruling). The recipe derive must take those databases **as they are** from the reference. It must not
-  re-run the pass to reach them: the fixed pass can no longer grow a database, and today's translator differs a little
-  from the one of 2026-12-02. Every other output is derived from its stages as before.
+- **The reference keeps its two passes.** The reference module (2026-12-18) got the pass twice, before the fix. Its
+  24 databases are in that double-run state, and that is the state r1 matches (defects included, by the user's
+  ruling).
+- **Root cause of the difference (round ONS-PORT-01d).** The translator did not change: the pass of 2026-12-02
+  (rebuilt at `5cea8b6`) run twice on the restored port's `ons_mp_002` level-00 gives the reference's three
+  `Levels/MP_002` databases byte for byte, and today's pass run once gives the same live records (programs, keys,
+  groups, entries, parts). The only difference is the first run's orphans: shaders with their parameter blocks and binding tables (92
+  of each in the database compared) that no program names. The converter defect behind them is the one
+  ONS-RESTORE-MERGE fixed; there is nothing left to fix in the translator. The `ONS_MP_00N` databases differ in one
+  more way, a lineage one: the reference's stage 7 took 3 `SpeedSign_40` / `RoadSign` entries ours no longer needs,
+  and ours takes 10 entries (and 114 mesh parts) the CV1 closure added later.
+- **How the recipes make them (round ONS-PORT-01d):** the `shdb` op (`recipe-format.md`) runs the stages on the
+  player's files (the PC map's database, stage 7's merge from the level's donors, stage 8's Mark V clones on Isla
+  Inocentes, today's pass) and writes the reference's database record by record from their output, by content. The
+  first run's orphans are those records written again, named by the `@k` selector of their runs. The defect is not
+  reintroduced in any converter: it is data in the recipe. A later set (r2) that drops the orphans needs only the
+  composition, not a converter change. The stage 7 lineage difference is handled the same way: the merge is asked for
+  the entries the reference has (`need`), not today's need list.
+- **What stays `run` (4 of 24, round ONS-PORT-01d).** Two kinds of record no stage makes today:
+  - `ONS_MP_004` Dx9 / 10 / 11: 12 / 12 / 6 parameter blocks and 15 / 17 / 9 shaders that no program names, bound to
+    `Textures/_ATLAS/RoadSigns_RGB_Atlas`. Most likely a first run's translation of road-sign entries the reference's
+    level no longer holds (old stage 7 lineage, like Isla Inocentes' `SpeedSign_40` entries). The target's own entries
+    do not make them, and today's pass run on its own output adds nothing (it is idempotent).
+  - `ONS_MP_008` Dx9: 16 shaders of the 8 programs of one entry
+    (`.../us_gmg_xm307/shaders/us_gmg_xm307_mesh_brushed_metal`). Today's pass makes that entry's Dx9 programs with
+    other shaders than the reference's; Dx10 and Dx11 match. Most likely a Dx9 translator change after 2026-12-02;
+    not yet proven (the old translator was not run on Nelson Bay's pre-pass).
+  Both need a ruling before r2 (keep the reference's records, or let today's stages define the database).
 
 ## Stage 2's Linux data
 

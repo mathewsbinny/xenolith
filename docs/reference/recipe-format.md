@@ -262,6 +262,90 @@ fail, so every partition the earlier rules already derive keeps its body.
 **Base reads.** `DbxDelta` declares its bases through `OpHandler::reads`, so the assembler stages them during its
 one pass over each source (see Handlers that read sources).
 
+## The `shdb`, `apt` and `conv` ops (round ONS-PORT-01d)
+Three ops of the Onslaught set that run a restored stage on the player's own files. Their bodies name source entries
+(`<src>:<entry>`) and stage table rows; they hold no bytes. Each handler declares what it reads (`OpHandler::reads`).
+
+**`apt`** (`ons_ops::AptOp`): stage 13's movie grafts on one `SwfMovie`.
+
+```text
+@A1 apt
+base S12:Menu/hudlayer_shared.res
+console X3:Menu/hudlayer_shared.res
+steps ingame-00 Menu/hudlayer_shared.res
+@end
+```
+
+`base` is the PC movie the stage patched, `steps` the row of stage 13's table (`onslaught::hud::patches`) whose steps
+run on it in order (`onslaught::hud::graft_movie`), and `console` the Xbox HUD movie the stopwatch step takes its
+parts from (only rows with that step have it).
+
+**`conv`** (`ons_ops::ConvOp`, the op's one handler; it dispatches on `stage`): here, one of stage 8's Mark V
+conversions. The `havok.550` stage is round ONS-PORT-01f's, [below](#the-conv-op-round-ons-port-01f).
+
+```text
+@C1 conv
+stage markv.havok          | stage markv.lod <n>               | stage markv.set
+src X2:<console resource>  | mcon X2:<console Single.res>      | src X2:<console MarkV_Mesh.res>
+exe S40                    | mset X2:<console MarkV_Mesh.res>  | lod <the converted LOD 0 entry>
+                           | mlod X2:<console LOD n mesh> ...  | lod <the converted LOD 1 entry> ...
+                           | mdonor <level> S5:<dx9> S5:<dx10> S5:<dx11> ...
+@end
+```
+
+`markv.havok` converts the console Havok resource with the class table read from `BFBC2Game.exe` (`exe`, a whole
+stock file: a source no handler opens as a bundle). `markv.lod` converts LOD mesh `n` into the layouts of the donor
+materials' databases (`mdonor`, one line per donor level of `markv::materials`). `markv.set` writes the console mesh
+set with the converted LODs' sizes; its `lod` lines name entries of the same target made before it
+(`OpCx::staged`).
+
+**`shdb`** (`ons_shdb::ShdbOp`): a PC shader database (`Levels/<LV>/Shaders/Dx9|Dx10|Dx11_Single.res`). The op first
+makes databases, its *pools*, by running stages on the player's files, then writes the target section by section
+(parameter blocks, binding tables, register tables, vertex shaders, pixel shaders, programs with their keys, vertex
+layouts, entry / fragment / mesh-part names, entry groups) as runs of pool records. Shape (indices
+illustrative):
+
+```text
+@H4 shdb
+dx 9
+head <version> <flag>
+pool b db S3:Levels/MP_002/Shaders/Dx9_Single.res         the PC map's database
+pool m merge b                                            stage 7's merge on pool b
+need m <entry name>                                       ... the entries it may take
+donor m S7:Levels/MP_012CQ/Shaders/Dx9_Single.res         ... from the level's donors, in order
+pool k markv m                                            stage 8's Mark V clones (Isla Inocentes)
+mcon k X2:... / mset k ... / mlod k ... / mdonor k ...    ... its inputs, as `conv markv.lod`
+pool x xlat k                                             the Onslaught shader pass on pool k
+xbox x X2:Levels/ONS_MP_002/Shaders/Single.res            ... the Xbox 360 database it translates from
+twins x S4:Levels/MP_002/Shaders/Dx9_Single.res           ... stock databases whose entry names it leaves alone
+tex x pc S9:Textures/... [<name>]                         ... each texture it looks up and finds, first wins
+params b.0+1520 x.1520+92 x.1520+92@1                     <pool>.<first>+<count>[@k]: runs of pool records
+programs ...
+fix programs 1873 2 1544                                  a reference set by hand: section, record, field, value
+@end
+```
+
+A record that names another (a shader its parameter block, binding table and register table; a program its two
+shaders and two parameter blocks; a group its programs) names it by content: the written record with the same bytes
+(a shader or program with the same bytes of what it names). That is the last such record, or with `@k` the k-th
+before the last (a content written fewer times takes its first). A reference no selector gives gets a `fix` line.
+The text holds names, counts and indices only.
+
+Why a composition: the reference module's databases are the shader pass run twice before ONS-RESTORE-MERGE made it
+idempotent, so they hold the first run's orphaned shaders, parameter blocks and binding tables, and their stage 7
+merge took a slightly different entry list (see `onslaught-stages.md`, "The shader pass"). Today's stages make every
+live record; the runs write the orphans again where the reference has them (`@k`). No converter repeats the defect.
+
+**Deriving them** (`ons_recipe::ext`): a made entry of producer `onslaught.shaders`, `onslaught.movies` or
+`onslaught.markv` gets its op only when the body, run in-process, gives the reference's SHA-1; else it stays `run`
+and the report row (`ext`) says why. `apt` tries the stock movies of the entry's name (the PC map's level first) and,
+for the stopwatch row, the Xbox `mp2_common` HUD movies. `shdb` takes the PC map's database (`Package` over `Dist`,
+`pick_database`), for an `ONS_MP_00N` database the merge with `need` = the target's entries the base lacks and the
+donors of `onslaught::shaders::donors`, stage 8's pool on Isla Inocentes, and the pass with the level's twins (the
+stock `Dist` level) and the texture index of the pass (the level bundle's own textures, the stock `Dist` `mp_common`
+level's, the Xbox level's; the names it finds are recorded as `tex` lines). The plan is checked by composing it
+again, and the body by running it from its lines alone.
+
 ## The `run` op (round ONS-PORT-01e)
 `e run <body id>|<sha1>|<name>|...` names a *producer*: the code that makes an entry no data op expresses yet. It is
 the escape hatch of the interim recipe set (ONS-RECIPE-0 §2.6); the final bar is no `run` op. One body per producer
@@ -282,7 +366,8 @@ entry's place and hash, not a producer.
 
 ## The `conv` op (round ONS-PORT-01f)
 `e conv <body id>|<sha1>|<name>|...` converts one entry of a source with a named stage. The body names the stage,
-the source entry and any further input; the handler (`ons_world::Conv`) refuses a stage it does not know:
+the source entry and any further input. The op has one handler, `ons_ops::ConvOp`: it sends `havok.550` bodies to
+`ons_world::Conv`, the Mark V stages to round ONS-PORT-01d's code, and refuses a stage it does not know:
 
 ```text
 @C1 conv
@@ -294,7 +379,9 @@ classes S9
 
 `havok.550` reads the entry of the same name from `from` (an Xbox level bundle: a big-endian HavokPhysicsData) and
 writes it as the PC one (`x360_frostbite::havok_port`), with the Havok class table read from `classes`, the stock
-`BFBC2Game.exe` source. Round ONS-PORT-01d's stages join the same handler, chosen by `stage`.
+`BFBC2Game.exe` source. Round ONS-PORT-01d's stages share the same handler, chosen by `stage`. In one recipe
+the `conv` bodies of both rounds share one numbering (`C1`, `C2`, ... in entry order; one `havok.550` body per
+source bundle), and `classes` and `exe` name the same `BFBC2Game.exe` source.
 
 ## Whole-file targets (`container file`, round ONS-PORT-01e)
 A target that is one source file byte for byte (Onslaught's `ai/levels/<level>/<kind>/pathdata.hpd`, files of the
@@ -325,7 +412,8 @@ before the entry, once per op (thousands of `dbx` bases per Onslaught `dist` lev
 four levels (`ons_mp_005gr` excluded), `SET.toml` (set id, targets with SHA-256 and length, stage versions, the
 reference and the tool's revision) and `derive-report.json`. Per entry the first op that reproduces it wins:
 `x`; `copy` (stock before raw Xbox before ported; the same name before another name; the bundle covering most of
-the target; index order); `dbx` (the bases above, smallest body); `run`. Every written recipe is read back from its
+the target; index order); `dbx` (the bases above, smallest body); since round ONS-PORT-01d `shdb`, `apt` or `conv`
+for the made entries of the Onslaught stages (above); `run`. Every written recipe is read back from its
 file and assembled from the player-side sources, and must equal the reference byte for byte. `--alternate` compares
 another package with the pinned files: sources are keyed by content hash, so a file that hashes the same serves.
 The scratch folder holds EA bytes (the Xbox store, the port cache, the run store): delete it after use.

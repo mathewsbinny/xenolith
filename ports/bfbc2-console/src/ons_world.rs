@@ -14,7 +14,6 @@
     reason = "entry names are compared lower-cased"
 )]
 #![allow(clippy::format_push_string, reason = "DIFFERENCES.toml is written row by row")]
-#![allow(clippy::unnecessary_literal_bound, reason = "the OpHandler trait's signature")]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -26,7 +25,7 @@ use serde_json::{Value, json};
 use x360_frostbite::havok::convert::Classes;
 use x360_frostbite::havok::packfile::{MAGIC, Packfile};
 use xenolith_recipe::text::{Entry, Op, Recipe};
-use xenolith_recipe::{ContainerFile, OpCx, OpHandler};
+use xenolith_recipe::{ContainerFile, OpCx};
 
 /// The conversion's stage id (the xenolith stage table's `havok.550`).
 pub const STAGE: &str = "havok.550";
@@ -412,8 +411,9 @@ pub fn compare(made: &[u8], reference: &[u8]) -> Result<Value, String> {
 
 // ---------------------------------------------------------------- the `conv` op
 
-/// The `conv` op's handler (round ONS-PORT-01f; the design's `conv <stage>`): one named xenolith stage over one
-/// source entry of the same name. Its body:
+/// The `havok.550` stage of the `conv` op (round ONS-PORT-01f; the design's `conv <stage>`): one named xenolith stage
+/// over one source entry of the same name. The op's one handler, [`crate::ons_ops::ConvOp`], sends it the bodies whose
+/// `stage` is [`STAGE`]. Its body:
 ///
 /// ```text
 /// @C1 conv
@@ -424,7 +424,7 @@ pub fn compare(made: &[u8], reference: &[u8]) -> Result<Value, String> {
 /// ```
 ///
 /// `from` names the source whose same-name entry is converted; `classes` the stock `BFBC2Game.exe` whose Havok class
-/// layouts the converter reads (`havok.550` only). A stage it does not know is refused.
+/// layouts the converter reads (`havok.550` only). Another stage is refused.
 #[derive(Default)]
 pub struct Conv {
     classes: std::cell::RefCell<HashMap<std::path::PathBuf, std::rc::Rc<Classes>>>,
@@ -485,18 +485,18 @@ impl Conv {
         }
         ConvBody::parse(&b.lines)
     }
-}
 
-impl OpHandler for Conv {
-    fn kind(&self) -> &str {
-        "conv"
-    }
-
-    fn reads(&self, recipe: &Recipe, entry: &Entry) -> Vec<(String, String)> {
+    /// The source entry a `havok.550` op reads (see [`xenolith_recipe::OpHandler::reads`]).
+    #[must_use]
+    pub fn reads(&self, recipe: &Recipe, entry: &Entry) -> Vec<(String, String)> {
         Self::body(entry, recipe).map_or_else(|_| Vec::new(), |b| vec![(b.from, entry.name.clone())])
     }
 
-    fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
+    /// Writes a `havok.550` op's bytes (see [`xenolith_recipe::OpHandler::produce`]).
+    ///
+    /// # Errors
+    /// A malformed body, another stage, no classes source, the converter's refusal.
+    pub fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
         let b = Self::body(entry, cx.recipe)?;
         if b.stage != STAGE {
             return Err(format!("conv: stage `{}` is not handled here", b.stage));
