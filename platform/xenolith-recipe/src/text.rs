@@ -257,6 +257,86 @@ fn no_controls(s: &str) -> bool {
     !s.chars().any(char::is_control)
 }
 
+/// Windows' reserved device names: a path part that is one of them (with or without an extension) opens the
+/// device, not a file.
+const DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul", "conin$", "conout$"];
+
+fn is_device_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or_default().to_ascii_lowercase();
+    let stem = stem.trim_end_matches(' ');
+    if DEVICE_NAMES.contains(&stem) {
+        return true;
+    }
+    // COM1-9 and LPT1-9 (and the superscript digits Windows also reserves)
+    ["com", "lpt"].iter().any(|p| {
+        stem.strip_prefix(p).is_some_and(|d| {
+            matches!(
+                d,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"
+            )
+        })
+    })
+}
+
+/// Checks a relative path of a recipe (a target, or a source's path under its root): forward slashes, not empty,
+/// no empty, `.` or `..` part, not starting with `/`, no `\`, no `:` (so no drive prefix), no control characters, no
+/// part ending in `.` or a space (Windows drops those), no Windows device name (`CON`, `NUL`, `COM1` ...).
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_rel_path(p: &str) -> Result<(), String> {
+    let why = if p.is_empty() {
+        "empty"
+    } else if !no_controls(p) {
+        "a control character"
+    } else if p.contains('\\') {
+        "a backslash (forward slashes only)"
+    } else if p.starts_with('/') {
+        "an absolute path"
+    } else if p.contains(':') {
+        "a `:` (a drive or stream)"
+    } else if p.split('/').any(|x| x.is_empty() || x == "." || x == "..") {
+        "an empty, `.` or `..` part"
+    } else if p.split('/').any(|x| x.ends_with(['.', ' '])) {
+        "a part ending in `.` or a space"
+    } else if p.split('/').any(is_device_name) {
+        "a Windows device name"
+    } else {
+        return Ok(());
+    };
+    Err(format!("path `{p}`: {why}"))
+}
+
+/// Checks a source's path for its kind: [`check_rel_path`], with no spaces; an `xbox` source's is
+/// `<package id>:<path inside>` (the package id ASCII letters and digits); a `port` source's is a source id.
+///
+/// # Errors
+/// What is wrong with it.
+pub fn check_source_path(kind: SourceKind, p: &str) -> Result<(), String> {
+    if p.contains(' ') {
+        return Err(format!("path `{p}`: a space"));
+    }
+    match kind {
+        SourceKind::Port => {
+            if id_ok(p) {
+                Ok(())
+            } else {
+                Err(format!("port source path `{p}`: not a source id"))
+            }
+        }
+        SourceKind::Xbox => {
+            let (pkg, inner) = p
+                .split_once(':')
+                .ok_or_else(|| format!("xbox source path `{p}`: <package id>:<path>"))?;
+            if pkg.is_empty() || !pkg.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err(format!("xbox source path `{p}`: package id"));
+            }
+            check_rel_path(inner)
+        }
+        _ => check_rel_path(p),
+    }
+}
+
 impl Recipe {
     /// A recipe with no sources or entries.
     #[must_use]
@@ -275,6 +355,30 @@ impl Recipe {
             entries: Vec::new(),
             bodies: Vec::new(),
         }
+    }
+
+    /// Where the target is written under `root`: `<root>/<target>`, the target checked again ([`check_rel_path`]) and
+    /// joined part by part, so the path stays under `root` whatever built the recipe.
+    ///
+    /// # Errors
+    /// A target that would leave `root`.
+    pub fn out_path(&self, root: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        use std::path::Component;
+        check_rel_path(&self.target).map_err(|e| format!("target {e}"))?;
+        let mut out = root.to_path_buf();
+        for part in self.target.split('/') {
+            let mut c = std::path::Path::new(part).components();
+            if !matches!((c.next(), c.next()), (Some(Component::Normal(_)), None)) {
+                return Err(format!("target `{}`: part `{part}` leaves the root", self.target));
+            }
+            out.push(part);
+        }
+        if !out.starts_with(root)
+            || out.components().count() != root.components().count() + self.target.split('/').count()
+        {
+            return Err(format!("target `{}` leaves {}", self.target, root.display()));
+        }
+        Ok(out)
     }
 
     /// The index of the source with this id.
@@ -559,6 +663,7 @@ impl Parser {
         match key {
             "target" => {
                 once(&mut self.seen.target, key)?;
+                check_rel_path(rest).map_err(|e| format!("target {e}"))?;
                 rest.clone_into(&mut self.r.target);
             }
             "file" => {
@@ -579,6 +684,7 @@ impl Parser {
                     "ported" => SourceKind::Ported,
                     other => return Err(format!("source kind `{other}`")),
                 };
+                check_source_path(kind, path).map_err(|e| format!("source {e}"))?;
                 self.header_done()?;
                 let id = self.r.sources.len().to_string();
                 self.r.sources.push(Source {
@@ -637,9 +743,7 @@ impl Parser {
             }
             "target" => {
                 once(&mut self.seen.target, key)?;
-                if rest.is_empty() || !no_controls(rest) || rest.contains('\\') {
-                    return Err("target path (forward slashes)".into());
-                }
+                check_rel_path(rest).map_err(|e| format!("target {e}"))?;
                 rest.clone_into(&mut self.r.target);
             }
             "container" => {
@@ -700,9 +804,7 @@ impl Parser {
                         return Err(format!("port source `{id}`: `{path}` is not an earlier xbox source"));
                     }
                 }
-                if path.is_empty() || !no_controls(path) || path.contains('\\') {
-                    return Err("source path (forward slashes)".into());
-                }
+                check_source_path(kind, path).map_err(|e| format!("source {e}"))?;
                 self.r.sources.push(Source {
                     id: id.to_owned(),
                     kind,
@@ -845,6 +947,79 @@ mod tests {
         for (text, want) in cases {
             let e = Recipe::parse(&text).unwrap_err();
             assert!(e.contains(want), "{want}: {e}");
+        }
+    }
+
+    #[test]
+    fn targets_and_source_paths_that_leave_their_root_are_refused() {
+        let ok = v2();
+        let target = "target levels/ons_mp_002/level-00.fbrb";
+        for bad in [
+            "",
+            "../../../Users/Public/evil.dll",
+            "levels/../../x",
+            "levels/./x",
+            "levels//x",
+            "levels/x/",
+            "/abs/x",
+            "C:/Windows/x",
+            "C:x",
+            "levels\\x",
+            "levels/x:stream",
+            "levels/CON",
+            "levels/nul.fbrb",
+            "levels/com1.txt",
+            "levels/x./y",
+            "levels/x /y",
+            "levels/x\u{7}",
+        ] {
+            let text = ok.replace(target, &format!("target {bad}"));
+            let e = Recipe::parse(&text).unwrap_err();
+            assert!(e.contains("target") || e.contains("no value"), "{bad:?}: {e}");
+        }
+        let src = "src S1 stock Dist/win32/levels/mp_002/level-00.fbrb";
+        for bad in ["../x.fbrb", "/x.fbrb", "C:/x.fbrb", "a//b", "a/./b", "a/aux"] {
+            let e = Recipe::parse(&ok.replace(src, &format!("src S1 stock {bad}"))).unwrap_err();
+            assert!(e.contains("source path"), "{bad}: {e}");
+        }
+        let xsrc = "src X1 xbox 454108A800000002:levels/ons_mp_002/level-00.fbrb";
+        for bad in [
+            "454108A800000002:../x",
+            "454108A800000002:/x",
+            ":levels/x",
+            "45-41:levels/x",
+            "levels/x",
+            "454108A800000002:C:/x",
+        ] {
+            let e = Recipe::parse(&ok.replace(xsrc, &format!("src X1 xbox {bad}"))).unwrap_err();
+            assert!(e.contains("source") && e.contains("path"), "{bad}: {e}");
+        }
+        // format 1 holds the same rule, and no spaces in a source path (format 2 cannot write one)
+        let v1 = format!(
+            "# bf1943-recipe 1\ntarget levels/x/level-00.fbrb\nfile {S1} 0\nlayout zipped=1\nsrc stock Package/a.fbrb\n"
+        );
+        assert!(Recipe::parse(&v1).is_ok());
+        for (from, to) in [
+            ("target levels/x/level-00.fbrb", "target ../x/level-00.fbrb"),
+            ("target levels/x/level-00.fbrb", "target C:/x/level-00.fbrb"),
+            ("src stock Package/a.fbrb", "src stock ../a.fbrb"),
+            ("src stock Package/a.fbrb", "src stock Package/a b.fbrb"),
+        ] {
+            assert!(Recipe::parse(&v1.replace(from, to)).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn out_path_joins_under_the_root_only() {
+        let mut r = Recipe::parse(&v2()).unwrap();
+        let root = std::path::Path::new("install");
+        assert_eq!(
+            r.out_path(root).unwrap(),
+            root.join("levels").join("ons_mp_002").join("level-00.fbrb")
+        );
+        for bad in ["../x", "/x", "C:/x", "a/../../x", ""] {
+            r.target = bad.into();
+            assert!(r.out_path(root).is_err(), "{bad}");
         }
     }
 

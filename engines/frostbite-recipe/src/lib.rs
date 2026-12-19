@@ -65,10 +65,14 @@ pub fn layout_text(l: &Layout) -> String {
     t.join(" ")
 }
 
+/// The largest header alignment a recipe's layout may name (`hdr=`): FbrbTool writes 1 or 4096, and the writer pads
+/// the header with up to this many zeros, so a larger value is refused rather than allocated.
+pub const MAX_HEADER_ALIGN: i32 = 4096;
+
 /// Parses a layout's recipe tokens.
 ///
 /// # Errors
-/// An unknown token.
+/// An unknown token; `hdr=` outside 1 to [`MAX_HEADER_ALIGN`].
 pub fn parse_layout(s: &str) -> Result<Layout, String> {
     let mut l = Layout {
         zipped: false,
@@ -82,7 +86,12 @@ pub fn parse_layout(s: &str) -> Result<Layout, String> {
             Some(("zipped", v)) => l.zipped = v == "1",
             Some(("layout", "align4096")) => l.padding = Some(Padding::Align4096),
             Some(("layout", "gap64")) => l.padding = Some(Padding::Gap64),
-            Some(("hdr", v)) => l.header_align = v.parse().map_err(|_| format!("layout hdr={v}"))?,
+            Some(("hdr", v)) => {
+                l.header_align = v.parse().map_err(|_| format!("layout hdr={v}"))?;
+                if !(1..=MAX_HEADER_ALIGN).contains(&l.header_align) {
+                    return Err(format!("layout hdr={v}: 1 to {MAX_HEADER_ALIGN}"));
+                }
+            }
             Some(("plen", "size2")) => l.plen_size2 = true,
             Some(("size2", "minus64")) => l.size2_minus64 = true,
             Some(("gzip", "net" | "zlib9")) => {} // the gzip writer: `gzip_of`

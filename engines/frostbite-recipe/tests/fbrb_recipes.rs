@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use frostbite_core::fbrb;
 use frostbite_recipe::{Fbrb, SourceIndex, derive_copies, ondemand_layout, parse_layout};
 use xenolith_recipe::{
-    HashAlgo, HashMemo, Op, Options, Outcome, Recipe, Roots, SourceKind, assemble, made_path, sha1_hex,
+    FileCheck, HashAlgo, HashMemo, Op, Options, Outcome, Recipe, Roots, SourceKind, assemble, made_path, sha1_hex,
 };
 
 fn temp(name: &str) -> PathBuf {
@@ -133,14 +133,20 @@ impl Corpus {
         ix
     }
 
-    fn assemble(&self, r: &Recipe, out: &Path) -> Outcome {
+    /// Assembles `r` under `root` (format 1: the file reported, as BF1943's installer does; format 2: required).
+    fn assemble(&self, r: &Recipe, root: &Path) -> Outcome {
         let roots = Roots::new()
             .with(SourceKind::Stock, &self.stock)
             .with(SourceKind::Ported, &self.ported);
         let stage = self.dir.join("stage");
-        let mut opts = Options::for_recipe(r, &stage);
+        let check = if r.version >= 2 {
+            FileCheck::Require
+        } else {
+            FileCheck::Report
+        };
+        let mut opts = Options::new(&r.family, r.version, check, &stage);
         opts.made = Some(&self.made);
-        assemble(r, &Fbrb, &roots, &opts, &mut HashMemo::default(), out).unwrap()
+        assemble(r, &Fbrb, &roots, &opts, &mut HashMemo::default(), root).unwrap()
     }
 }
 
@@ -163,8 +169,9 @@ fn derive_then_assemble_is_byte_identical_in_both_formats() {
             r.to_text()
         };
         let r = Recipe::parse(&text).unwrap();
-        let out = c.dir.join(format!("out-{}.fbrb", algo.name()));
-        let o = c.assemble(&r, &out);
+        let root = c.dir.join(format!("out-{}", algo.name()));
+        let out = r.out_path(&root).unwrap();
+        let o = c.assemble(&r, &root);
         assert!(o.ok(), "{:?}", o.failures);
         assert!(o.file_identical);
         assert_eq!(fs::read(&out).unwrap(), c.want);
@@ -172,7 +179,7 @@ fn derive_then_assemble_is_byte_identical_in_both_formats() {
         assert_eq!(o.staged.get("copy ported"), Some(&1));
         assert_eq!(o.staged.get("made"), Some(&1));
         // twice: the same bytes (determinism)
-        let o = c.assemble(&r, &out);
+        let o = c.assemble(&r, &root);
         assert!(o.ok());
         assert_eq!(fs::read(&out).unwrap(), c.want);
     }
@@ -196,8 +203,9 @@ fn a_changed_source_entry_is_named_and_nothing_is_written() {
         fbrb::build(&[("Xbox/Name.res", "Mesh", b"ported mesh bytez")], true),
     )
     .unwrap();
-    let out = c.dir.join("out.fbrb");
-    let o = c.assemble(&r, &out);
+    let root = c.dir.join("out");
+    let out = r.out_path(&root).unwrap();
+    let o = c.assemble(&r, &root);
     assert!(!o.written && !out.exists());
     assert_eq!(o.failures.len(), 1);
     assert_eq!(o.failures[0].entry, "Objects/mesh.res");
@@ -224,10 +232,11 @@ fn a_truncated_source_bundle_is_an_error() {
         .with(SourceKind::Stock, &c.stock)
         .with(SourceKind::Ported, &c.ported);
     let stage = c.dir.join("stage");
-    let mut opts = Options::for_recipe(&r, &stage);
+    let mut opts = Options::new("ons", 2, FileCheck::Require, &stage);
     opts.made = Some(&c.made);
-    let out = c.dir.join("out.fbrb");
-    let res = assemble(&r, &Fbrb, &roots, &opts, &mut HashMemo::default(), &out);
+    let root = c.dir.join("out");
+    let out = r.out_path(&root).unwrap();
+    let res = assemble(&r, &Fbrb, &roots, &opts, &mut HashMemo::default(), &root);
     assert!(res.is_err() || !res.unwrap().written);
     assert!(!out.exists() && !stage.exists());
     let _ = fs::remove_dir_all(&c.dir);
@@ -254,8 +263,9 @@ fn an_ondemand_bundle_keeps_dices_stored_layout_and_a_zipped_one_is_refused() {
     );
     let r = Recipe::parse(&text).unwrap();
     assert_eq!(parse_layout(&r.layout).unwrap(), ondemand_layout());
-    let out = c.dir.join("od.fbrb");
-    let o = c.assemble(&r, &out);
+    let root = c.dir.join("od");
+    let out = r.out_path(&root).unwrap();
+    let o = c.assemble(&r, &root);
     assert!(o.written && o.failures.is_empty(), "{:?}", o.failures);
     let mut f = fs::File::open(&out).unwrap();
     let h = fbrb::read_header(&mut f).unwrap();
@@ -269,9 +279,10 @@ fn an_ondemand_bundle_keeps_dices_stored_layout_and_a_zipped_one_is_refused() {
     .unwrap();
     let roots = Roots::new().with(SourceKind::Stock, &c.stock);
     let stage = c.dir.join("stage");
-    let opts = Options::for_recipe(&zipped, &stage);
-    let out2 = c.dir.join("od2.fbrb");
-    let e = assemble(&zipped, &Fbrb, &roots, &opts, &mut HashMemo::default(), &out2).unwrap_err();
+    let opts = Options::new("bf1943", 1, FileCheck::Report, &stage);
+    let zipped_root = c.dir.join("od2");
+    let out2 = zipped.out_path(&zipped_root).unwrap();
+    let e = assemble(&zipped, &Fbrb, &roots, &opts, &mut HashMemo::default(), &zipped_root).unwrap_err();
     assert!(e.contains("on-demand"), "{e}");
     assert!(!out2.exists());
     let _ = fs::remove_dir_all(&c.dir);
@@ -310,8 +321,9 @@ fn a_format2_recipe_with_source_hashes_and_a_stored_gap64_target() {
         r.to_text()
             .contains("src S0 stock Dist/win32/levels/mp_002/level-00.fbrb sha256:")
     );
-    let out = c.dir.join("dist.fbrb");
-    let o = c.assemble(&r, &out);
+    let root = c.dir.join("dist");
+    let out = r.out_path(&root).unwrap();
+    let o = c.assemble(&r, &root);
     assert!(o.ok() && o.file_identical, "{:?}", o.failures);
     assert_eq!(fs::read(&out).unwrap(), fs::read(&refp).unwrap());
     assert_eq!(o.sources_hashed, 1);
@@ -344,4 +356,50 @@ fn bf1943_v1_recipes_read_and_write_back_when_given() {
     }
     eprintln!("{n} recipes, {entries} entries");
     assert!(n > 0);
+}
+
+#[test]
+fn a_layout_header_alignment_past_the_limit_is_refused() {
+    for bad in ["hdr=2147483647", "hdr=0", "hdr=-4096", "hdr=8192"] {
+        let e = parse_layout(&format!("zipped=0 layout=align4096 {bad}")).unwrap_err();
+        assert!(e.contains("hdr="), "{bad}: {e}");
+    }
+    assert_eq!(parse_layout("zipped=0 hdr=4096").unwrap().header_align, 4096);
+    assert_eq!(parse_layout("zipped=0 hdr=1").unwrap().header_align, 1);
+}
+
+#[test]
+fn a_format1_recipe_cannot_lower_the_callers_file_check() {
+    let c = corpus("v1check");
+    let ix = c.index();
+    let r = derive_copies(
+        &c.reference,
+        "bf1943",
+        "levels/x/level-00.fbrb",
+        &ix,
+        HashAlgo::Sha1,
+        &group,
+    )
+    .unwrap();
+    let mut r = Recipe::parse(&r.to_v1_text().unwrap()).unwrap();
+    assert_eq!(r.version, 1);
+    r.file = xenolith_recipe::Digest::new(HashAlgo::Sha1, &"0".repeat(40));
+    let roots = Roots::new()
+        .with(SourceKind::Stock, &c.stock)
+        .with(SourceKind::Ported, &c.ported);
+    let stage = c.dir.join("stage");
+    let root = c.dir.join("out");
+    // the caller requires the file: a format-1 file is held to it like any other
+    let mut opts = Options::new("bf1943", 1, FileCheck::Require, &stage);
+    opts.made = Some(&c.made);
+    let o = assemble(&r, &Fbrb, &roots, &opts, &mut HashMemo::default(), &root).unwrap();
+    assert!(!o.written && !o.ok() && !r.out_path(&root).unwrap().exists());
+    assert_eq!(o.failures[0].op, "file");
+    // an installer of format-2 recipes refuses it outright, and so does one of another family
+    for (family, min) in [("bf1943", 2), ("ons", 1)] {
+        let mut opts = Options::new(family, min, FileCheck::Require, &stage);
+        opts.made = Some(&c.made);
+        assert!(assemble(&r, &Fbrb, &roots, &opts, &mut HashMemo::default(), &root).is_err());
+    }
+    let _ = fs::remove_dir_all(&c.dir);
 }

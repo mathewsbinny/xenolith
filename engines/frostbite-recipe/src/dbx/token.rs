@@ -233,9 +233,20 @@ fn is_float(t: &str) -> bool {
 /// A value token list (after the `:`), not text, read back as (kind, payload).
 pub(crate) fn parse_value(toks: &[&str]) -> Result<(u8, Vec<u8>), String> {
     let first = *toks.first().ok_or("a value without its text")?;
-    if let Some(rest) = first.strip_prefix("!!").or_else(|| first.strip_prefix('!')) {
+    if let Some(rest) = first.strip_prefix('!') {
+        let (raw, rest) = match rest.strip_prefix('!') {
+            Some(r) => (true, r),
+            None => (false, rest),
+        };
         let (k, h) = rest.split_once(':').ok_or_else(|| format!("a bad value: {first}"))?;
         let kind = u8::from_str_radix(k, 16).map_err(|_| format!("a bad kind: {first}"))?;
+        // the kind is the element's high nibble
+        if kind > 0xF {
+            return Err(format!("a kind past 0xF: {first}"));
+        }
+        if !raw && h.len() != 4 {
+            return Err(format!("`!` is a two-byte value (4 hex digits): {first}"));
+        }
         if toks.len() != 1 {
             return Err(format!("a bad value: {}", toks.join(" ")));
         }
@@ -362,5 +373,23 @@ mod tests {
         assert_eq!(value(NUMBERS, &num(4, &1.5f32.to_bits().to_be_bytes()), b"X"), "#4 1.5");
         assert_eq!(text_index(&[5]), Some(5));
         assert_eq!(text_index(&[0x85, 0]), None);
+    }
+
+    #[test]
+    fn malformed_values_are_refused() {
+        let blob = format!("!6:{}", "AB".repeat(100_000));
+        for (t, want) in [
+            (blob.as_str(), "two-byte value"),
+            ("!6:AB", "two-byte value"),
+            ("!6:", "two-byte value"),
+            ("!10:0101", "past 0xF"),
+            ("!!1F:01", "past 0xF"),
+            ("!!6:ABC", "odd hex"),
+        ] {
+            let e = parse_value(&[t]).unwrap_err();
+            assert!(e.contains(want), "{t}: {e}");
+        }
+        assert_eq!(parse_value(&["!6:0101"]).unwrap(), (6, vec![1, 1]));
+        assert_eq!(parse_value(&["!!6:010203"]).unwrap(), (6, vec![1, 2, 3]));
     }
 }

@@ -276,6 +276,10 @@ fn set_text_refusals() {
         (ok.replace("# xbox-set 1", "# xbox-set 2"), "line 1"),
         (ok.replace("set s\n", ""), "no `set"),
         (ok.replace("levels/a.toy", "levels/../a.toy"), "line 4"),
+        // a pinned path with a drive or a stream would leave the player's folder when joined (N3)
+        (ok.replace(":levels/a.toy", ":C:/Windows/win.ini"), "line 4"),
+        (ok.replace("levels/a.toy", "levels/a.toy:ads"), "line 4"),
+        (ok.replace("levels/a.toy", "/levels/a.toy"), "line 4"),
         (ok.replace("sha256:", "sha1:"), "line 4"),
         (
             ok.replace("file 454108A800000003", "file 454108A800000002"),
@@ -334,7 +338,13 @@ fn store_takes_checked_files_from_a_package_or_a_folder() {
         "{r}"
     );
     assert!(!store3.path_of(&w.set.files[1].sha256).exists());
-    assert!(!store3.path_of(&w.set.files[1].sha256).with_extension("part").exists());
+    let gone = store3.path_of(&w.set.files[1].sha256);
+    let left = fs::read_dir(gone.parent().unwrap()).map_or(0, |d| {
+        d.flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .count()
+    });
+    assert_eq!(left, 0, "no .part<pid> file is left");
     let _ = fs::remove_dir_all(&w.dir);
 }
 
@@ -479,15 +489,17 @@ fn a_recipe_assembles_from_xbox_and_port_sources() {
     assert!(prep.ok(), "{prep:?}");
     assert_eq!((prep.ported, prep.port_hits, porter.runs.get()), (1, 0, 1));
     assert_eq!(prep.extract.from_package, 1); // only the file a recipe names
-    let out = w.dir.join("t.toy");
+    let root = w.dir.join("out");
+    let out = r.out_path(&root).unwrap();
     let mut memo = HashMemo::default();
+    let stage_dir = w.dir.join("stage");
     let o = assemble(
         &r,
         &Toy,
         &src,
-        &Options::for_recipe(&r, &w.dir.join("stage")),
+        &Options::new("ons", 2, xenolith_recipe::FileCheck::Require, &stage_dir),
         &mut memo,
-        &out,
+        &root,
     )
     .unwrap();
     assert!(o.ok() && o.file_identical, "{:?}", o.failures);

@@ -253,12 +253,7 @@ impl PackageSet {
                     if set.package(&pkg).is_none() {
                         return Err(err(format!("file of package {pkg}, which no earlier line pins")));
                     }
-                    if path.is_empty()
-                        || path.contains('\\')
-                        || path.split('/').any(|p| p.is_empty() || p == "." || p == "..")
-                    {
-                        return Err(err(format!("path `{path}`")));
-                    }
+                    crate::text::check_rel_path(path).map_err(err)?;
                     let sha256 = Digest::parse(h).map_err(err)?;
                     if sha256.algo != HashAlgo::Sha256 {
                         return Err(err("an inner file is named by SHA-256".into()));
@@ -565,7 +560,7 @@ impl XboxStore {
         Ok(rep)
     }
 
-    /// Writes one file through `fill` to `<dst>.part`, hashing it; renames it to `dst` when its SHA-256 and length
+    /// Writes one file through `fill` to `<dst>.part<pid>`, hashing it; renames it to `dst` when its SHA-256 and length
     /// are `f`'s. `Ok(Err(why))` for a mismatch or a read error of the input (the next input is tried), `Err` when
     /// the store cannot be written.
     fn file_checked(
@@ -576,7 +571,7 @@ impl XboxStore {
     ) -> Result<Result<u64, String>, String> {
         let dir = dst.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let part = dst.with_extension("part");
+        let part = part_path(dst);
         let out = File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         let mut w = HashingWriter::new(BufWriter::new(out), HashAlgo::Sha256);
         let filled = fill(&mut w);
@@ -605,6 +600,14 @@ impl XboxStore {
         fs::rename(&part, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         Ok(Ok(len))
     }
+}
+
+/// The temporary file `path` is written to before its hash is checked: `<path>.part<pid>`, so two processes filling
+/// one store do not write into each other's file.
+fn part_path(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(format!(".part{}", std::process::id()));
+    PathBuf::from(s)
 }
 
 /// Converts one source file into another (xenolith `port-fbrb` of an Xbox bundle).
@@ -678,7 +681,7 @@ impl PortCache {
     }
 
     /// The output for `input_file` (whose SHA-256 is `input`): from the cache when its record names the same key
-    /// and the file's length matches the record, else made through `porter` into `<key>.part`, hashed on the way,
+    /// and the file's length matches the record, else made through `porter` into `<key>.part<pid>`, hashed on the way,
     /// and renamed into place with its record.
     ///
     /// # Errors
@@ -698,7 +701,7 @@ impl PortCache {
         }
         let dir = path.parent().unwrap_or(&self.root);
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let part = path.with_extension("part");
+        let part = part_path(&path);
         let out = File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         let mut w = HashingWriter::new(BufWriter::new(out), HashAlgo::Sha256);
         let made = porter.port(input_file, &mut w);

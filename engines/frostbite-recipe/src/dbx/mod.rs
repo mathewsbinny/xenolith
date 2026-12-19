@@ -51,6 +51,14 @@ pub const MAX_VALUES: usize = 256;
 /// The most bases a body may name (`base` and `also` lines).
 pub const MAX_BASES: usize = 4;
 
+/// The longest new string a values-only body may add (bytes, as stored; a GUID text is 36): a longer one is a blob in
+/// all but name.
+pub const MAX_STRING_BYTES: usize = 256;
+
+/// The most zero bytes `strings fresh pad <n>` may add after a fresh string table (64 KiB): a larger value is refused
+/// rather than allocated.
+pub const MAX_PAD: usize = 64 << 10;
+
 /// Where a delta's base comes from (its `base` or `also` line).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaseRef {
@@ -837,6 +845,8 @@ fn parse_body(lines: &[String]) -> Result<Parsed<'_>, String> {
     let skip = p.bases.len().max(1);
     let mut strings_seen = false;
     let mut in_tree = false;
+    // the header lines in their order, each at most once: origin, w8, head, tail, strings
+    let mut last_header = 0u8;
     for (no, l) in lines.iter().enumerate().skip(skip) {
         let no = no + 1;
         if in_tree {
@@ -847,6 +857,22 @@ fn parse_body(lines: &[String]) -> Result<Parsed<'_>, String> {
             s.parse::<u32>()
                 .map_err(|_| format!("body line {no}: a bad number: {l}"))
         };
+        let rank = match l.split(' ').next().unwrap_or_default() {
+            "origin" => 1,
+            "w8" => 2,
+            "head" => 3,
+            "tail" => 4,
+            "strings" => 5,
+            _ => 0,
+        };
+        if rank > 0 {
+            if rank <= last_header {
+                return Err(format!(
+                    "body line {no}: a header line out of order or repeated (origin, w8, head, tail, strings): {l}"
+                ));
+            }
+            last_header = rank;
+        }
         if l == "origin linux" {
             p.linux = true;
         } else if let Some(x) = l.strip_prefix("w8 ") {
@@ -862,6 +888,9 @@ fn parse_body(lines: &[String]) -> Result<Parsed<'_>, String> {
             strings_seen = true;
         } else if let Some(x) = l.strip_prefix("strings fresh pad ") {
             p.pad = num(x)? as usize;
+            if p.pad > MAX_PAD {
+                return Err(format!("body line {no}: a pad of {} bytes (at most {MAX_PAD})", p.pad));
+            }
             strings_seen = true;
         } else if let Some(x) = l.strip_prefix("s ") {
             if !strings_seen || p.asis {
@@ -890,8 +919,9 @@ fn range(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// What a values-only body may not hold, one line each: raw bytes (`!!`), bytes after the tree other than the closing
-/// zero (or none), number lists longer than [`MAX_VALUES`].
+/// What a values-only body may not hold, one line each: raw bytes (`!!`, or a `!` value that is not two bytes),
+/// bytes after the tree other than the closing zero (or none), number lists longer than [`MAX_VALUES`], new strings
+/// longer than [`MAX_STRING_BYTES`] or holding control bytes or bytes that are not UTF-8 (`\xHH`).
 #[must_use]
 pub fn values_only(lines: &[String]) -> Vec<String> {
     let mut v = Vec::new();
@@ -904,6 +934,11 @@ pub fn values_only(lines: &[String]) -> Vec<String> {
                 && !matches!(x, "" | "00")
             {
                 v.push(format!("line {no}: raw bytes after the tree"));
+            } else if let Some(x) = l.strip_prefix("s ")
+                && !x.starts_with('=')
+                && let Some(why) = new_string_not_value(x)
+            {
+                v.push(format!("line {no}: {why}"));
             }
             continue;
         }
@@ -918,11 +953,52 @@ pub fn values_only(lines: &[String]) -> Vec<String> {
         let first = val.first().copied().unwrap_or_default();
         if first.starts_with("!!") {
             v.push(format!("line {no}: raw bytes ({} chars)", first.len()));
+        } else if let Some(x) = first.strip_prefix('!')
+            && x.split_once(':').is_none_or(|(_, h)| h.len() != 4)
+        {
+            v.push(format!(
+                "line {no}: a hex blob ({} chars) where a two-byte value goes",
+                first.len()
+            ));
         } else if first.starts_with('#') && val.len() > MAX_VALUES + 1 {
             v.push(format!("line {no}: a list of {} numbers", val.len() - 1));
         }
     }
     v
+}
+
+/// Why a new string of a values-only body (an `s` line's argument: a quoted string, or `u5 <seed> [<prefix>]`) is not
+/// a value: longer than [`MAX_STRING_BYTES`] as stored, or holding control bytes or bytes that are not UTF-8.
+fn new_string_not_value(arg: &str) -> Option<String> {
+    let parts: Vec<Vec<u8>> = match arg.strip_prefix("u5 ") {
+        Some(r) => match token::split(r) {
+            Ok(t) => match t.iter().map(|x| token::unquote(x)).collect::<Result<Vec<_>, _>>() {
+                Ok(p) => p,
+                Err(e) => return Some(e),
+            },
+            Err(e) => return Some(e),
+        },
+        None => match token::unquote(arg) {
+            Ok(s) => vec![s],
+            Err(e) => return Some(e),
+        },
+    };
+    // a `u5` string is its prefix and a 36-character GUID; its seed is not stored
+    let stored = if arg.starts_with("u5 ") {
+        parts.get(1).map_or(0, Vec::len) + 36
+    } else {
+        parts.first().map_or(0, Vec::len)
+    };
+    if stored > MAX_STRING_BYTES {
+        return Some(format!("a new string of {stored} bytes (at most {MAX_STRING_BYTES})"));
+    }
+    if parts
+        .iter()
+        .any(|s| !std::str::from_utf8(s).is_ok_and(|t| !t.chars().any(char::is_control)))
+    {
+        return Some("a new string holding control bytes or bytes that are not UTF-8".into());
+    }
+    None
 }
 
 struct Builder<'a> {
@@ -1008,6 +1084,15 @@ impl Builder<'_> {
         depth: usize,
         ctx: &[Vec<NodeId>],
     ) -> Result<Vec<ONode>, String> {
+        // checked before the recursion goes deeper, not after the tree is built: a body of a few thousand lines,
+        // each one space deeper, would overflow the stack first
+        if depth > frostbite_core::dbxedit::MAX_DEPTH {
+            let no = lines.get(*at).map_or(0, |x| x.0);
+            return Err(format!(
+                "body line {no}: elements nested more than {} deep",
+                frostbite_core::dbxedit::MAX_DEPTH
+            ));
+        }
         let mut out = Vec::new();
         while let Some(&(no, l)) = lines.get(*at) {
             let d = l.len() - l.trim_start_matches(' ').len();

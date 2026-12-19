@@ -23,6 +23,9 @@ ONS-PORT-01e, `assets/onslaught/recipes`. xenolith provides only the format and 
 - On disk a recipe is either `<target with / as __>.recipe` (plain text) or the same name with `.gz` added.
   `read_file` recognises gzip by its magic bytes, not by the file name. `to_gz` writes deterministic gzip (no file
   name, time 0, level 9), so the same recipe always gives the same bytes.
+- A recipe's text is at most `MAX_RECIPE_BYTES` (64 MiB; the largest Onslaught recipe is about 5.6 MB). `read_file`
+  and `read_bytes` refuse a longer file, and stop inflating a `.recipe.gz` at that length (a decompression bomb is
+  refused, not read into memory).
 - Order:
   1. the magic line;
   2. the header lines;
@@ -60,15 +63,29 @@ base S1:GameModes/Rush
 |---|---|---|
 | `# <family>-recipe <n>` | yes, first | `family` is lower-case letters and digits (`ons`, `bf1943`). `n` is the format version. A version newer than the reader is refused with "update xenolith-recipe". |
 | `set <id>` | no, once | The recipe set (`onslaught-r1`). A re-derive that changes any output gets a new id. |
-| `target <path>` | yes, once | The file's path under its module, with forward slashes. |
+| `target <path>` | yes, once | The file's path under its module, with forward slashes. The path rule below applies: a target that could leave the install folder is refused by the parser, in both formats. |
 | `container <id>` | no, once | The container format. The default is `fbrb`, the only container so far. |
 | `file <algo>:<hex> <length>` | yes, once | The target's digest and length. Format 2 uses `sha256`. |
-| `layout <tokens>` | no, once | The container's layout. For FbRB these are FbrbTool's manifest tokens: `zipped=0/1`, `layout=align4096/gap64`, `hdr=<n>`, `plen=size2`, `size2=minus64`; `gzip=zlib9` for a bundle whose gzip members another writer made (zlib level 9, header extra flags 2, OS 255: battlefield-opfor's writer of 2026-11), FbrbTool's otherwise. The whole-file container's layout is `whole`. |
+| `layout <tokens>` | no, once | The container's layout. For FbRB these are FbrbTool's manifest tokens: `zipped=0/1`, `layout=align4096/gap64`, `hdr=<n>` (1 to `MAX_HEADER_ALIGN`, 4096: FbrbTool writes 1 or 4096, and the writer pads the header with up to `n` zeros, so a larger value is refused), `plen=size2`, `size2=minus64`; `gzip=zlib9` for a bundle whose gzip members another writer made (zlib level 9, header extra flags 2, OS 255: battlefield-opfor's writer of 2026-11), FbrbTool's otherwise. The whole-file container's layout is `whole`. |
 | `needs stage <id> <version>` | no, repeated | A xenolith stage the ops need, with its output version. It is part of an installer's cache key (ISK). |
+
+**The path rule** (`check_rel_path`; round ONS-RECIPE-HARDEN, from review finding B1). A target, and a source's path
+under its root, is refused when it:
+- is empty, or starts with `/`;
+- contains `\`, `:` (so no drive prefix such as `C:` and no NTFS stream), or a control character;
+- has an empty, `.` or `..` part;
+- has a part ending in `.` or a space (Windows drops those);
+- has a part that is a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`-`COM9`,
+  `LPT1`-`LPT9`, with or without an extension).
+
+The assembler checks again: it writes only to `Recipe::out_path(root)`, the target joined part by part under the
+install root the caller gives, so a recipe model built in code without the parser cannot leave the root either.
 
 ## Sources
 `src <id> <kind> <path> [sha256:<hex>]`. The id is letters, digits and `_` (format 1's ids are `0`, `1` ...). A path
-has forward slashes, no spaces, no empty, `.` or `..` parts, and no `:` except in an `xbox` path.
+follows the path rule above and has no spaces (`check_source_path`, in both formats); an `xbox` path is
+`<package id>:<path>`, the package id letters and digits and the path after the `:` under the rule; a `port` path is a
+source id. The parser enforces this, so every `Sources` implementation gets it, not only `Roots`.
 
 | Kind | Path | Found at (`Roots`) |
 |---|---|---|
@@ -197,13 +214,28 @@ Values:
 - `#<size> v ...`: numbers. Sizes 4 and 8 are written as floats in Rust's shortest round-trip text when their
   exponent is normal, else as signed whole numbers. Hash and id fields are always written as whole numbers. Sizes 1 and
   2 are written as unsigned whole numbers. A token with `.`, `e`, `inf` or `NaN` reads as a float;
-- `!<kind>:<hex4>`: a two-byte value of that kind;
+- `!<kind>:<hex4>`: a two-byte value of that kind: exactly 4 hex digits, anything else is refused;
 - `!!<kind>:<hex>`: raw bytes, for anything stored another way (for example a varint longer than it needs).
 
-**Values only.** A body marked `origin linux` may hold numbers, strings and references, but not `!!` raw bytes, a
-`tail` other than `00`, or number lists of more than 256 values (a blob in all but name). `derive` refuses to write
-such a body, and the handler refuses to apply one. This follows the user's ruling of 2026-12-18 on Linux-origin
-partitions.
+A value's kind is one hex digit (0 to F, the element's high nibble); a larger kind is refused.
+
+**Limits** (round ONS-RECIPE-HARDEN). Every body:
+- header lines in the order of the table above, each at most once (`origin`, `w8`, `head`, `tail`, `strings`);
+- `strings fresh pad <n>`: `n` at most `MAX_PAD` (64 KiB), refused rather than allocated;
+- tree lines nested at most `frostbite_core::dbxedit::MAX_DEPTH` (256) deep, checked before the applier goes a level
+  deeper (a deeper body is an error, not a stack overflow);
+- a base partition whose declared string count is more than its length / 4 is refused before anything is allocated.
+
+**Values only.** A body marked `origin linux` may hold numbers, strings and references, but not:
+- `!!` raw bytes, or a `!` value that is not two bytes (a hex blob);
+- a `tail` other than `00`;
+- number lists of more than `MAX_VALUES` (256) values (a blob in all but name);
+- new strings (`s` lines other than `s =` runs) longer than `MAX_STRING_BYTES` (256 bytes as stored; a `u5` string is
+  its prefix and a 36-character GUID), or holding control bytes or bytes that are not UTF-8 (`\xHH`).
+
+`derive` refuses to write such a body, and the handler refuses to apply one (`values_only` lists every line that
+breaks the rule). This follows the user's ruling of 2026-12-18 on Linux-origin partitions. There is no limit per body
+or per recipe yet: that waits for the user's ruling on review finding B2.
 
 **Choosing bases.** `derive` takes the bases it is given; the caller picks them. The round's proof tool
 (`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
@@ -269,6 +301,15 @@ file and assembled from the player-side sources, and must equal the reference by
 another package with the pinned files: sources are keyed by content hash, so a file that hashes the same serves.
 The scratch folder holds EA bytes (the Xbox store, the port cache, the run store): delete it after use.
 
+**Linux-origin partitions** (`is_linux`, frozen for `onslaught-r1`): `materials_linux`; a partition whose GUID the
+restored port seeded from `opfor-linux:<name>`; every world Havok asset partition of the level. Since round
+ONS-RECIPE-HARDEN a partition is also Linux-origin when it is the *twin* of one seen earlier in the same level
+(`LinuxSeen`): the same entry name, or the same values (a SHA-1 over every non-text value of the tree, in file order,
+with its kind and length; at least 16 values). This marks the `dist` copies of the Linux world partitions
+(`StaticCullTree` ...), which keep the stock GUIDs so the seed test misses them, yet carry the same values. The derive
+lists `levels/<lv>` before `dist/levels/<lv>`, so the `levels` copy is always seen first. Each report row lists its
+twins (`linux_twins`: entry and `name` or `values`), and the report counts them.
+
 ## Xbox sources (round ONS-PORT-01b)
 `xenolith_recipe::xbox` turns the player's Xbox 360 packages into `xbox` and `port` sources.
 
@@ -285,7 +326,8 @@ file 454108A800000003:levels/ons_mp_002/level-00.fbrb sha256:<64 hex> 23588789
 
 A `package` line gives the id the recipes use (the file name the console stores the package under), the title id,
 the content type, the content id, the package file's length and its display name. A `file` line gives
-`<package id>:<path inside>` (spelt as the package's file table spells it), the SHA-256 and the length.
+`<package id>:<path inside>` (spelt as the package's file table spells it), the SHA-256 and the length. The path inside
+follows the recipe path rule (no `:`, no drive, no `..`).
 
 **Identifying a package.** `identify` reads the STFS header. A package file is matched to a pinned package by title id,
 content type and **content id**. The content id (header `0x32C`) is the SHA-1 of the header's signed part, which
@@ -296,7 +338,7 @@ into has no header: it may serve any pinned file, and each file is checked by it
 
 **The store.** `XboxStore::extract(set, inputs, wanted)` reads each wanted file once from a matching package file (in
 1 MiB runs, `stfs::Package::read_to`) or from a folder (path matched without case). It hashes the file as it writes
-`<sha256>.part`, and renames it to `<store>/<sha256[..2]>/<sha256>` only when the SHA-256 and length are the pin's. A
+`<sha256>.part<pid>` (the writing process's id, so two installers filling one store never share a file), and renames it to `<store>/<sha256[..2]>/<sha256>` only when the SHA-256 and length are the pin's. A
 file already in the store with its length is kept. Each failure is a `Refusal` that names the file and says what the
 player should give: the package id, display name and content id, or "is revision X; this set needs Y" for another
 revision of a pinned package. Package files of the title that the set does not read are listed with the packages it
@@ -323,8 +365,12 @@ entry of its `xbox` source. Every other kind resolves through `Roots`. `prepare(
 
 `assemble` then checks every source's hash as usual.
 
-`assemble(recipe, container, sources, options, memo, out)` works through these steps in order:
+`assemble(recipe, container, sources, options, memo, out_root)` works through these steps in order:
 
+0. The caller's `Options` say what it installs: `Options::new(family, min_version, file_check, stage)`. A recipe of
+   another family, or of a format older than `min_version`, is refused (`Err`). The file check is the caller's: a
+   format-1 file cannot lower it (before round ONS-RECIPE-HARDEN, `Options::for_recipe` let a `# bf1943-recipe 1`
+   line choose `Report`). The output is `Recipe::out_path(out_root)` (the path rule, checked again).
 1. The container checks the layout and every entry's columns. For FbRB, an `async/ondemand_*` target must have
    DICE's stored on-demand layout.
 2. Every `made` entry is looked up in the store and its SHA-1 checked. Every extension op must have a handler.
@@ -336,15 +382,27 @@ entry of its `xbox` source. Every other kind resolves through `Roots`. `prepare(
    earlier staged entries by name, and any source entry.
 6. The container packs the target into `<out>.assembling` through a hashing writer. The target's digest and length
    are compared with the recipe's.
-   - `FileCheck::Require` (format 2): a mismatch removes the file, and nothing is installed.
-   - `FileCheck::Report` (format 1): the file is kept, and the outcome reports whether it matches.
-7. The file is renamed to `<out>`, and the stage folder is emptied.
+   - `FileCheck::Require` (every Onslaught install): a mismatch removes the file, and nothing is installed.
+   - `FileCheck::Report` (BF1943's format-1 recipes, whose tests and hand-made files carry placeholder hashes; the
+     caller chooses it): the file is kept, and the outcome reports whether it matches.
+7. The file is renamed to `<out>`, and the stage folder is emptied. Each process stages in its own `p<pid>` folder
+   inside the caller's stage folder, so two installers sharing one stage folder do not clear each other's files.
+
+`Outcome::ok()` is true only when the file was written **and** its digest and length are the recipe's
+(`file_identical`): a file kept under `FileCheck::Report` that differs is not ok.
 
 Every failed check is a `Failure` (entry, op, source, what), and then nothing is written. `Err` is kept for things
 that are not checks: an unreadable or truncated source, a write error, or a recipe the container refuses.
 
 The stage holds the target's entries uncompressed while it is packed. That is the scratch disk a target needs, and
 the outcome reports it as `stage_bytes`.
+
+## Format 1's canonical form
+BF1943's format-1 files are written back byte for byte only when they are canonical: no comments or empty lines, no
+CR, lower-case hex, LF line ends and a final newline (what `to_v1_text` writes; every file in battlefield-opfor's
+`assets/bf1943/recipes` is). A hand-edited file with a comment or upper-case hex reads the same, but is written back in
+the canonical form. The path rule and "no spaces in a source path" apply to format 1 as well, so every format-1
+recipe can be written as format 2.
 
 ## Measurements (round ONS-PORT-01a)
 The numbers are in `BENCHMARKS.md`, section "Recipe assembler (ONS-PORT-01a)".

@@ -644,20 +644,134 @@ fn the_dbx_op_assembles_inside_an_fbrb_target() {
     let stage = dir.join("stage");
     let handler = DbxDelta;
     let handlers: [&dyn xenolith_recipe::OpHandler; 1] = [&handler];
-    let mut o = Options::for_recipe(&rec, &stage);
+    let mut o = Options::new("ons", 2, FileCheck::Require, &stage);
     o.handlers = &handlers;
-    o.file_check = FileCheck::Require;
-    let out = dir.join("out.fbrb");
+    let root = dir.join("out");
+    let out = rec.out_path(&root).unwrap();
     let got = assemble(
         &rec,
         &frostbite_recipe::Fbrb,
         &roots,
         &o,
         &mut HashMemo::default(),
-        &out,
+        &root,
     )
     .unwrap();
     assert!(got.ok() && got.file_identical, "{:?}", got.failures);
     assert_eq!(fs::read(&out).unwrap(), want);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A Linux-origin body derived from a small partition of numbers (the hardening tests edit it by hand).
+fn linux_body() -> Vec<String> {
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"P")], b"", vec![]);
+    d.roots_mut().push(p);
+    let f = d.new_node(b"field", NUMBERS, &[(b"name", b"V")], b"", numbers(&mut Rng(5), 4));
+    d.children_mut(p).unwrap().push(f);
+    let o = DeriveOptions {
+        name: "Levels/MP_002/materials_linux.dbx",
+        bases: vec![],
+        linux: true,
+    };
+    let lines = dbx::derive(&[], &d.write().unwrap(), &o).unwrap().lines;
+    assert!(dbx::values_only(&lines).is_empty());
+    lines
+}
+
+#[test]
+fn values_only_bodies_refuse_hex_blobs_and_long_or_binary_strings() {
+    let good = linux_body();
+    // S1: a `!` value is two bytes; a longer hex blob behind a single `!` is raw bytes
+    let mut bad = good.clone();
+    let at = bad.iter().position(|l| l.contains(" : #")).unwrap();
+    let head = bad[at].split(" : ").next().unwrap().to_owned();
+    bad[at] = format!("{head} : !6:{}", "AB".repeat(100_000));
+    let v = dbx::values_only(&bad);
+    assert!(v.iter().any(|x| x.contains("hex blob")), "{v:?}");
+    assert!(dbx::apply(&[], &bad).unwrap_err().contains("values only"));
+    // S2: a new string longer than MAX_STRING_BYTES, or holding control bytes, is not a value
+    let strings_at = good.iter().position(|l| l.starts_with("strings ")).unwrap();
+    for s in [
+        format!("s {}", "x".repeat(dbx::MAX_STRING_BYTES + 1)),
+        format!("s \"{}\"", "a b".repeat(200)),
+        "s \"\\x01\\x02\"".to_owned(),
+        "s \"\\xFF\"".to_owned(),
+        format!("s u5 seed \"{}\"", "p".repeat(dbx::MAX_STRING_BYTES)),
+    ] {
+        let mut bad = good.clone();
+        bad.insert(strings_at + 1, s.clone());
+        let v = dbx::values_only(&bad);
+        assert_eq!(v.len(), 1, "{s}: {v:?}");
+        assert!(dbx::apply(&[], &bad).unwrap_err().contains("values only"), "{s}");
+    }
+    // a string at the bound is still a value
+    let mut ok = good.clone();
+    ok.insert(strings_at + 1, format!("s {}", "x".repeat(dbx::MAX_STRING_BYTES)));
+    assert!(dbx::values_only(&ok).is_empty());
+    // the same long string outside a Linux body is not checked by values_only (bodies of other origin hold strings)
+    let plain: Vec<String> = bad_without_origin(&good, strings_at);
+    assert!(dbx::apply(&[], &plain).is_ok());
+}
+
+fn bad_without_origin(good: &[String], strings_at: usize) -> Vec<String> {
+    let mut v: Vec<String> = good.iter().filter(|l| *l != "origin linux").cloned().collect();
+    // the long string is not used by the tree: the table grows and the partition still writes
+    v.insert(strings_at, format!("s {}", "x".repeat(dbx::MAX_STRING_BYTES + 1)));
+    v
+}
+
+#[test]
+fn a_string_pad_past_the_limit_is_refused_not_allocated() {
+    let mut body = linux_body();
+    let at = body.iter().position(|l| l == "strings fresh").unwrap();
+    body[at] = "strings fresh pad 4294967295".into();
+    let e = dbx::apply(&[], &body).unwrap_err();
+    assert!(e.contains("a pad of") && e.contains(&dbx::MAX_PAD.to_string()), "{e}");
+    body[at] = format!("strings fresh pad {}", dbx::MAX_PAD + 1);
+    assert!(dbx::apply(&[], &body).unwrap_err().contains("a pad of"));
+}
+
+#[test]
+fn a_body_nested_past_the_depth_limit_is_refused_without_overflowing_the_stack() {
+    // thousands of containers, each one space deeper: refused at MAX_DEPTH, before the recursion goes on
+    let mut lines: Vec<String> = vec!["base new".into(), "strings fresh".into(), "s a".into(), "tree".into()];
+    for i in 0..3_000 {
+        lines.push(format!("{}+a", " ".repeat(i)));
+    }
+    let e = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || dbx::apply(&[], &lines).unwrap_err())
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(e.contains("nested more than"), "{e}");
+}
+
+#[test]
+fn header_lines_out_of_order_or_repeated_are_refused() {
+    let good = linux_body();
+    let strings_at = good.iter().position(|l| l.starts_with("strings ")).unwrap();
+    let mut twice = good.clone();
+    twice.insert(1, "origin linux".into());
+    let mut late = good.clone();
+    late.insert(strings_at + 1, "w8 24".into());
+    let mut swapped = good.clone();
+    swapped.insert(1, "head 0".into());
+    swapped.insert(1, "tail 00".into());
+    for (bad, what) in [(twice, "twice"), (late, "late"), (swapped, "swapped")] {
+        let e = dbx::apply(&[], &bad).unwrap_err();
+        assert!(e.contains("out of order or repeated"), "{what}: {e}");
+    }
+}
+
+#[test]
+fn a_base_declaring_more_strings_than_it_can_hold_is_refused() {
+    let mut a = partition(&mut Rng(9));
+    // the string count (offset 20) far past what the file can hold
+    a[20..24].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    let lines: Vec<String> = vec!["base S1:a.dbx".into(), "strings asis".into(), "tree".into()];
+    let e = dbx::apply(&[a.as_slice()], &lines).unwrap_err();
+    assert!(e.contains("strings declared"), "{e}");
 }

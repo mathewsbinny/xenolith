@@ -225,12 +225,14 @@ fn v1(a: &[String]) -> Result<(), String> {
     let t0 = Instant::now();
     for f in files {
         let r = xenolith_recipe::read_file(&f)?;
-        let out = scratch.join("target.fbrb");
+        let out_root = scratch.join("target");
         let stage = scratch.join("stage");
-        let mut opts = Options::for_recipe(&r, &stage);
+        // BF1943's format-1 recipes: their tests and hand-made files carry placeholder file hashes, so the file is
+        // reported, not required (the caller's choice, not the file's)
+        let mut opts = Options::new("bf1943", 1, FileCheck::Report, &stage);
         opts.made = Some(made);
         let t = Instant::now();
-        let o = match assemble(&r, &Fbrb, &roots, &opts, &mut memo, &out) {
+        let o = match assemble(&r, &Fbrb, &roots, &opts, &mut memo, &out_root) {
             Ok(o) => o,
             Err(e) => {
                 println!(
@@ -265,7 +267,7 @@ fn v1(a: &[String]) -> Result<(), String> {
         for fl in o.failures.iter().take(5) {
             println!("  failure: {fl}");
         }
-        let _ = fs::remove_file(&out);
+        let _ = fs::remove_dir_all(&out_root);
     }
     println!(
         "{{\"total\":{{\"targets\":{targets},\"entries\":{entries},\"ok\":{ok},\"file_identical\":{identical},\"secs\":{:.1}}}}}",
@@ -389,10 +391,9 @@ fn bench(scratch: &Path, mib: usize) -> Result<(), String> {
     let r = Recipe::parse(&r.to_text())?;
     let roots = Roots::new().with(SourceKind::Stock, &stock);
     let stage = scratch.join("stage");
-    let out = scratch.join("out/level-00.fbrb");
+    let out = scratch.join("out");
     let mut memo = HashMemo::default();
-    let mut opts = Options::for_recipe(&r, &stage);
-    opts.file_check = FileCheck::Report;
+    let opts = Options::new("ons", 2, FileCheck::Report, &stage);
     let t = Instant::now();
     let o = assemble(&r, &Fbrb, &roots, &opts, &mut memo, &out)?;
     let first = t.elapsed().as_secs_f64();
@@ -408,8 +409,7 @@ fn bench(scratch: &Path, mib: usize) -> Result<(), String> {
     let mut r2 = r.clone();
     r2.file = d;
     r2.file_len = len;
-    let mut opts = Options::for_recipe(&r2, &stage);
-    opts.file_check = FileCheck::Require;
+    let opts = Options::new("ons", 2, FileCheck::Require, &stage);
     let t = Instant::now();
     let o2 = assemble(&r2, &Fbrb, &roots, &opts, &mut memo, &out)?;
     println!(
