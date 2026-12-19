@@ -14,7 +14,9 @@
 //!    index order (stock `Package` then `Dist` in path order, then the set's bundles in pin order);
 //! 3. `dbx` for a made `.dbx` partition: a delta against the bases [`dbx_candidates`] lists, the smallest body that
 //!    applies back to the partition winning (ties: the first in that order);
-//! 4. `run` for anything else, with the producer that makes it today and the round whose op replaces it
+//! 4. `shdb`, `apt` or `conv` (round ONS-PORT-01d, [`ext`]) for a made shader database, movie or Mark V resource
+//!    of the Onslaught stages, when the op run in-process gives the entry's bytes;
+//! 5. `run` for anything else, with the producer that makes it today and the round whose op replaces it
 //!    ([`classify_run`]). The derive's check takes a `run` entry's bytes from the run store, filled here from the
 //!    reference: it proves the recipe's slot and hash, not a producer.
 //!
@@ -37,6 +39,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::ons_ops::{AptOp, ConvOp};
+use crate::ons_shdb::ShdbOp;
 use frostbite_recipe::dbx::{self, BaseRef, DbxDelta, DeriveOptions, uuid5};
 use frostbite_recipe::{Fbrb, FbrbFile, entry_hashes, layout_text, meta_of};
 use serde_json::{Value, json};
@@ -47,6 +51,8 @@ use xenolith_recipe::{
     Container, ContainerFile, FileCheck, HashMemo, OpCx, OpHandler, Options, Roots, WholeFile, assemble, made_path,
     recipe_file_name, to_gz,
 };
+
+mod ext;
 
 /// The recipe family (`# ons-recipe 2`).
 pub const FAMILY: &str = "ons";
@@ -144,6 +150,10 @@ struct Index {
     dbx: HashMap<String, Vec<(usize, String)>>,
     /// stock + port partitions by partition GUID and primary instance GUID (as stored)
     by_guid: Vec<(Vec<u8>, usize, String)>,
+    /// every live entry by lower name: (bundle, name as stored, SHA-1)
+    by_lname: HashMap<String, Vec<(usize, String, String)>>,
+    /// `BFBC2Game.exe`: a whole stock file (the Mark V Havok conversion's class table)
+    exe: Option<usize>,
     entries: usize,
 }
 
@@ -196,6 +206,10 @@ impl Index {
             let Some(e) = header.entries.get(i) else { continue };
             let low = e.name.to_ascii_lowercase();
             self.by_name.entry((low.clone(), h.clone())).or_default().push(bi);
+            self.by_lname
+                .entry(low.clone())
+                .or_default()
+                .push((bi, e.name.clone(), h.clone()));
             self.by_hash.entry(h).or_default().push((bi, e.name.clone()));
             self.entries += 1;
             if partitions && low.ends_with(".dbx") {
@@ -570,6 +584,8 @@ struct Made {
 
 /// One target's derivation: the recipe and its report row.
 struct Derived {
+    /// Round 01d's attempts: per made entry of the Onslaught stages, its op or why it stays `run`.
+    ext_rows: Vec<Value>,
     /// Partitions marked Linux-origin as twins of an earlier one ([`LinuxSeen`]): name and why.
     linux_twins: Vec<Value>,
     recipe: Recipe,
@@ -584,11 +600,14 @@ enum Pending {
     Copy(usize, Option<String>),
     Dbx(Vec<String>, Vec<usize>),
     Run(RunKind),
+    /// Round 01d's `shdb`, `apt` and `conv`.
+    Ext(ext::Ext),
 }
 
 #[allow(
     clippy::too_many_lines,
     clippy::too_many_arguments,
+    clippy::many_single_char_names,
     reason = "the derivation's steps, in order"
 )]
 fn derive_bundle(
@@ -600,6 +619,7 @@ fn derive_bundle(
     run_store: &Path,
     port_needs: &[Need],
     seen: &mut LinuxSeen,
+    log: &mut dyn FnMut(&str),
 ) -> Result<Derived, String> {
     let path = reference.join(rel);
     let (header, hashes) = entry_hashes(&path)?;
@@ -841,6 +861,71 @@ fn derive_bundle(
         }
     }
 
+    // round 01d: the Onslaught stages' shader databases, movies and Mark V resources made again by their ops
+    let mut ext_rows = Vec::new();
+    let ext_slots: Vec<usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            matches!(p, Pending::Run(rk) if ["onslaught.shaders", "onslaught.movies", "onslaught.markv"].contains(&rk.producer))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if !ext_slots.is_empty() {
+        let entries: Vec<ext::TargetEntry> = header
+            .entries
+            .iter()
+            .zip(&pending)
+            .map(|(e, p)| {
+                let c = match p {
+                    Pending::Copy(bi, n) => Some((*bi, n.clone().unwrap_or_else(|| e.name.clone()))),
+                    _ => None,
+                };
+                (e.name.clone(), e.type_name.clone(), c)
+            })
+            .collect();
+        let mut t = ext::Target::new(lv, rel, entries, ix.exe);
+        for i in ext_slots {
+            let (Some(e), Some(h)) = (header.entries.get(i), hashes.get(i)) else {
+                continue;
+            };
+            let Some(Pending::Run(rk)) = pending.get(i) else {
+                continue;
+            };
+            let producer = rk.producer;
+            let te = Instant::now();
+            let data = fs::read(made_path(run_store, h)).map_err(|err| format!("run store {}: {err}", e.name))?;
+            let r = match producer {
+                "onslaught.shaders" => ext::shdb(ix, &mut t, &e.name, &data, log),
+                "onslaught.movies" => ext::apt(ix, &t, &e.name, h),
+                _ => ext::conv(ix, &t, &e.name, h),
+            };
+            // a later entry (the Mark V set) may read this one as made
+            t.made.insert(e.name.to_ascii_lowercase(), data);
+            let secs = te.elapsed().as_secs_f64();
+            match r {
+                Ok(x) => {
+                    log(&format!(
+                        "  {} {}: {} body, {} lines, {secs:.1} s",
+                        x.kind,
+                        e.name,
+                        x.kind,
+                        x.lines.len()
+                    ));
+                    ext_rows.push(json!({"entry": e.name, "op": x.kind, "lines": x.lines.len(), "secs": secs}));
+                    if let Some(slot) = pending.get_mut(i) {
+                        *slot = Pending::Ext(x);
+                    }
+                }
+                Err(err) => {
+                    log(&format!("  {producer} {}: stays run: {err}", e.name));
+                    ext_rows
+                        .push(json!({"entry": e.name, "op": "run", "producer": producer, "error": err, "secs": secs}));
+                }
+            }
+        }
+    }
+
     // source ids: stock S, xbox X, port P, each in first-use order (a port's use counts for its xbox source)
     let mut first_use: Vec<usize> = Vec::new();
     let note = |bi: usize, ix: &Index, first_use: &mut Vec<usize>| {
@@ -859,6 +944,11 @@ fn derive_bundle(
             Pending::Dbx(_, bases) => {
                 for bi in bases {
                     note(*bi, ix, &mut first_use);
+                }
+            }
+            Pending::Ext(x) => {
+                for bi in ext::placeholders(&x.lines) {
+                    note(bi, ix, &mut first_use);
                 }
             }
             _ => {}
@@ -942,6 +1032,7 @@ fn derive_bundle(
     let mut run_bodies: Vec<(&'static str, String)> = Vec::new();
     let mut runs = Vec::new();
     let mut nd = 0;
+    let mut next_ext: BTreeMap<&'static str, usize> = BTreeMap::new();
     for ((p, e), h) in pending.into_iter().zip(&header.entries).zip(&hashes) {
         let op = match p {
             Pending::Deleted => Op::Deleted,
@@ -963,6 +1054,32 @@ fn derive_bundle(
                 });
                 Op::Ext {
                     kind: dbx::KIND.into(),
+                    arg: id,
+                }
+            }
+            Pending::Ext(x) => {
+                let n = next_ext.entry(x.kind).or_insert(0);
+                *n += 1;
+                let id = format!(
+                    "{}{n}",
+                    match x.kind {
+                        "shdb" => "H",
+                        "apt" => "A",
+                        _ => "C",
+                    }
+                );
+                let lines = x
+                    .lines
+                    .iter()
+                    .map(|l| ext::rewrite_refs(l, &ids))
+                    .collect::<Result<Vec<_>, _>>()?;
+                bodies.push(Body {
+                    id: id.clone(),
+                    kind: x.kind.into(),
+                    lines,
+                });
+                Op::Ext {
+                    kind: x.kind.into(),
                     arg: id,
                 }
             }
@@ -1003,6 +1120,7 @@ fn derive_bundle(
     r.sources = sources;
     r.bodies = bodies;
     Ok(Derived {
+        ext_rows,
         linux_twins,
         recipe: r,
         runs,
@@ -1151,6 +1269,18 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             skipped.push(e);
         }
     }
+    // BFBC2Game.exe: a whole stock file, hashed when a recipe names it
+    let exe = a.bfbc2.join("BFBC2Game.exe");
+    if exe.is_file() {
+        ix.bundles.push(Bundle {
+            kind: Kind::Stock,
+            rel: "BFBC2Game.exe".into(),
+            file: exe,
+            sha256: None,
+            of: None,
+        });
+        ix.exe = Some(ix.bundles.len() - 1);
+    }
     let stock_n = ix.bundles.iter().filter(|b| b.kind == Kind::Stock).count();
     log(&format!(
         "stock: {stock_n} bundles ({} skipped), {} entries indexed in all, {:.1} s",
@@ -1170,6 +1300,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
     for rel in targets(&a.reference, &levels) {
         let t = Instant::now();
         let mut twins = Vec::new();
+        let mut ext_rows = Vec::new();
         let lv = levels
             .iter()
             .find(|l| rel.split('/').any(|p| p.eq_ignore_ascii_case(l)))
@@ -1185,11 +1316,13 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 &run_store,
                 &a.port_needs,
                 &mut linux_seen,
+                log,
             )?;
             for (k, v) in d.base_kinds {
                 *base_kinds.entry(k).or_default() += v;
             }
             twins = d.linux_twins;
+            ext_rows = d.ext_rows;
             (d.recipe, d.runs, d.exceptions)
         } else {
             let path = a.reference.join(&rel);
@@ -1233,6 +1366,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             "runs": runs,
             "exceptions": exceptions,
             "linux_twins": twins,
+            "ext": ext_rows,
             "derive_secs": t.elapsed().as_secs_f64(),
         });
         linux_twins += twins.len();
@@ -1277,7 +1411,8 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
     let run_h = RunStore {
         root: run_store.clone(),
     };
-    let handlers: [&dyn OpHandler; 2] = [&dbx_h, &run_h];
+    let (shdb_h, apt_h, conv_h) = (ShdbOp, AptOp, ConvOp);
+    let handlers: [&dyn OpHandler; 5] = [&dbx_h, &run_h, &shdb_h, &apt_h, &conv_h];
     let verify_root = a.scratch.join("verify");
     let mut all_ok = true;
     let mut rows = Vec::new();
