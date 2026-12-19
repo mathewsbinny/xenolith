@@ -406,3 +406,184 @@ fn gz_recipes_are_deterministic_and_read_back() {
     assert_eq!(xenolith_recipe::read_file(&p).unwrap(), r);
     let _ = fs::remove_dir_all(&f.dir);
 }
+
+/// The toy container, counting the source files it opens.
+struct Counting(std::cell::Cell<usize>);
+
+impl Container for Counting {
+    fn id(&self) -> &str {
+        "toy"
+    }
+
+    fn check(&self, recipe: &Recipe) -> Result<(), String> {
+        Toy.check(recipe)
+    }
+
+    fn open(&self, path: &Path) -> Result<Box<dyn ContainerFile>, String> {
+        self.0.set(self.0.get() + 1);
+        Toy.open(path)
+    }
+
+    fn write(&self, recipe: &Recipe, staged: &[Option<(PathBuf, u64)>], out: &mut dyn Write) -> Result<(), String> {
+        Toy.write(recipe, staged, out)
+    }
+}
+
+/// `pre` ops: the source entry `<source id>:<name>` (the argument), read through `read_source_entry`, declared in
+/// `reads` (or not, when `declare` is false).
+struct Pre {
+    declare: bool,
+}
+
+impl OpHandler for Pre {
+    fn kind(&self) -> &str {
+        "pre"
+    }
+
+    fn reads(&self, _recipe: &Recipe, entry: &Entry) -> Vec<(String, String)> {
+        let Op::Ext { arg, .. } = &entry.op else {
+            return Vec::new();
+        };
+        match (self.declare, arg.split_once(':')) {
+            (true, Some((s, n))) => vec![(s.to_owned(), n.to_owned())],
+            _ => Vec::new(),
+        }
+    }
+
+    fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
+        let Op::Ext { arg, .. } = &entry.op else {
+            return Err("not mine".into());
+        };
+        let (src, name) = arg.split_once(':').ok_or("pre <src>:<name>")?;
+        let mut buf = Vec::new();
+        cx.read_source_entry(src, name, &mut buf)?;
+        out.write_all(&buf).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn entries_handlers_declare_are_staged_in_the_one_pass_over_their_source() {
+    let f = Fixture::new("pre");
+    let want = toy_bytes(&[("x", b"two"), ("y", b"renamed source"), ("z", b"one bytes")]);
+    let file = Digest::new(HashAlgo::Sha256, &xenolith_ledger::sha256::hex(&want));
+    let mut r = Recipe::new("test", "levels/x/pre.toy", file, want.len() as u64, "toy");
+    r.container = "toy".into();
+    r.sources = vec![
+        Source {
+            id: "S1".into(),
+            kind: SourceKind::Stock,
+            path: "Package/a.toy".into(),
+            hash: Some(f.sha256("Package/a.toy")),
+        },
+        // read only by the `pre` op: still hashed and checked
+        Source {
+            id: "S2".into(),
+            kind: SourceKind::Stock,
+            path: "Package/b.toy".into(),
+            hash: Some(f.sha256("Package/b.toy")),
+        },
+    ];
+    let ext = |arg: &str| Op::Ext {
+        kind: "pre".into(),
+        arg: arg.into(),
+    };
+    r.entries = vec![
+        Entry {
+            op: Op::Copy {
+                src: 0,
+                name: Some("A/two".into()),
+            },
+            sha1: sha1_hex(b"two"),
+            name: "x".into(),
+            meta: "t".into(),
+        },
+        Entry {
+            op: ext("S2:B/other"),
+            sha1: sha1_hex(b"renamed source"),
+            name: "y".into(),
+            meta: "t".into(),
+        },
+        Entry {
+            op: ext("S1:a/one"),
+            sha1: sha1_hex(b"one bytes"),
+            name: "z".into(),
+            meta: "t".into(),
+        },
+    ];
+    let r = Recipe::parse(&r.to_text()).unwrap();
+    let stage = f.dir.join("stage");
+    let out = f.dir.join("out").join("pre.toy");
+    for (declare, opens) in [(true, 2), (false, 3)] {
+        let h = Pre { declare };
+        let handlers: [&dyn OpHandler; 1] = [&h];
+        let mut opts = Options::for_recipe(&r, &stage);
+        opts.handlers = &handlers;
+        let c = Counting(std::cell::Cell::new(0));
+        let o = assemble(&r, &c, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+        assert!(o.ok() && o.file_identical, "{:?}", o.failures);
+        assert_eq!(fs::read(&out).unwrap(), want);
+        // declared: each source opened once; not declared: S1 for the copy, then once per read
+        assert_eq!(c.0.get(), opens, "declare={declare}");
+    }
+    // a source only a handler reads is checked like any other
+    fs::write(
+        f.stock.join("Package/b.toy"),
+        toy_bytes(&[("B/other", b"another revision")]),
+    )
+    .unwrap();
+    let h = Pre { declare: true };
+    let handlers: [&dyn OpHandler; 1] = [&h];
+    let mut opts = Options::for_recipe(&r, &stage);
+    opts.handlers = &handlers;
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+    assert!(!o.ok());
+    assert_eq!(o.failures[0].source.as_deref(), Some("S2"));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn a_whole_file_target_is_its_source_byte_for_byte() {
+    use xenolith_recipe::WholeFile;
+    let f = Fixture::new("whole");
+    let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(f.stock.join("Package/path.hpd"), &data).unwrap();
+    let sha256 = Digest::new(HashAlgo::Sha256, &xenolith_ledger::sha256::hex(&data));
+    let mut r = Recipe::new(
+        "test",
+        "ai/levels/x/infantry/pathdata.hpd",
+        sha256.clone(),
+        data.len() as u64,
+        "whole",
+    );
+    r.container = "file".into();
+    r.sources = vec![Source {
+        id: "S1".into(),
+        kind: SourceKind::Stock,
+        path: "Package/path.hpd".into(),
+        hash: Some(sha256),
+    }];
+    r.entries = vec![Entry {
+        op: Op::Copy { src: 0, name: None },
+        sha1: sha1_hex(&data),
+        name: "ai/levels/x/infantry/pathdata.hpd".into(),
+        meta: data.len().to_string(),
+    }];
+    let r = Recipe::parse(&r.to_text()).unwrap();
+    let stage = f.dir.join("stage");
+    let out = f.dir.join("out").join("pathdata.hpd");
+    let opts = Options::for_recipe(&r, &stage);
+    let o = assemble(&r, &WholeFile, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+    assert!(o.ok() && o.file_identical, "{:?}", o.failures);
+    assert_eq!(fs::read(&out).unwrap(), data);
+    // the container's own checks: one entry, its length the file's, layout `whole`
+    let mut two = r.clone();
+    two.entries.push(two.entries[0].clone());
+    assert!(WholeFile.check(&two).unwrap_err().contains("one entry"));
+    let mut len = r.clone();
+    len.entries[0].meta = "12".into();
+    assert!(WholeFile.check(&len).unwrap_err().contains("length"));
+    let mut lay = r;
+    lay.layout = "zipped=1".into();
+    assert!(WholeFile.check(&lay).unwrap_err().contains("whole"));
+    let _ = fs::remove_dir_all(&f.dir);
+}

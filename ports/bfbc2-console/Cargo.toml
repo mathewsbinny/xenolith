@@ -16,8 +16,9 @@ frostbite-core.workspace = true
 x360-frostbite = { workspace = true, default-features = false }
 x360-containers.workspace = true
 xenolith-ledger.workspace = true
-# the Xbox sources' porter (src/xbox_port.rs, round ONS-PORT-01b)
+# the Xbox sources' porter (src/xbox_port.rs, round ONS-PORT-01b) and `ons-recipe derive` (src/ons_recipe.rs, 01e)
 xenolith-recipe.workspace = true
+frostbite-recipe.workspace = true
 regex.workspace = true
 rayon.workspace = true
 sha1_smol.workspace = true
@@ -30,7 +31,6 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 xma = ["x360-frostbite/xma"]
 
 [dev-dependencies]
-frostbite-recipe.workspace = true
 
 [[example]]
 name = "ons_xbox_port"

@@ -63,7 +63,7 @@ base S1:GameModes/Rush
 | `target <path>` | yes, once | The file's path under its module, with forward slashes. |
 | `container <id>` | no, once | The container format. The default is `fbrb`, the only container so far. |
 | `file <algo>:<hex> <length>` | yes, once | The target's digest and length. Format 2 uses `sha256`. |
-| `layout <tokens>` | no, once | The container's layout. For FbRB these are FbrbTool's manifest tokens: `zipped=0/1`, `layout=align4096/gap64`, `hdr=<n>`, `plen=size2`, `size2=minus64`. |
+| `layout <tokens>` | no, once | The container's layout. For FbRB these are FbrbTool's manifest tokens: `zipped=0/1`, `layout=align4096/gap64`, `hdr=<n>`, `plen=size2`, `size2=minus64`; `gzip=zlib9` for a bundle whose gzip members another writer made (zlib level 9, header extra flags 2, OS 255: battlefield-opfor's writer of 2026-11), FbrbTool's otherwise. The whole-file container's layout is `whole`. |
 | `needs stage <id> <version>` | no, repeated | A xenolith stage the ops need, with its output version. It is part of an installer's cache key (ISK). |
 
 ## Sources
@@ -209,8 +209,65 @@ partitions.
 (`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
 stock PC bundles; the same with `levels/ons_mp_00N` read as `levels/mp_00N`; the `_win32` / `_xenon` sibling of a
 `_linux` partition; and, when no name matches, the partition whose GUID the made one's GUID was seeded from (the
-uuid5 seeds above). It also tries each ported + stock pair, and keeps the smallest body. Round ONS-PORT-01e decides
-which of these rules the generator keeps.
+uuid5 seeds above). It also tries each ported + stock pair, and keeps the smallest body. Round ONS-PORT-01e froze these rules for
+recipe set `onslaught-r1` (`ports/bfbc2-console/src/ons_recipe.rs`, `dbx_candidates`): the ported candidate of a
+name is the level's own port first, the stock one the PC level's own bundle first; ties keep the first try in the
+order above.
+
+**Base reads.** `DbxDelta` declares its bases through `OpHandler::reads`, so the assembler stages them during its
+one pass over each source (see Handlers that read sources).
+
+## The `run` op (round ONS-PORT-01e)
+`e run <body id>|<sha1>|<name>|...` names a *producer*: the code that makes an entry no data op expresses yet. It is
+the escape hatch of the interim recipe set (ONS-RECIPE-0 §2.6); the final bar is no `run` op. One body per producer
+in a recipe, shared by its entries:
+
+```text
+@R1 run
+producer onslaught.shaders
+made-by ONS-RESTORE-1 stage 7 (shaders) + the port-onslaught shader pass, applied twice by the 2026-12-02 translator
+replaced-by ONS-PORT-01d: shdb (donor copies + xlat entries)
+@end
+```
+
+The entry's SHA-1 pins the bytes like any op. An installer has no `run` handler until a producer exists for it, so
+its assembler refuses a recipe with `run` ops before it reads any source ("no handler for op `run`"). The derive's
+own check (`ons_recipe::RunStore`) takes the bytes from a store the derive fills from the reference: it proves the
+entry's place and hash, not a producer.
+
+## Whole-file targets (`container file`, round ONS-PORT-01e)
+A target that is one source file byte for byte (Onslaught's `ai/levels/<level>/<kind>/pathdata.hpd`, files of the
+Xbox package) uses the whole-file container, `xenolith_recipe::WholeFile`: layout `whole`, exactly one entry whose
+columns are the file's length, any source file read as one entry.
+
+```text
+# ons-recipe 2
+set onslaught-r1
+target ai/levels/ons_mp_002/infantry/pathdata.hpd
+container file
+file sha256:<64 hex> 4154480
+layout whole
+src X1 xbox 454108A800000003:ai/levels/ons_mp_002/infantry/pathdata.hpd sha256:<64 hex>
+e copy X1|<sha1>|ai/levels/ons_mp_002/infantry/pathdata.hpd|4154480
+```
+
+## Handlers that read sources (round ONS-PORT-01e)
+`OpHandler::reads(recipe, entry)` lists the `(source id, entry name)` pairs a handler will read through
+`OpCx::read_source_entry`. The assembler streams them to the stage in the same single pass over each source as the
+`copy` entries, and `read_source_entry` serves them from there. A source only handlers read is hashed and checked
+like any other. Without it a read streams its source from the start: for a zipped FbRB that inflates everything
+before the entry, once per op (thousands of `dbx` bases per Onslaught `dist` level bundle).
+
+## Deriving the Onslaught recipes (round ONS-PORT-01e)
+`xenolith ons-recipe derive --reference <module> --bfbc2 <dir> --set <xbox set> --xbox <package|folder>...
+--scratch <dir> --out <recipes dir> [--alternate <package>]...` writes one `<target>.recipe.gz` per target of the
+four levels (`ons_mp_005gr` excluded), `SET.toml` (set id, targets with SHA-256 and length, stage versions, the
+reference and the tool's revision) and `derive-report.json`. Per entry the first op that reproduces it wins:
+`x`; `copy` (stock before raw Xbox before ported; the same name before another name; the bundle covering most of
+the target; index order); `dbx` (the bases above, smallest body); `run`. Every written recipe is read back from its
+file and assembled from the player-side sources, and must equal the reference byte for byte. `--alternate` compares
+another package with the pinned files: sources are keyed by content hash, so a file that hashes the same serves.
+The scratch folder holds EA bytes (the Xbox store, the port cache, the run store): delete it after use.
 
 ## Xbox sources (round ONS-PORT-01b)
 `xenolith_recipe::xbox` turns the player's Xbox 360 packages into `xbox` and `port` sources.

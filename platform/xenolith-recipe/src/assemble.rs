@@ -127,6 +127,8 @@ pub struct OpCx<'a> {
     /// The container.
     pub container: &'a dyn Container,
     staged: &'a HashMap<String, PathBuf>,
+    /// Source entries staged for handlers ([`OpHandler::reads`]): (source id, lower-case name) -> file.
+    read: &'a HashMap<(String, String), PathBuf>,
 }
 
 impl OpCx<'_> {
@@ -161,6 +163,12 @@ impl OpCx<'_> {
     /// # Errors
     /// The source cannot be read or has no such entry.
     pub fn read_source_entry(&self, src_id: &str, name: &str, out: &mut dyn Write) -> Result<(), String> {
+        // staged while the assembler read the source once (the handler declared it in `reads`)
+        if let Some(p) = self.read.get(&(src_id.to_owned(), name.to_ascii_lowercase())) {
+            let mut f = File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            std::io::copy(&mut f, &mut WriteRef(out)).map_err(|e| format!("{}: {e}", p.display()))?;
+            return Ok(());
+        }
         let path = self.source_path(src_id)?;
         let mut f = self.container.open(&path)?;
         let i = f
@@ -174,10 +182,31 @@ impl OpCx<'_> {
     }
 }
 
+/// `&mut dyn Write` as a sized writer (for `io::copy`).
+struct WriteRef<'w>(&'w mut dyn Write);
+
+impl Write for WriteRef<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
 /// Produces the bytes of one kind of extension op (`dbx`, `shdb`, `apt`, `conv`, `run`).
 pub trait OpHandler {
     /// The op kind it handles.
     fn kind(&self) -> &str;
+
+    /// The source entries [`OpHandler::produce`] reads for `entry` through [`OpCx::read_source_entry`], as
+    /// `(source id, entry name)`. The assembler stages them while it reads each source once, front to back, with the
+    /// `copy` entries: without this, each read streams its source from the start (a zipped bundle inflates everything
+    /// before the entry), once per op. Default: none.
+    fn reads(&self, _recipe: &Recipe, _entry: &Entry) -> Vec<(String, String)> {
+        Vec::new()
+    }
 
     /// Writes the entry's bytes to `out` (the assembler checks their SHA-1).
     ///
@@ -298,6 +327,27 @@ pub fn made_path(made: &Path, sha1: &str) -> PathBuf {
     made.join(sha1.get(..2).unwrap_or("00")).join(sha1)
 }
 
+/// The source entries the handlers declare for the recipe's extension ops ([`OpHandler::reads`]): source index ->
+/// lower-case name -> the name as written. An unknown source id is left to the handler to report.
+fn handler_reads(recipe: &Recipe, handlers: &[&dyn OpHandler]) -> BTreeMap<usize, BTreeMap<String, String>> {
+    let mut out: BTreeMap<usize, BTreeMap<String, String>> = BTreeMap::new();
+    for e in &recipe.entries {
+        let Op::Ext { kind, .. } = &e.op else { continue };
+        let Some(h) = handlers.iter().find(|h| h.kind() == kind.as_str()) else {
+            continue;
+        };
+        for (src, name) in h.reads(recipe, e) {
+            if let Some(si) = recipe.source_index(&src) {
+                out.entry(si)
+                    .or_default()
+                    .entry(name.to_ascii_lowercase())
+                    .or_insert(name);
+            }
+        }
+    }
+    out
+}
+
 fn clear(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
@@ -378,6 +428,7 @@ pub fn assemble(
     // 2. the sources' own hashes
     let hashed_before = memo.hashed;
     let mut paths: Vec<Option<PathBuf>> = vec![None; recipe.sources.len()];
+    let reads = handler_reads(recipe, opts.handlers);
     let used: BTreeSet<usize> = recipe
         .entries
         .iter()
@@ -385,6 +436,7 @@ pub fn assemble(
             Op::Copy { src, .. } => Some(src),
             _ => None,
         })
+        .chain(reads.keys().copied())
         .collect();
     for (si, src) in recipe.sources.iter().enumerate() {
         // a source only extension ops use is resolved by them; one nothing uses is still checked when it can be found
@@ -435,7 +487,17 @@ pub fn assemble(
 
     clear(opts.stage);
     fs::create_dir_all(opts.stage).map_err(|e| format!("{}: {e}", opts.stage.display()))?;
-    let result = stage_and_write(recipe, container, sources, opts, &paths, &mut staged, &mut o, out);
+    let result = stage_and_write(
+        recipe,
+        container,
+        sources,
+        opts,
+        &paths,
+        &reads,
+        &mut staged,
+        &mut o,
+        out,
+    );
     clear(opts.stage);
     result?;
     Ok(o)
@@ -453,12 +515,16 @@ fn stage_and_write(
     sources: &dyn Sources,
     opts: &Options<'_>,
     paths: &[Option<PathBuf>],
+    reads: &BTreeMap<usize, BTreeMap<String, String>>,
     staged: &mut [Option<(PathBuf, u64)>],
     o: &mut Outcome,
     out: &Path,
 ) -> Result<(), String> {
-    // 3. each source read once, its wanted entries streamed to the stage and hashed on the way
+    // 3. each source read once, its wanted entries (copies, and the entries handlers read) streamed to the stage and
+    //    hashed on the way
+    let mut read_files: HashMap<(String, String), PathBuf> = HashMap::new();
     for (si, src) in recipe.sources.iter().enumerate() {
+        let pre = reads.get(&si);
         let lines: Vec<usize> = recipe
             .entries
             .iter()
@@ -466,10 +532,15 @@ fn stage_and_write(
             .filter(|(_, e)| matches!(e.op, Op::Copy { src, .. } if src == si))
             .map(|(i, _)| i)
             .collect();
-        if lines.is_empty() {
+        if lines.is_empty() && pre.is_none() {
             continue;
         }
-        let path = paths.get(si).and_then(Option::as_ref).ok_or("source path")?;
+        let Some(path) = paths.get(si).and_then(Option::as_ref) else {
+            if lines.is_empty() {
+                continue; // read only by handlers and not found: the handler reports it
+            }
+            return Err("source path".into());
+        };
         let mut f = container.open(path)?;
         let mut want: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
         for &li in &lines {
@@ -488,7 +559,19 @@ fn stage_and_write(
                 ),
             }
         }
-        let wanted: Vec<usize> = want.keys().copied().collect();
+        let mut pre_want: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for low in pre.map(BTreeMap::keys).into_iter().flatten() {
+            if let Some(ei) = f.find(low) {
+                pre_want.entry(ei).or_default().push(low.clone());
+            }
+        }
+        let wanted: Vec<usize> = want
+            .keys()
+            .chain(pre_want.keys())
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let mut writers: HashMap<usize, (BufWriter<File>, sha1_smol::Sha1, u64)> = HashMap::new();
         let mut finished: Vec<(usize, String, u64)> = Vec::new();
         let stage = opts.stage;
@@ -528,6 +611,9 @@ fn stage_and_write(
         for (ei, h, n) in finished {
             let p = stage.join(format!("s{si}_{ei}.bin"));
             o.stage_bytes += n;
+            for low in pre_want.get(&ei).map_or(&[][..], Vec::as_slice) {
+                read_files.insert((src.id.clone(), low.clone()), p.clone());
+            }
             for &li in want.get(&ei).map_or(&[][..], Vec::as_slice) {
                 let Some(e) = recipe.entries.get(li) else { continue };
                 if h != e.sha1 {
@@ -572,6 +658,7 @@ fn stage_and_write(
             sources,
             container,
             staged: &by_name,
+            read: &read_files,
         };
         if let Err(err) = h.produce(&cx, e, &mut w) {
             o.fail(&e.name, kind, None, err);

@@ -3957,6 +3957,7 @@ dependencies = [
  "xenolith-ledger",
  "xenolith-port-bf1943",
  "xenolith-port-bfbc2-console",
+ "xenolith-recipe",
 ]
 
 [[package]]

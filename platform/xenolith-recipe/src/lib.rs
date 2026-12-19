@@ -14,6 +14,7 @@
 pub mod assemble;
 pub mod hash;
 pub mod text;
+pub mod whole;
 pub mod xbox;
 
 use std::io::{Read, Write};
@@ -25,6 +26,7 @@ pub use assemble::{
 };
 pub use hash::{HashMemo, sha1_hex};
 pub use text::{Body, Digest, Entry, FORMAT, HashAlgo, Need, Op, Recipe, Source, SourceKind, recipe_file_name};
+pub use whole::WholeFile;
 
 /// Reads a recipe file: plain text, or gzip (`.recipe.gz`, found by the gzip magic, not the name).
 ///

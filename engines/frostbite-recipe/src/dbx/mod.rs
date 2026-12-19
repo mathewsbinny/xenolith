@@ -1215,6 +1215,23 @@ impl OpHandler for DbxDelta {
         KIND
     }
 
+    fn reads(&self, recipe: &xenolith_recipe::Recipe, entry: &Entry) -> Vec<(String, String)> {
+        let xenolith_recipe::text::Op::Ext { arg, .. } = &entry.op else {
+            return Vec::new();
+        };
+        let Some(body) = recipe.body(arg).filter(|b| b.kind == KIND) else {
+            return Vec::new();
+        };
+        body_bases(&body.lines)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|r| match r {
+                BaseRef::Source(src, n) => Some((src, n)),
+                BaseRef::New | BaseRef::Staged(_) => None,
+            })
+            .collect()
+    }
+
     fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
         let xenolith_recipe::text::Op::Ext { arg, .. } = &entry.op else {
             return Err("not an extension op".into());

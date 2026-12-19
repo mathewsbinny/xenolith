@@ -18,8 +18,9 @@ frostbite = [
     "dep:x360-frostbite-shaders",
     "dep:xenolith-port-bfbc2-console",
     "dep:xenolith-port-bf1943",
+    "dep:xenolith-recipe",
 ]
-xma = ["dep:x360-xma", "x360-frostbite?/xma"]
+xma = ["dep:x360-xma", "x360-frostbite?/xma", "xenolith-port-bfbc2-console?/xma"]
 
 [dependencies]
 eframe.workspace = true
@@ -39,6 +40,8 @@ x360-frostbite-shaders = { workspace = true, optional = true }
 xenolith-port-bfbc2-console = { workspace = true, optional = true }
 xenolith-port-bf1943 = { workspace = true, optional = true }
 x360-xma = { workspace = true, optional = true }
+# `ons-recipe derive` (round ONS-PORT-01e): the package set and inputs
+xenolith-recipe = { workspace = true, optional = true }
 # the executable's SHA-256 in `contract` (ISK-1a)
 xenolith-ledger.workspace = true
 

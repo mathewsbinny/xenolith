@@ -21,8 +21,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use frostbite_core::fbrb::stream::{CHUNK, Member, StreamError, pack_rows_stream, read_full};
-use frostbite_core::fbrb::{DELETED, Header, Layout, Manifest, ManifestLine, Padding, SourceRow, read_header};
+use frostbite_core::fbrb::stream::{CHUNK, Member, StreamError, pack_rows_stream_gzip, read_full};
+use frostbite_core::fbrb::{DELETED, Gzip, Header, Layout, Manifest, ManifestLine, Padding, SourceRow, read_header};
 use xenolith_recipe::text::{Entry as RecipeEntry, HashAlgo, Op, Recipe, Source, SourceKind};
 use xenolith_recipe::{ByteSink, Container, ContainerFile, DoneSink};
 
@@ -85,10 +85,38 @@ pub fn parse_layout(s: &str) -> Result<Layout, String> {
             Some(("hdr", v)) => l.header_align = v.parse().map_err(|_| format!("layout hdr={v}"))?,
             Some(("plen", "size2")) => l.plen_size2 = true,
             Some(("size2", "minus64")) => l.size2_minus64 = true,
+            Some(("gzip", "net" | "zlib9")) => {} // the gzip writer: `gzip_of`
             _ => return Err(format!("layout token `{tok}`")),
         }
     }
     Ok(l)
+}
+
+/// The gzip writer a layout's tokens name: `gzip=zlib9` (round ONS-PORT-01e: a bundle `flate2`'s best compression
+/// zipped, header extra flags 2, OS 255), else FbrbTool's `.NET` `GZipStream` (`gzip=net`, the default, left out).
+#[must_use]
+pub fn gzip_of(layout: &str) -> Gzip {
+    if layout.split_whitespace().any(|t| t == "gzip=zlib9") {
+        Gzip::Zlib9
+    } else {
+        Gzip::Net
+    }
+}
+
+/// The gzip writer of a zipped bundle's header member, from its gzip header's extra-flags and OS bytes:
+/// `02 FF` is [`Gzip::Zlib9`]; anything else (DICE's, FbrbTool's) [`Gzip::Net`].
+///
+/// # Errors
+/// The file cannot be read.
+pub fn detect_gzip(path: &Path) -> Result<Gzip, String> {
+    let mut f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut head = [0u8; 18];
+    f.read_exact(&mut head)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(match head.get(8..18) {
+        Some([0x1F, 0x8B, 8, _, _, _, _, _, 2, 0xFF]) => Gzip::Zlib9,
+        _ => Gzip::Net,
+    })
 }
 
 /// An entry's `FbRB` columns (`type|flags hex|size2|size`) as a manifest line.
@@ -217,7 +245,7 @@ impl Container for Fbrb {
             lines.push(m);
         }
         let manifest = Manifest { layout, lines };
-        pack_rows_stream(&manifest, &rows, out).map_err(|e| match e {
+        pack_rows_stream_gzip(&manifest, &rows, gzip_of(&recipe.layout), out).map_err(|e| match e {
             StreamError::Pack(e) => e.to_string(),
             StreamError::Write(e) => e.to_string(),
         })?;

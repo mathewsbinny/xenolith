@@ -219,3 +219,24 @@ processes):
 | Equal to bfo's shipped `utility/xenolith.exe port-fbrb` (Dec 6) | 4/4 `level-00` |
 | Assemble each `level-00` (5) from `copy` ops of a `port` source over an `xbox` source | 5/5 byte-identical (6,582-7,343 entries, 3.4-15.4 s); a wrong pin refused before any read 5/5 |
 | Peak working set (whole run) | 548 / 553 MB (the porter holds one bundle in and out; `mp2_common` is the largest) |
+
+## `ons-recipe derive` and recipe set `onslaught-r1` (ONS-PORT-01e, 2026-12-18, branch `ons-port-01e`)
+`xenolith ons-recipe derive` (release, BelowNormal, under a build slot) over the archived reference module
+(`onslaught-module-ref-2026-12-18`), the stock PC install (795745) and Update #3:
+
+| Step | Result |
+|---|---|
+| Targets | 40 (4 levels x 8 bundles + 8 path data; `ons_mp_005gr` left out), 14,601 entries |
+| Ops | `copy` 10,729 (stock, raw Xbox, ported), `dbx` 3,793, `run` 79 |
+| `run` ops by producer | shader databases 24 (01d `shdb`), HUD / loading movies 16 (01d `apt`), Mark V 4 (01d `conv`), Linux-origin world 35 (14 Havok resources + 21 world Havok asset partitions whose Linux number lists the values-only rule refuses; 01f) |
+| Check: every recipe read back from its `.gz` and assembled from the player-side sources | **40/40 byte-identical** to the reference |
+| Stability | two derives (before the last rule change) wrote the same 40 recipes and `SET.toml` byte for byte |
+| Ports | 27/27 equal to round 01b's (the recipes' `port` hashes) |
+| Recipes | 34.2 MB raw, **3.11 MB gzip** (002 0.78, 004 0.67, 005 0.80, 008 0.86 MB; largest file 0.47 MB); no raw-byte value, no number list over 256 values, longest line 229 characters |
+| Time | 377-581 s whole run (machine shared): stock index 71-246 s (1,019 bundles, 424,780 entries), derive 142-172 s, check ~157 s; ports from a warm cache |
+| Peak working set | 307-570 MB; largest stage 248 MB (a `levels/ons_mp_00N/level-00`) |
+
+The reference's enriched loader and in-game bundles were zipped by battlefield-opfor's own writer of 2026-11 (gzip
+level 9, header extra flags 2 / OS 255), not FbrbTool's: their recipes carry the layout token `gzip=zlib9`, which the
+packer now writes (`frostbite_core::zlib::gzip_zlib9`, proven by these 8 targets assembling byte for byte). Without
+it the 8 targets' entries all matched and the files did not.

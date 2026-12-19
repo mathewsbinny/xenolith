@@ -55,8 +55,8 @@ pub use bundle::{Bundle, BundleEntry, LIVE_FLAGS, detect_layout};
 pub use error::{FbrbError, Result};
 pub use header::{DELETED, Entry, Header, MAGIC, parse_header_fields, read_header};
 pub use pack::{
-    EMPTY_GZIP_MEMBER, Layout, Manifest, ManifestLine, PackError, PackItem, PackResult, PackStats, Padding, SourceRow,
-    decode_text, entry_path, pack, pack_dir, pack_rows, pack_rows_into, parse_manifest,
+    EMPTY_GZIP_MEMBER, Gzip, Layout, Manifest, ManifestLine, PackError, PackItem, PackResult, PackStats, Padding,
+    SourceRow, decode_text, entry_path, pack, pack_dir, pack_rows, pack_rows_into, parse_manifest,
 };
 pub use read::{entries_path, extract, extract_path_uncached, read, read_path_uncached, read_payload, stream_payload};
 
@@ -64,7 +64,7 @@ pub use read::{entries_path, extract, extract_path_uncached, read, read_path_unc
 /// gzip member fed chunk by chunk, the entries collected as the payload streams past.
 pub mod stream {
     pub use super::gzip::{Member, zlib_header};
-    pub use super::pack::{StreamError, dir_rows, lines, pack_rows_stream, token};
+    pub use super::pack::{StreamError, dir_rows, lines, pack_rows_stream, pack_rows_stream_gzip, token};
     pub use super::read::{CHUNK, Collector, read_full};
 }
 

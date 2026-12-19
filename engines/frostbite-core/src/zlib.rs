@@ -1018,6 +1018,7 @@ impl Read for Counted<'_> {
 /// The gzip header written before the first output, once there is input (no input: nothing at all).
 struct Framed<'a> {
     inner: &'a mut dyn Write,
+    header: &'a [u8; 10],
     len: &'a Cell<u64>,
     started: bool,
 }
@@ -1028,7 +1029,7 @@ impl Write for Framed<'_> {
             return Ok(buf.len()); // the deflate stream of no data: GZipStream writes nothing
         }
         if !self.started {
-            self.inner.write_all(&GZIP_NET_HEADER)?;
+            self.inner.write_all(self.header)?;
             self.started = true;
         }
         self.inner.write_all(buf)?;
@@ -1054,6 +1055,57 @@ impl Write for Framed<'_> {
 /// # Ok::<(), std::io::Error>(())
 /// ```
 pub fn gzip_net_stream(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u64> {
+    gzip_framed_stream(input, output, &GZIP_NET_HEADER, 6, false)
+}
+
+/// The gzip header Rust's `flate2::GzBuilder` writes at its best compression: no name, time 0, extra flags 2
+/// (slowest), OS 255 (unknown).
+const GZIP_ZLIB9_HEADER: [u8; 10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 2, 0xFF];
+
+/// Everything `input` gives as one gzip member as `flate2::GzBuilder::new()` with `Compression::best()` writes it
+/// over madler zlib (header [`GZIP_ZLIB9_HEADER`], zlib's level-9 deflate, the CRC-32 and the length): the bundles
+/// battlefield-opfor's own writer zipped before 2026-12 (the Onslaught reference's enriched loader and in-game
+/// bundles). No data still gives a whole member (the empty final block `03 00`). Returns the number of input bytes.
+///
+/// # Errors
+/// The first error `input` or `output` gave.
+pub fn gzip_zlib9_stream(input: &mut dyn Read, output: &mut dyn Write) -> io::Result<u64> {
+    gzip_framed_stream(input, output, &GZIP_ZLIB9_HEADER, 9, true)
+}
+
+/// [`gzip_zlib9_stream`] of `data`.
+#[must_use]
+pub fn gzip_zlib9(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() / 3 + 64);
+    let mut input = data;
+    // reading a slice and writing a Vec cannot fail
+    let _ = gzip_zlib9_stream(&mut input, &mut out);
+    out
+}
+
+/// A gzip member of `header`, zlib's deflate at `level`, the CRC-32 and length; with no input, nothing at all
+/// (`.NET`'s rule) unless `empty_member`.
+fn gzip_framed_stream(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    header: &[u8; 10],
+    level: u8,
+    empty_member: bool,
+) -> io::Result<u64> {
+    if empty_member {
+        let len = Cell::new(0u64);
+        let mut counted = Counted {
+            inner: input,
+            crc: flate2::Crc::new(),
+            len: &len,
+        };
+        output.write_all(header)?;
+        deflate_stream(&mut counted, output, level)?;
+        let n = len.get();
+        output.write_all(&counted.crc.sum().to_le_bytes())?;
+        output.write_all(&(n as u32).to_le_bytes())?;
+        return Ok(n);
+    }
     let len = Cell::new(0u64);
     let mut counted = Counted {
         inner: input,
@@ -1062,10 +1114,11 @@ pub fn gzip_net_stream(input: &mut dyn Read, output: &mut dyn Write) -> io::Resu
     };
     let mut framed = Framed {
         inner: output,
+        header,
         len: &len,
         started: false,
     };
-    deflate_stream(&mut counted, &mut framed, 6)?;
+    deflate_stream(&mut counted, &mut framed, level)?;
     let n = len.get();
     if n > 0 {
         framed.inner.write_all(&counted.crc.sum().to_le_bytes())?;
@@ -1092,6 +1145,24 @@ mod tests {
         let mut out = Vec::new();
         flate2::read::DeflateDecoder::new(z).read_to_end(&mut out).unwrap();
         out
+    }
+
+    #[test]
+    fn zlib9_members_frame_level_9_as_flate2_best_writes_them() {
+        use io::Read as _;
+        let data = b"Onslaught Onslaught Onslaught".repeat(500);
+        let g = gzip_zlib9(&data);
+        assert_eq!(g.get(..10).unwrap(), &GZIP_ZLIB9_HEADER);
+        let body = deflate(&data, 9).unwrap();
+        assert_eq!(g.get(10..10 + body.len()).unwrap(), body.as_slice());
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(g.as_slice())
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, data);
+        // no data: still a whole member (flate2 writes one), unlike .NET's nothing
+        assert_eq!(gzip_zlib9(b"").len(), 20);
+        assert_eq!(gzip_net(b"").len(), 0);
     }
 
     #[test]

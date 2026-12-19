@@ -1,0 +1,1349 @@
+//! `xenolith ons-recipe derive` (round ONS-PORT-01e): the Onslaught recipes, derived from a reference module and
+//! checked by assembling every target byte for byte before they are written.
+//!
+//! Inputs: the reference module (`levels/`, `dist/levels/`, `ai/levels/` of the four levels), the player-side
+//! sources (the stock PC install, build 795745, and the pinned Xbox package set, `data/onslaught-xbox-1.set`:
+//! Update #3), and a scratch folder (the Xbox store, the port cache, the run store and the verify stage: EA bytes,
+//! deleted by the caller).
+//!
+//! Per target bundle, each entry gets the first op that reproduces it, in this order (the frozen rules of recipe set
+//! `onslaught-r1`):
+//! 1. `x` for a *deleted* marker;
+//! 2. `copy` of an entry with the same SHA-1 from a source bundle: stock PC before raw Xbox before ported Xbox; the
+//!    same name before another name (`copy S1=<name>`); then the bundle holding most of the target's entries; then
+//!    index order (stock `Package` then `Dist` in path order, then the set's bundles in pin order);
+//! 3. `dbx` for a made `.dbx` partition: a delta against the bases [`dbx_candidates`] lists, the smallest body that
+//!    applies back to the partition winning (ties: the first in that order);
+//! 4. `run` for anything else, with the producer that makes it today and the round whose op replaces it
+//!    ([`classify_run`]). The derive's check takes a `run` entry's bytes from the run store, filled here from the
+//!    reference: it proves the recipe's slot and hash, not a producer.
+//!
+//! The 8 AI path data files are whole-file `copy` targets (`container file`) of the pinned Update #3 files.
+#![allow(
+    clippy::case_sensitive_file_extension_comparisons,
+    reason = "entry names are compared lower-cased"
+)]
+#![allow(
+    clippy::indexing_slicing,
+    reason = "only serde_json::Value is indexed: a missing key reads as null, never a panic"
+)]
+#![allow(clippy::type_complexity, reason = "local candidate tuples, read once")]
+#![allow(clippy::format_push_string, reason = "SET.toml is a few lines")]
+#![allow(clippy::unnecessary_literal_bound, reason = "the OpHandler trait's signature")]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use frostbite_recipe::dbx::{self, BaseRef, DbxDelta, DeriveOptions, uuid5};
+use frostbite_recipe::{Fbrb, FbrbFile, entry_hashes, layout_text, meta_of};
+use serde_json::{Value, json};
+use xenolith_recipe::hash::file_digest;
+use xenolith_recipe::text::{Body, Digest, Entry, HashAlgo, Need, Op, Recipe, Source, SourceKind};
+use xenolith_recipe::xbox::{Input, PackageSet, PortCache, Porter, XboxSources, XboxStore};
+use xenolith_recipe::{
+    Container, ContainerFile, FileCheck, HashMemo, OpCx, OpHandler, Options, Roots, WholeFile, assemble, made_path,
+    recipe_file_name, to_gz,
+};
+
+/// The recipe family (`# ons-recipe 2`).
+pub const FAMILY: &str = "ons";
+/// The recipe set this derive writes.
+pub const SET_ID: &str = "onslaught-r1";
+/// The four levels (`ons_mp_005gr` is excluded by the user's ruling).
+pub const LEVELS: [&str; 4] = ["ons_mp_002", "ons_mp_004", "ons_mp_005", "ons_mp_008"];
+
+/// What a derive reads and writes.
+pub struct DeriveArgs<'a> {
+    /// The reference module (holds `levels/`, `dist/levels/`, `ai/levels/`).
+    pub reference: PathBuf,
+    /// The stock PC BFBC2 folder (build 795745).
+    pub bfbc2: PathBuf,
+    /// The pinned Xbox package set.
+    pub set: &'a PackageSet,
+    /// The Xbox package files or folders.
+    pub inputs: &'a [Input],
+    /// The porter of `port` sources.
+    pub porter: &'a dyn Porter,
+    /// The `needs stage` lines of a recipe with `port` sources (the porter's stages and versions).
+    pub port_needs: Vec<Need>,
+    /// Scratch (store, port cache, run store, verify stage): EA bytes, the caller deletes it.
+    pub scratch: PathBuf,
+    /// The recipes folder written (`*.recipe.gz`, `SET.toml`, `derive-report.json`).
+    pub out: PathBuf,
+    /// The levels (default [`LEVELS`]).
+    pub levels: Vec<String>,
+    /// The deriving tool's revision (into `SET.toml`).
+    pub tool_rev: String,
+    /// The reference's name (into `SET.toml`).
+    pub reference_name: String,
+    /// Other packages to compare with the pinned files (the report says which pinned inputs each holds byte for
+    /// byte: a recipe source is keyed by its content hash, so such a file serves as well).
+    pub alternates: Vec<PathBuf>,
+}
+
+/// Which pinned inputs an alternate package holds byte for byte (same path, same SHA-256).
+///
+/// # Errors
+/// The package cannot be read.
+pub fn compare_alternate(set: &PackageSet, package: &Path) -> Result<Value, String> {
+    let (info, _) = xenolith_recipe::xbox::identify(package)?;
+    let got: HashMap<String, Digest> = xenolith_recipe::xbox::hash_package_files(package, &[])?
+        .into_iter()
+        .map(|(p, d, _)| (p.to_ascii_lowercase(), d))
+        .collect();
+    let (mut same, mut differ, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for f in &set.files {
+        match got.get(&f.path.to_ascii_lowercase()) {
+            Some(d) if *d == f.sha256 => same.push(f.path.clone()),
+            Some(_) => differ.push(f.path.clone()),
+            None => missing.push(f.path.clone()),
+        }
+    }
+    Ok(json!({
+        "package": package.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "display_name": info.display_name,
+        "content_id": info.content_id,
+        "identical": same.len(),
+        "differ": differ.len(),
+        "missing": missing.len(),
+        "identical_files": same,
+        "differing_files": differ,
+        "missing_files": missing,
+    }))
+}
+
+// ---------------------------------------------------------------- the source index
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Stock,
+    Xbox,
+    Port,
+}
+
+struct Bundle {
+    kind: Kind,
+    /// The recipe source path (stock: under the BFBC2 folder; xbox: `<pkg>:<path>`; port: the xbox source's path).
+    rel: String,
+    file: PathBuf,
+    /// Xbox and port: known; stock: hashed when first used.
+    sha256: Option<Digest>,
+    /// A port's raw Xbox bundle.
+    of: Option<usize>,
+}
+
+#[derive(Default)]
+struct Index {
+    bundles: Vec<Bundle>,
+    by_name: HashMap<(String, String), Vec<usize>>,
+    by_hash: HashMap<String, Vec<(usize, String)>>,
+    /// stock + port `.dbx` partitions: lower name -> (bundle, name as stored)
+    dbx: HashMap<String, Vec<(usize, String)>>,
+    /// stock + port partitions by partition GUID and primary instance GUID (as stored)
+    by_guid: Vec<(Vec<u8>, usize, String)>,
+    entries: usize,
+}
+
+impl Index {
+    /// Hashes every live entry of a bundle (and, unless it is a raw Xbox bundle, reads its partitions' GUIDs).
+    #[allow(clippy::many_single_char_names, reason = "stream callback arguments")]
+    fn add(&mut self, b: Bundle) -> Result<(), String> {
+        let bi = self.bundles.len();
+        let mut f = FbrbFile::open(&b.file)?;
+        let header = f.header().clone();
+        let n = header.entries.len();
+        let partitions = b.kind != Kind::Xbox;
+        let wanted: Vec<usize> = (0..n)
+            .filter(|&i| header.entries.get(i).is_some_and(|e| !e.is_deleted()))
+            .collect();
+        let mut hashers: HashMap<usize, sha1_smol::Sha1> = HashMap::new();
+        let mut bufs: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut done_list: Vec<(usize, String, Option<Vec<u8>>)> = Vec::new();
+        let is_dbx = |i: usize| {
+            header
+                .entries
+                .get(i)
+                .is_some_and(|e| e.name.to_ascii_lowercase().ends_with(".dbx"))
+        };
+        {
+            let hs = std::cell::RefCell::new((&mut hashers, &mut bufs));
+            ContainerFile::stream(
+                &mut f,
+                &wanted,
+                &mut |i, d| {
+                    let mut g = hs.borrow_mut();
+                    g.0.entry(i).or_default().update(d);
+                    if partitions && is_dbx(i) {
+                        g.1.entry(i).or_default().extend_from_slice(d);
+                    }
+                    Ok(())
+                },
+                &mut |i| {
+                    let mut g = hs.borrow_mut();
+                    let h = g.0.remove(&i).unwrap_or_default().digest().to_string();
+                    let data = g.1.remove(&i);
+                    done_list.push((i, h, data));
+                    Ok(())
+                },
+            )
+            .map_err(|e| format!("{}: {e}", b.file.display()))?;
+        }
+        done_list.sort_by_key(|d| d.0);
+        for (i, h, data) in done_list {
+            let Some(e) = header.entries.get(i) else { continue };
+            let low = e.name.to_ascii_lowercase();
+            self.by_name.entry((low.clone(), h.clone())).or_default().push(bi);
+            self.by_hash.entry(h).or_default().push((bi, e.name.clone()));
+            self.entries += 1;
+            if partitions && low.ends_with(".dbx") {
+                self.dbx.entry(low).or_default().push((bi, e.name.clone()));
+                if let Some((g, prim)) = data.as_deref().and_then(dbx::partition_guids) {
+                    for x in [g, prim] {
+                        if !x.is_empty() {
+                            self.by_guid.push((x, bi, e.name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        self.bundles.push(b);
+        Ok(())
+    }
+}
+
+fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            walk(&p, out);
+        } else {
+            out.push(p);
+        }
+    }
+}
+
+/// The stock bundles a recipe may read: every `.fbrb` under `Package` and `Dist`, the streaming sound banks left out
+/// (no level entry is one of theirs), in path order.
+fn stock_bundles(bfbc2: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for top in ["Package", "Dist"] {
+        let mut v = Vec::new();
+        walk(&bfbc2.join(top), &mut v);
+        let mut v: Vec<(String, PathBuf)> = v
+            .into_iter()
+            .filter_map(|p| {
+                let rel = p.strip_prefix(bfbc2).ok()?.to_string_lossy().replace('\\', "/");
+                let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
+                (name.ends_with(".fbrb") && !name.starts_with("streaming_")).then_some((rel, p))
+            })
+            .collect();
+        v.sort();
+        out.extend(v);
+    }
+    out
+}
+
+// ---------------------------------------------------------------- run ops
+
+/// A `run` op's producer: what makes the entry today and what replaces the op.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunKind {
+    /// The producer id (`onslaught.shaders` ...).
+    pub producer: &'static str,
+    /// The restored stage that made the reference's bytes.
+    pub made_by: &'static str,
+    /// The round and op that replace it.
+    pub replaced_by: &'static str,
+}
+
+/// The producer of a made entry no `copy` or `dbx` op reproduces, by its type and name.
+#[must_use]
+pub fn classify_run(type_name: &str, name: &str, dbx_refused: bool) -> RunKind {
+    let low = name.to_ascii_lowercase();
+    let markv = low.contains("markv") || low.contains("mark_v") || low.contains("mark5");
+    if dbx_refused {
+        return RunKind {
+            producer: "onslaught.linux-world",
+            made_by: "ONS-RESTORE-1 stage 2 (linux): a Linux-origin Havok asset partition, refused by the values-only rule",
+            replaced_by: "ONS-PORT-01f: dbx delta on the ported Xbox partition (Xbox world route)",
+        };
+    }
+    match type_name {
+        t if t.ends_with("ShaderDatabase") => RunKind {
+            producer: "onslaught.shaders",
+            made_by: "ONS-RESTORE-1 stage 7 (shaders) + the port-onslaught shader pass, applied twice by the 2026-12-02 translator",
+            replaced_by: "ONS-PORT-01d: shdb (donor copies + xlat entries)",
+        },
+        "SwfMovie" => RunKind {
+            producer: "onslaught.movies",
+            made_by: "ONS-RESTORE-1 stage 13 (hud) / 12 (loading): movie grafts",
+            replaced_by: "ONS-PORT-01d: apt graft",
+        },
+        "HavokPhysicsData" if markv => RunKind {
+            producer: "onslaught.markv",
+            made_by: "ONS-RESTORE-1 stage 8 (markv)",
+            replaced_by: "ONS-PORT-01d: conv havok.550",
+        },
+        "HavokPhysicsData" => RunKind {
+            producer: "onslaught.linux-world",
+            made_by: "ONS-RESTORE-1 stage 2 (linux): DICE Linux server world physics",
+            replaced_by: "ONS-PORT-01f: conv havok.550 of the Xbox level (Xbox world route)",
+        },
+        "MeshData" | "CompositeMeshSet" | "ITexture" | "RigidMeshSet" | "SkinnedMeshSet" => RunKind {
+            producer: "onslaught.markv",
+            made_by: "ONS-RESTORE-1 stage 8 (markv): Mark V mesh / texture",
+            replaced_by: "ONS-PORT-01d: conv mesh / texture.x360",
+        },
+        "BinkMemory" => RunKind {
+            producer: "onslaught.loading",
+            made_by: "ONS-RESTORE-1 stage 12 (loading): the console loading movie",
+            replaced_by: "ONS-PORT-01d: Bink copy from the Xbox loader bundle",
+        },
+        _ if low.ends_with(".dbx") => RunKind {
+            producer: "onslaught.dbx",
+            made_by: "a made partition no delta reproduced",
+            replaced_by: "unexplained: needs a root cause",
+        },
+        _ => RunKind {
+            producer: "onslaught.other",
+            made_by: "a made resource of no known stage",
+            replaced_by: "unexplained: needs a root cause",
+        },
+    }
+}
+
+/// The `run` handler of the derive's check: a `run` entry's bytes from a store (`<store>/<sha1[..2]>/<sha1>`, filled
+/// from the reference by the derive). Not a producer: an installer has no `run` handler until each producer is
+/// replaced, and its assembler refuses a recipe with `run` ops before reading anything.
+pub struct RunStore {
+    /// The store.
+    pub root: PathBuf,
+}
+
+impl OpHandler for RunStore {
+    fn kind(&self) -> &str {
+        "run"
+    }
+
+    fn produce(&self, cx: &OpCx<'_>, entry: &Entry, out: &mut dyn Write) -> Result<(), String> {
+        let Op::Ext { arg, .. } = &entry.op else {
+            return Err("not an extension op".into());
+        };
+        let body = cx.body(arg).ok_or_else(|| format!("no body `{arg}`"))?;
+        if body.kind != "run" {
+            return Err(format!("body `{arg}` is a `{}` body", body.kind));
+        }
+        let p = made_path(&self.root, &entry.sha1);
+        let mut f = File::open(&p).map_err(|e| format!("run store {}: {e}", p.display()))?;
+        std::io::copy(&mut f, &mut WriteRef(out)).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+struct WriteRef<'w>(&'w mut dyn Write);
+
+impl Write for WriteRef<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+// ---------------------------------------------------------------- dbx bases
+
+/// Whether a made partition of level `lv` holds DICE Linux server values (values only: the user's ruling of
+/// 2026-12-18): `materials_linux`; a partition whose GUID the restored port seeded from `opfor-linux:<name>`; and,
+/// frozen for `onslaught-r1`, every world Havok asset partition of the level (`Levels/ONS_MP_00N/<x>_HavokAsset`,
+/// stage 2's world: the `dist` copies keep the stock GUIDs, so the seed alone misses them, yet they carry the same
+/// Linux number lists as the `levels` copies).
+fn is_linux(lv: &str, name: &str, data: &[u8]) -> bool {
+    let low = name.to_ascii_lowercase();
+    if low.contains("materials_linux") {
+        return true;
+    }
+    if let Some(rest) = low.strip_prefix(&format!("levels/{lv}/"))
+        && !rest.contains('/')
+        && rest.ends_with("_havokasset.dbx")
+    {
+        return true;
+    }
+    let g = uuid5(&format!("opfor-linux:{low}"));
+    let needle = g.as_bytes();
+    data.windows(needle.len()).take(64 * 1024).any(|w| w == needle)
+}
+
+/// The base candidates of a made partition `name` of level `lv` (frozen for `onslaught-r1`, from round 01c's proof):
+/// for each name - its own; `levels/ons_mp_00N` read as `levels/mp_00N`; for a `_linux` partition, the `_win32` and
+/// `_xenon` siblings of both - the ported Xbox partition (the level's own bundles first) and the stock one (the PC
+/// level's own bundles first). When no name finds one: the partitions whose GUID a restored-port seed turned into
+/// this one's (`opfor-soldier:<partition>:<GUID>`, `opfor:gamemodes/onslaught:<GUID>`).
+fn dbx_candidates(ix: &Index, lv: &str, name: &str, data: &[u8]) -> Vec<(String, (usize, String))> {
+    let pc = lv.trim_start_matches("ons_");
+    let low = name.to_ascii_lowercase();
+    let renamed = low.replace(&format!("levels/{lv}"), &format!("levels/{pc}"));
+    let mut names = vec![("same", low.clone())];
+    if renamed != low {
+        names.push(("renamed", renamed.clone()));
+    }
+    if low.contains("_linux") {
+        for n in [&low, &renamed] {
+            for plat in ["_win32", "_xenon"] {
+                names.push(("sibling", n.replace("_linux", plat)));
+            }
+        }
+    }
+    let own_port = format!("levels/{lv}/");
+    let own_stock = format!("/levels/{pc}/");
+    let mut c = Vec::new();
+    for (tag, n) in &names {
+        let Some(locs) = ix.dbx.get(n.as_str()) else { continue };
+        let of_kind = |k: Kind| {
+            locs.iter()
+                .filter(move |l| ix.bundles.get(l.0).is_some_and(|b| b.kind == k))
+        };
+        let own = |l: &&(usize, String), key: &str| {
+            ix.bundles
+                .get(l.0)
+                .is_some_and(|b| b.rel.to_ascii_lowercase().contains(key))
+        };
+        if let Some(l) = of_kind(Kind::Port)
+            .find(|l| own(l, &own_port))
+            .or_else(|| of_kind(Kind::Port).next())
+        {
+            c.push((format!("ported-{tag}"), l.clone()));
+        }
+        if let Some(l) = of_kind(Kind::Stock)
+            .find(|l| own(l, &own_stock))
+            .or_else(|| of_kind(Kind::Stock).next())
+        {
+            c.push((format!("stock-{tag}"), l.clone()));
+        }
+    }
+    if !c.is_empty() {
+        return c;
+    }
+    let Some((g, prim)) = dbx::partition_guids(data) else {
+        return c;
+    };
+    let stem = low.strip_suffix(".dbx").unwrap_or(&low).to_owned();
+    let want: Vec<String> = [g, prim]
+        .iter()
+        .filter(|x| !x.is_empty())
+        .map(|x| String::from_utf8_lossy(x).to_ascii_uppercase())
+        .collect();
+    for (old, bi, n) in &ix.by_guid {
+        let old = String::from_utf8_lossy(old);
+        for seed in [
+            format!("opfor-soldier:{stem}:{old}"),
+            format!("opfor:gamemodes/onslaught:{old}"),
+        ] {
+            if want.contains(&uuid5(&seed)) && !c.iter().any(|(_, l)| l.0 == *bi && l.1 == *n) {
+                let kind = if ix.bundles.get(*bi).is_some_and(|b| b.kind == Kind::Port) {
+                    "ported-ancestor"
+                } else {
+                    "stock-ancestor"
+                };
+                c.push((kind.to_owned(), (*bi, n.clone())));
+            }
+        }
+    }
+    c
+}
+
+/// Reads entries `(bundle, name)` of the index's bundles, each bundle once.
+fn read_entries(ix: &Index, want: &BTreeSet<(usize, String)>) -> Result<HashMap<(usize, String), Vec<u8>>, String> {
+    let mut by_bundle: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
+    for (bi, n) in want {
+        by_bundle.entry(*bi).or_default().push(n);
+    }
+    let mut out = HashMap::new();
+    for (bi, names) in by_bundle {
+        let b = ix.bundles.get(bi).ok_or("bundle index")?;
+        let mut f = FbrbFile::open(&b.file)?;
+        let mut idx: HashMap<usize, String> = HashMap::new();
+        for n in names {
+            if let Some(i) = ContainerFile::find(&f, n) {
+                idx.insert(i, n.clone());
+            }
+        }
+        let wanted: Vec<usize> = idx.keys().copied().collect::<BTreeSet<_>>().into_iter().collect();
+        let mut buf: HashMap<usize, Vec<u8>> = HashMap::new();
+        let mut done: Vec<usize> = Vec::new();
+        ContainerFile::stream(
+            &mut f,
+            &wanted,
+            &mut |i, d| {
+                buf.entry(i).or_default().extend_from_slice(d);
+                Ok(())
+            },
+            &mut |i| {
+                done.push(i);
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("{}: {e}", b.file.display()))?;
+        for i in done {
+            if let Some(n) = idx.get(&i) {
+                out.insert((bi, n.clone()), buf.remove(&i).unwrap_or_default());
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- one target
+
+struct Made {
+    entry: usize,
+    dbx: Option<Vec<u8>>,
+}
+
+/// One target's derivation: the recipe and its report row.
+struct Derived {
+    recipe: Recipe,
+    runs: Vec<Value>,
+    exceptions: Vec<Value>,
+    base_kinds: BTreeMap<String, usize>,
+}
+
+/// Ops of a target before the source ids are given.
+enum Pending {
+    Deleted,
+    Copy(usize, Option<String>),
+    Dbx(Vec<String>, Vec<usize>),
+    Run(RunKind),
+}
+
+#[allow(clippy::too_many_lines, reason = "the derivation's steps, in order")]
+fn derive_bundle(
+    ix: &mut Index,
+    memo: &mut HashMemo,
+    reference: &Path,
+    rel: &str,
+    lv: &str,
+    run_store: &Path,
+    port_needs: &[Need],
+) -> Result<Derived, String> {
+    let path = reference.join(rel);
+    let (header, hashes) = entry_hashes(&path)?;
+    let layout = if header.zipped {
+        frostbite_core::fbrb::Layout::default()
+    } else {
+        let raw = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let start = usize::try_from(header.payload_start).unwrap_or(usize::MAX);
+        frostbite_core::fbrb::detect_layout(
+            &header.entries,
+            raw.get(start..).unwrap_or_default(),
+            header.payload_start,
+            header.payload_len,
+        )
+    };
+    // the bundle holding most of the target's entries ranks first among bundles of one kind
+    let mut cover: HashMap<usize, usize> = HashMap::new();
+    for h in &hashes {
+        if let Some(v) = ix.by_hash.get(h.as_str()) {
+            let s: BTreeSet<usize> = v.iter().map(|x| x.0).collect();
+            for bi in s {
+                *cover.entry(bi).or_insert(0) += 1;
+            }
+        }
+    }
+    let rank = |bi: usize, renamed: bool| {
+        (
+            ix.bundles.get(bi).map_or(Kind::Port, |b| b.kind),
+            renamed,
+            std::cmp::Reverse(cover.get(&bi).copied().unwrap_or(0)),
+            bi,
+        )
+    };
+    let mut pending: Vec<Pending> = Vec::with_capacity(header.entries.len());
+    let mut made: Vec<Made> = Vec::new();
+    for (i, (e, h)) in header.entries.iter().zip(&hashes).enumerate() {
+        if e.is_deleted() {
+            pending.push(Pending::Deleted);
+            continue;
+        }
+        let low = e.name.to_ascii_lowercase();
+        let mut cands: Vec<(usize, Option<String>)> = Vec::new();
+        if let Some(v) = ix.by_name.get(&(low.clone(), h.clone())) {
+            cands.extend(v.iter().map(|&bi| (bi, None)));
+        }
+        if let Some(v) = ix.by_hash.get(h.as_str()) {
+            cands.extend(
+                v.iter()
+                    .filter(|(_, n)| !n.eq_ignore_ascii_case(&e.name))
+                    .map(|(bi, n)| (*bi, Some(n.clone()))),
+            );
+        }
+        if let Some((bi, n)) = cands.into_iter().min_by_key(|(bi, n)| rank(*bi, n.is_some())) {
+            pending.push(Pending::Copy(bi, n));
+        } else {
+            pending.push(Pending::Run(classify_run(&e.type_name, &e.name, false)));
+            made.push(Made {
+                entry: i,
+                dbx: low.ends_with(".dbx").then(Vec::new),
+            });
+        }
+    }
+    // the made entries' bytes: partitions kept for their deltas, the rest filed in the run store
+    if !made.is_empty() {
+        let mut f = FbrbFile::open(&path)?;
+        let wanted: Vec<usize> = made.iter().map(|m| m.entry).collect();
+        let is_dbx: HashMap<usize, usize> = made
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.dbx.is_some())
+            .map(|(k, m)| (m.entry, k))
+            .collect();
+        let files: std::cell::RefCell<HashMap<usize, (BufWriter<File>, PathBuf)>> =
+            std::cell::RefCell::new(HashMap::new());
+        let made_cell = std::cell::RefCell::new(&mut made);
+        ContainerFile::stream(
+            &mut f,
+            &wanted,
+            &mut |i, d| {
+                if let Some(&k) = is_dbx.get(&i) {
+                    if let Some(Some(v)) = made_cell.borrow_mut().get_mut(k).map(|m| m.dbx.as_mut()) {
+                        v.extend_from_slice(d);
+                    }
+                    return Ok(());
+                }
+                let mut files = files.borrow_mut();
+                if let std::collections::hash_map::Entry::Vacant(v) = files.entry(i) {
+                    let p = run_store.join(format!("part-{i}"));
+                    if let Some(dir) = p.parent() {
+                        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                    }
+                    let fh = File::create(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    v.insert((BufWriter::new(fh), p));
+                }
+                if let Some((w, _)) = files.get_mut(&i) {
+                    w.write_all(d).map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            },
+            &mut |i| {
+                if is_dbx.contains_key(&i) {
+                    return Ok(());
+                }
+                let sha = hashes.get(i).cloned().unwrap_or_default();
+                let dst = made_path(run_store, &sha);
+                if let Some(dir) = dst.parent() {
+                    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+                }
+                let taken = files.borrow_mut().remove(&i);
+                match taken {
+                    Some((mut w, p)) => {
+                        w.flush().map_err(|e| e.to_string())?;
+                        drop(w);
+                        let _ = fs::remove_file(&dst);
+                        fs::rename(&p, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+                    }
+                    None => {
+                        File::create(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+    }
+    // deltas
+    let mut base_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut exceptions = Vec::new();
+    let dbx_made: Vec<(usize, Vec<u8>)> = made
+        .iter_mut()
+        .filter_map(|m| m.dbx.take().map(|d| (m.entry, d)))
+        .collect();
+    let mut cand_of: HashMap<usize, Vec<(String, (usize, String))>> = HashMap::new();
+    let mut want: BTreeSet<(usize, String)> = BTreeSet::new();
+    for (i, data) in &dbx_made {
+        let name = header.entries.get(*i).map_or("", |e| e.name.as_str());
+        let c = dbx_candidates(ix, lv, name, data);
+        for (_, l) in &c {
+            want.insert(l.clone());
+        }
+        cand_of.insert(*i, c);
+    }
+    let base_bytes = read_entries(ix, &want)?;
+    for (i, data) in &dbx_made {
+        let name = header.entries.get(*i).map_or_else(String::new, |e| e.name.clone());
+        let linux = is_linux(lv, &name, data);
+        let singles: Vec<(String, (usize, String), &[u8])> = cand_of
+            .get(i)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|(k, l)| base_bytes.get(l).map(|b| (k.clone(), l.clone(), b.as_slice())))
+            .collect();
+        let mut tries: Vec<(String, Vec<(usize, String)>, Vec<&[u8]>)> = singles
+            .iter()
+            .map(|(k, l, b)| (k.clone(), vec![l.clone()], vec![*b]))
+            .collect();
+        let p = singles.iter().find(|s| s.0.starts_with("ported"));
+        let s1 = singles.iter().find(|s| s.0.starts_with("stock"));
+        if let (Some(p), Some(s1)) = (p, s1) {
+            tries.push((
+                format!("{}+{}", p.0, s1.0),
+                vec![p.1.clone(), s1.1.clone()],
+                vec![p.2, s1.2],
+            ));
+            tries.push((
+                format!("{}+{}", s1.0, p.0),
+                vec![s1.1.clone(), p.1.clone()],
+                vec![s1.2, p.2],
+            ));
+        }
+        tries.push(("new".into(), vec![], vec![]));
+        let mut best: Option<(String, Vec<usize>, dbx::Delta)> = None;
+        let mut errs = Vec::new();
+        for (kind, locs, bytes) in tries {
+            let refs: Vec<BaseRef> = locs
+                .iter()
+                .map(|(bi, n)| BaseRef::Source(format!("B{bi}"), n.clone()))
+                .collect();
+            let o = DeriveOptions {
+                name: &name,
+                bases: refs,
+                linux,
+            };
+            match dbx::derive(&bytes, data, &o) {
+                Ok(d) => {
+                    if best.as_ref().is_none_or(|(_, _, b)| d.stats.bytes < b.stats.bytes) {
+                        best = Some((kind, locs.iter().map(|l| l.0).collect(), d));
+                    }
+                }
+                Err(e) => errs.push(format!("{kind}: {e}")),
+            }
+        }
+        let slot = pending.get_mut(*i).ok_or("entry index")?;
+        if let Some((kind, bases, d)) = best {
+            *base_kinds.entry(kind).or_default() += 1;
+            *slot = Pending::Dbx(d.lines, bases);
+        } else {
+            let e = header.entries.get(*i).ok_or("entry index")?;
+            // refused by the values-only rule when the same partition derives without it
+            let plain = dbx::derive(
+                &[],
+                data,
+                &DeriveOptions {
+                    name: &name,
+                    bases: vec![],
+                    linux: false,
+                },
+            );
+            let refused = linux && plain.is_ok();
+            let rk = classify_run(&e.type_name, &name, refused);
+            exceptions.push(json!({
+                "entry": name,
+                "bytes": data.len(),
+                "linux_origin": linux,
+                "values_only_refusal": refused,
+                "root_cause": if refused {
+                    "a Linux-origin partition carrying number lists longer than the values-only limit (MAX_VALUES=256): kept refused by the user's ruling"
+                } else {
+                    "no base reproduces it"
+                },
+                "errors": errs,
+                "run": rk.producer,
+            }));
+            // file the partition in the run store too
+            let dst = made_path(run_store, hashes.get(*i).map_or("", String::as_str));
+            if let Some(dir) = dst.parent() {
+                fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+            fs::write(&dst, data).map_err(|e| format!("{}: {e}", dst.display()))?;
+            *slot = Pending::Run(rk);
+        }
+    }
+
+    // source ids: stock S, xbox X, port P, each in first-use order (a port's use counts for its xbox source)
+    let mut first_use: Vec<usize> = Vec::new();
+    let note = |bi: usize, ix: &Index, first_use: &mut Vec<usize>| {
+        if let Some(of) = ix.bundles.get(bi).and_then(|b| b.of)
+            && !first_use.contains(&of)
+        {
+            first_use.push(of);
+        }
+        if !first_use.contains(&bi) {
+            first_use.push(bi);
+        }
+    };
+    for p in &pending {
+        match p {
+            Pending::Copy(bi, _) => note(*bi, ix, &mut first_use),
+            Pending::Dbx(_, bases) => {
+                for bi in bases {
+                    note(*bi, ix, &mut first_use);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut ids: HashMap<usize, String> = HashMap::new();
+    let mut sources: Vec<Source> = Vec::new();
+    let mut need_port = false;
+    for (kind, prefix) in [(Kind::Stock, "S"), (Kind::Xbox, "X"), (Kind::Port, "P")] {
+        let mut n = 0;
+        for &bi in &first_use {
+            let Some(b) = ix.bundles.get(bi) else { continue };
+            if b.kind != kind {
+                continue;
+            }
+            n += 1;
+            let id = format!("{prefix}{n}");
+            let (path, hash) = match kind {
+                Kind::Stock => {
+                    let h = if let Some(h) = &b.sha256 {
+                        h.clone()
+                    } else {
+                        memo.digest(&b.file, HashAlgo::Sha256)?
+                    };
+                    (b.rel.clone(), h)
+                }
+                Kind::Xbox => (b.rel.clone(), b.sha256.clone().ok_or("xbox hash")?),
+                Kind::Port => {
+                    need_port = true;
+                    let of =
+                        b.of.and_then(|o| ids.get(&o))
+                            .cloned()
+                            .ok_or("port of an unnamed xbox source")?;
+                    (of, b.sha256.clone().ok_or("port hash")?)
+                }
+            };
+            sources.push(Source {
+                id: id.clone(),
+                kind: match kind {
+                    Kind::Stock => SourceKind::Stock,
+                    Kind::Xbox => SourceKind::Xbox,
+                    Kind::Port => SourceKind::Port,
+                },
+                path,
+                hash: Some(hash),
+            });
+            ids.insert(bi, id);
+        }
+    }
+    for bi in &first_use {
+        if let (Some(b), Some(_)) = (ix.bundles.get_mut(*bi), ids.get(bi))
+            && b.kind == Kind::Stock
+            && b.sha256.is_none()
+        {
+            b.sha256 = sources
+                .iter()
+                .find(|s| ids.get(bi) == Some(&s.id))
+                .and_then(|s| s.hash.clone());
+        }
+    }
+    let src_index = |bi: usize| -> Result<usize, String> {
+        let id = ids.get(&bi).ok_or("source id")?;
+        sources
+            .iter()
+            .position(|s| &s.id == id)
+            .ok_or_else(|| "source".to_owned())
+    };
+
+    let (file, file_len) = file_digest(&path, HashAlgo::Sha256)?;
+    // a bundle battlefield-opfor's own writer zipped (the reference's enriched loader / in-game bundles) keeps its gzip
+    let mut layout = layout_text(&layout);
+    if header.zipped && frostbite_recipe::detect_gzip(&path)? == frostbite_core::fbrb::Gzip::Zlib9 {
+        layout.push_str(" gzip=zlib9");
+    }
+    let mut r = Recipe::new(FAMILY, rel, file, file_len, &layout);
+    r.set = Some(SET_ID.into());
+    if need_port {
+        r.needs = port_needs.to_vec();
+    }
+    let mut bodies: Vec<Body> = Vec::new();
+    let mut run_bodies: Vec<(&'static str, String)> = Vec::new();
+    let mut runs = Vec::new();
+    let mut nd = 0;
+    for ((p, e), h) in pending.into_iter().zip(&header.entries).zip(&hashes) {
+        let op = match p {
+            Pending::Deleted => Op::Deleted,
+            Pending::Copy(bi, name) => Op::Copy {
+                src: src_index(bi)?,
+                name,
+            },
+            Pending::Dbx(lines, _) => {
+                nd += 1;
+                let id = format!("D{nd}");
+                let lines = lines
+                    .into_iter()
+                    .map(|l| rewrite_base(&l, &ids))
+                    .collect::<Result<Vec<_>, _>>()?;
+                bodies.push(Body {
+                    id: id.clone(),
+                    kind: dbx::KIND.into(),
+                    lines,
+                });
+                Op::Ext {
+                    kind: dbx::KIND.into(),
+                    arg: id,
+                }
+            }
+            Pending::Run(rk) => {
+                let id = if let Some((_, id)) = run_bodies.iter().find(|(p, _)| *p == rk.producer) {
+                    id.clone()
+                } else {
+                    let id = format!("R{}", run_bodies.len() + 1);
+                    run_bodies.push((rk.producer, id.clone()));
+                    bodies.push(Body {
+                        id: id.clone(),
+                        kind: "run".into(),
+                        lines: vec![
+                            format!("producer {}", rk.producer),
+                            format!("made-by {}", rk.made_by),
+                            format!("replaced-by {}", rk.replaced_by),
+                        ],
+                    });
+                    id
+                };
+                runs.push(json!({
+                    "entry": e.name, "type": e.type_name, "bytes": e.size,
+                    "producer": rk.producer, "made_by": rk.made_by, "replaced_by": rk.replaced_by,
+                }));
+                Op::Ext {
+                    kind: "run".into(),
+                    arg: id,
+                }
+            }
+        };
+        r.entries.push(Entry {
+            op,
+            sha1: if e.is_deleted() { String::new() } else { h.clone() },
+            name: e.name.clone(),
+            meta: meta_of(e),
+        });
+    }
+    r.sources = sources;
+    r.bodies = bodies;
+    Ok(Derived {
+        recipe: r,
+        runs,
+        exceptions,
+        base_kinds,
+    })
+}
+
+/// A delta body's `base` / `also` line with the placeholder source id `B<bundle>` replaced by the recipe's id.
+fn rewrite_base(line: &str, ids: &HashMap<usize, String>) -> Result<String, String> {
+    for key in ["base ", "also "] {
+        if let Some(rest) = line.strip_prefix(key)
+            && let Some(rest) = rest.strip_prefix('B')
+            && let Some((n, name)) = rest.split_once(':')
+            && let Ok(bi) = n.parse::<usize>()
+        {
+            let id = ids
+                .get(&bi)
+                .ok_or_else(|| format!("base bundle {bi} has no source id"))?;
+            return Ok(format!("{key}{id}:{name}"));
+        }
+    }
+    Ok(line.to_owned())
+}
+
+// ---------------------------------------------------------------- the derive
+
+fn rel_of(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root)
+        .map_or_else(|_| String::new(), |r| r.to_string_lossy().replace('\\', "/"))
+}
+
+/// The reference's targets of `levels`: bundles under `levels/<lv>` and `dist/levels/<lv>`, path data under
+/// `ai/levels/<lv>`, in path order.
+fn targets(reference: &Path, levels: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for lv in levels {
+        for top in ["levels", "dist/levels", "ai/levels"] {
+            let mut v = Vec::new();
+            walk(&reference.join(top).join(lv), &mut v);
+            let mut v: Vec<String> = v.iter().map(|p| rel_of(reference, p)).collect();
+            v.sort();
+            out.extend(v);
+        }
+    }
+    out
+}
+
+/// The `needs stage` lines of a recipe with `port` sources: the porter's `id=version` list.
+///
+/// # Errors
+/// A malformed list.
+pub fn needs_of(porter: &dyn Porter) -> Result<Vec<Need>, String> {
+    porter
+        .versions()
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(|kv| {
+            let (id, v) = kv.split_once('=').ok_or_else(|| format!("porter version `{kv}`"))?;
+            Ok(Need {
+                stage: id.to_owned(),
+                version: v.parse().map_err(|_| format!("porter version `{kv}`"))?,
+            })
+        })
+        .collect()
+}
+
+/// Derives, checks and writes the recipes; returns the report (also written as `derive-report.json`).
+///
+/// # Errors
+/// An unreadable input or output, a refused Xbox file, a porter error. A target that does not assemble byte for
+/// byte is not an error: it is in the report (`verify.identical == false`) and the derive's `ok` is false.
+#[allow(clippy::too_many_lines, reason = "the derive's steps, in order")]
+pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let levels: Vec<String> = if a.levels.is_empty() {
+        LEVELS.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        a.levels.clone()
+    };
+    let store = XboxStore::new(&a.scratch.join("xbox"));
+    let cache = PortCache::new(&a.scratch.join("port"));
+    let run_store = a.scratch.join("run");
+    let stage = a.scratch.join("stage");
+    fs::create_dir_all(&a.out).map_err(|e| format!("{}: {e}", a.out.display()))?;
+
+    // 1. the Xbox store and the ports
+    let t = Instant::now();
+    let rep = store.extract(a.set, a.inputs, &a.set.files)?;
+    if !rep.ok() {
+        let why: Vec<String> = rep.refused.iter().map(ToString::to_string).collect();
+        return Err(format!("Xbox files refused: {}", why.join("; ")));
+    }
+    log(&format!(
+        "xbox: {} files ({} kept) in {:.1} s",
+        a.set.files.len(),
+        rep.kept,
+        t.elapsed().as_secs_f64()
+    ));
+    let mut ix = Index::default();
+    let t = Instant::now();
+    let mut ports = Vec::new();
+    let mut xbox_bundles: Vec<(usize, &xenolith_recipe::xbox::PinnedFile)> = Vec::new();
+    for f in &a.set.files {
+        if !f.path.to_ascii_lowercase().ends_with(".fbrb") {
+            continue;
+        }
+        ix.add(Bundle {
+            kind: Kind::Xbox,
+            rel: f.source_path(),
+            file: store.path_of(&f.sha256),
+            sha256: Some(f.sha256.clone()),
+            of: None,
+        })?;
+        xbox_bundles.push((ix.bundles.len() - 1, f));
+    }
+    for (xi, f) in &xbox_bundles {
+        let p = cache.ensure(a.porter, &store.path_of(&f.sha256), &f.sha256)?;
+        ports.push(json!({"xbox": f.source_path(), "in": f.sha256.text(), "out": p.sha256.text(), "len": p.len}));
+        ix.add(Bundle {
+            kind: Kind::Port,
+            rel: f.source_path(),
+            file: p.path.clone(),
+            sha256: Some(p.sha256.clone()),
+            of: Some(*xi),
+        })?;
+    }
+    log(&format!(
+        "ported {} bundles, indexed xbox + port in {:.1} s",
+        xbox_bundles.len(),
+        t.elapsed().as_secs_f64()
+    ));
+
+    // 2. the stock index
+    let t = Instant::now();
+    let mut skipped = Vec::new();
+    for (rel, file) in stock_bundles(&a.bfbc2) {
+        let r = ix.add(Bundle {
+            kind: Kind::Stock,
+            rel,
+            file: file.clone(),
+            sha256: None,
+            of: None,
+        });
+        if let Err(e) = r {
+            skipped.push(e);
+        }
+    }
+    let stock_n = ix.bundles.iter().filter(|b| b.kind == Kind::Stock).count();
+    log(&format!(
+        "stock: {stock_n} bundles ({} skipped), {} entries indexed in all, {:.1} s",
+        skipped.len(),
+        ix.entries,
+        t.elapsed().as_secs_f64()
+    ));
+
+    // 3. per target
+    let mut memo = HashMemo::default();
+    let mut recipes: Vec<(String, Recipe, Value)> = Vec::new();
+    let mut base_kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let pinned_by_hash: HashMap<String, &xenolith_recipe::xbox::PinnedFile> =
+        a.set.files.iter().map(|f| (f.sha256.hex.clone(), f)).collect();
+    for rel in targets(&a.reference, &levels) {
+        let t = Instant::now();
+        let lv = levels
+            .iter()
+            .find(|l| rel.split('/').any(|p| p.eq_ignore_ascii_case(l)))
+            .cloned()
+            .unwrap_or_default();
+        let (recipe, runs, exceptions) = if rel.to_ascii_lowercase().ends_with(".fbrb") {
+            let d = derive_bundle(&mut ix, &mut memo, &a.reference, &rel, &lv, &run_store, &a.port_needs)?;
+            for (k, v) in d.base_kinds {
+                *base_kinds.entry(k).or_default() += v;
+            }
+            (d.recipe, d.runs, d.exceptions)
+        } else {
+            let path = a.reference.join(&rel);
+            let (file, len) = file_digest(&path, HashAlgo::Sha256)?;
+            let (sha1, _) = file_digest(&path, HashAlgo::Sha1)?;
+            let pin = pinned_by_hash
+                .get(&file.hex)
+                .ok_or_else(|| format!("{rel}: no pinned Xbox file has its bytes"))?;
+            let mut r = Recipe::new(FAMILY, &rel, file, len, xenolith_recipe::whole::LAYOUT);
+            r.set = Some(SET_ID.into());
+            xenolith_recipe::whole::ID.clone_into(&mut r.container);
+            r.sources.push(Source {
+                id: "X1".into(),
+                kind: SourceKind::Xbox,
+                path: pin.source_path(),
+                hash: Some(pin.sha256.clone()),
+            });
+            r.entries.push(Entry {
+                op: Op::Copy { src: 0, name: None },
+                sha1: sha1.hex,
+                name: rel.clone(),
+                meta: len.to_string(),
+            });
+            (r, Vec::new(), Vec::new())
+        };
+        let text = recipe.to_text();
+        let gz = to_gz(&recipe)?;
+        let file_name = format!("{}.gz", recipe_file_name(&rel));
+        fs::write(a.out.join(&file_name), &gz).map_err(|e| format!("{file_name}: {e}"))?;
+        let row = json!({
+            "target": rel,
+            "recipe": file_name,
+            "container": recipe.container,
+            "entries": recipe.entries.len(),
+            "file_len": recipe.file_len,
+            "sha256": recipe.file.hex,
+            "ops": recipe.op_counts(),
+            "sources": recipe.sources.iter().map(|s| json!({"id": s.id, "kind": s.kind.name(), "path": s.path})).collect::<Vec<_>>(),
+            "recipe_bytes": text.len(),
+            "recipe_gz": gz.len(),
+            "runs": runs,
+            "exceptions": exceptions,
+            "derive_secs": t.elapsed().as_secs_f64(),
+        });
+        log(&format!(
+            "{rel}: {} entries, ops {}, recipe {} B ({} B gz), {:.1} s",
+            recipe.entries.len(),
+            serde_json::to_string(&recipe.op_counts()).unwrap_or_default(),
+            text.len(),
+            gz.len(),
+            t.elapsed().as_secs_f64()
+        ));
+        recipes.push((file_name, recipe, row));
+    }
+    drop(ix);
+
+    // 4. the check: every written recipe, read back from its file, assembled and compared byte for byte
+    let sources = XboxSources {
+        roots: Roots::new().with(SourceKind::Stock, &a.bfbc2),
+        set: a.set,
+        store: store.clone(),
+        cache: cache.clone(),
+        porter: Some(a.porter),
+    };
+    let read_back: Vec<Recipe> = recipes
+        .iter()
+        .map(|(f, _, _)| xenolith_recipe::read_file(&a.out.join(f)))
+        .collect::<Result<_, _>>()?;
+    for ((_, r, _), back) in recipes.iter().zip(&read_back) {
+        if r != back {
+            return Err(format!(
+                "{}: the recipe read back differs from the one written",
+                r.target
+            ));
+        }
+    }
+    let refs: Vec<&Recipe> = read_back.iter().collect();
+    let prep = sources.prepare(&refs, a.inputs)?;
+    if !prep.ok() {
+        return Err(format!("prepare: {:?}", prep.port_mismatch));
+    }
+    let dbx_h = DbxDelta;
+    let run_h = RunStore {
+        root: run_store.clone(),
+    };
+    let handlers: [&dyn OpHandler; 2] = [&dbx_h, &run_h];
+    let verify_out = a.scratch.join("verify.bin");
+    let mut all_ok = true;
+    let mut rows = Vec::new();
+    for ((_, _, mut row), r) in recipes.into_iter().zip(&read_back) {
+        let t = Instant::now();
+        let container: &dyn Container = if r.container == xenolith_recipe::whole::ID {
+            &WholeFile
+        } else {
+            &Fbrb
+        };
+        let mut opts = Options::for_recipe(r, &stage);
+        opts.handlers = &handlers;
+        opts.file_check = FileCheck::Require;
+        let o = assemble(r, container, &sources, &opts, &mut memo, &verify_out)?;
+        let identical = o.ok() && o.file_identical;
+        let _ = fs::remove_file(&verify_out);
+        all_ok &= identical;
+        let v = json!({
+            "identical": identical,
+            "staged": o.staged,
+            "stage_bytes": o.stage_bytes,
+            "failures": o.failures.iter().take(20).map(ToString::to_string).collect::<Vec<_>>(),
+            "secs": t.elapsed().as_secs_f64(),
+        });
+        log(&format!(
+            "verify {}: {} in {:.1} s",
+            r.target,
+            if identical { "identical" } else { "DIFFERS" },
+            t.elapsed().as_secs_f64()
+        ));
+        if let Some(m) = row.as_object_mut() {
+            m.insert("verify".into(), v);
+        }
+        rows.push(row);
+    }
+
+    let mut alternates = Vec::new();
+    for p in &a.alternates {
+        let v = compare_alternate(a.set, p)?;
+        log(&format!(
+            "alternate {}: {} identical, {} differ, {} missing",
+            p.display(),
+            v["identical"],
+            v["differ"],
+            v["missing"]
+        ));
+        alternates.push(v);
+    }
+
+    // 5. totals, SET.toml, the report
+    let mut ops: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_producer: BTreeMap<String, usize> = BTreeMap::new();
+    let (mut gz_total, mut raw_total, mut entries) = (0u64, 0u64, 0u64);
+    for row in &rows {
+        if let Some(m) = row["ops"].as_object() {
+            for (k, v) in m {
+                *ops.entry(k.clone()).or_default() += usize::try_from(v.as_u64().unwrap_or(0)).unwrap_or(0);
+            }
+        }
+        for r in row["runs"].as_array().into_iter().flatten() {
+            *by_producer
+                .entry(r["producer"].as_str().unwrap_or_default().to_owned())
+                .or_default() += 1;
+        }
+        gz_total += row["recipe_gz"].as_u64().unwrap_or(0);
+        raw_total += row["recipe_bytes"].as_u64().unwrap_or(0);
+        entries += row["entries"].as_u64().unwrap_or(0);
+    }
+    let mut set_toml = String::new();
+    set_toml.push_str(
+        "# The Onslaught recipe set: written by `xenolith ons-recipe derive`, never by hand.\n\
+         # Each target's recipe is <target with / as __>.recipe.gz; its SHA-256 and length are the target's.\n",
+    );
+    set_toml.push_str(&format!(
+        "set = \"{SET_ID}\"\nformat = \"{FAMILY}-recipe 2\"\nxbox_set = \"{}\"\nreference = \"{}\"\nderived_with = \"{}\"\nlevels = [{}]\nexcluded = [\"ons_mp_005gr\"]\n",
+        a.set.id,
+        a.reference_name,
+        a.tool_rev,
+        levels.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ")
+    ));
+    set_toml.push_str("\n[stages]\n");
+    for n in &a.port_needs {
+        set_toml.push_str(&format!("\"{}\" = {}\n", n.stage, n.version));
+    }
+    for (row, r) in rows.iter().zip(&read_back) {
+        let run = r.entries.iter().filter(|e| e.op.kind() == "run").count();
+        set_toml.push_str(&format!(
+            "\n[[target]]\npath = \"{}\"\nrecipe = \"{}\"\nsha256 = \"{}\"\nlen = {}\nrun = {run}\n",
+            r.target,
+            row["recipe"].as_str().unwrap_or_default(),
+            r.file.hex,
+            r.file_len
+        ));
+    }
+    fs::write(a.out.join("SET.toml"), &set_toml).map_err(|e| format!("SET.toml: {e}"))?;
+    let report = json!({
+        "set": SET_ID,
+        "reference": a.reference_name,
+        "derived_with": a.tool_rev,
+        "levels": levels,
+        "ok": all_ok,
+        "targets": rows.len(),
+        "identical": rows.iter().filter(|r| r["verify"]["identical"].as_bool() == Some(true)).count(),
+        "entries": entries,
+        "ops": ops,
+        "run": ops.get("run").copied().unwrap_or(0),
+        "run_by_producer": by_producer,
+        "dbx_base_kinds": base_kinds,
+        "recipe_bytes": raw_total,
+        "recipe_gz": gz_total,
+        "ports": ports,
+        "source_keying": "every source names its content SHA-256 (xbox: the inner file; port: the ported output); a package other than the pinned one serves a source when its file hashes the same (the user's ruling of 2026-12-18; acceptance UI: 01g)",
+        "alternates": alternates,
+        "stock_skipped": skipped,
+        "secs": t0.elapsed().as_secs_f64(),
+        "rows": rows,
+    });
+    fs::write(
+        a.out.join("derive-report.json"),
+        serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n",
+    )
+    .map_err(|e| format!("derive-report.json: {e}"))?;
+    Ok(report)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_lines_get_the_recipe_source_ids() {
+        let ids: HashMap<usize, String> = [(12, "S1".to_owned()), (3, "P2".to_owned())].into_iter().collect();
+        assert_eq!(
+            rewrite_base("base B12:Levels/MP_002.dbx", &ids).unwrap(),
+            "base S1:Levels/MP_002.dbx"
+        );
+        assert_eq!(rewrite_base("also B3:a/b.dbx", &ids).unwrap(), "also P2:a/b.dbx");
+        assert_eq!(rewrite_base("base new", &ids).unwrap(), "base new");
+        assert_eq!(rewrite_base("s =0..12", &ids).unwrap(), "s =0..12");
+        assert!(rewrite_base("base B7:x.dbx", &ids).is_err());
+    }
+
+    #[test]
+    fn every_run_names_what_replaces_it() {
+        let shd = classify_run("Dx9ShaderDatabase", "Levels/MP_002/Dx9_Single.res", false);
+        assert!(shd.replaced_by.contains("01d"));
+        assert!(
+            classify_run("HavokPhysicsData", "Levels/MP_002/x.res", false)
+                .replaced_by
+                .contains("01f")
+        );
+        assert_eq!(
+            classify_run("HavokPhysicsData", "vehicles/MarkV/x.res", false).producer,
+            "onslaught.markv"
+        );
+        assert!(classify_run("x", "a/b.dbx", true).replaced_by.contains("01f"));
+        assert!(
+            classify_run("Unknown", "a/b.res", false)
+                .replaced_by
+                .starts_with("unexplained")
+        );
+    }
+}
