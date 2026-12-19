@@ -38,6 +38,11 @@ use x360_xenos_shader::{hlsl, xenos};
 /// The stages no fixture covers yet, and why (the tripwire still covers their sources).
 const NO_FIXTURE: &[(&str, &str)] = &[
     (
+        "onslaught.world",
+        "needs a reference level partition and a ported Xbox one; synthetic proof in ons_world's tests \
+         (the_world_swap_takes_the_xbox_world_and_keeps_the_rest), retail determinism by the derive's second run",
+    ),
+    (
         "dbx.cutscene.bfbc1",
         "no cutscene-specific converter on this base yet (BC1-FIX-09 / 10b bring one)",
     ),

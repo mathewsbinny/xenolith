@@ -533,7 +533,13 @@ The scratch folder holds EA bytes (the Xbox store, the port cache, the run store
 `xbox` writes set `onslaught-r2`: the world comes from the ported Xbox level instead (`ports/bfbc2-console/src/ons_world.rs`).
 The model-group resources are `conv havok.550` ops. The `*_HavokAsset.dbx` and static cull trees are the ported Xbox
 copies. The level partition is the reference's, with its Linux world entities swapped for the Xbox ones and the
-cull slots (`Enumeration`) of its shared objects set to the Xbox values. Every level then passes the world check
+cull slots (`Enumeration`) of its shared objects set to the Xbox values. Since round ONS-COMPACT-1 (stage
+`onslaught.world` 1) its string table is then compacted: the strings no element uses (the dropped Linux world's GUIDs,
+and those the reference already left unused) are dropped and the indexes renumbered (`EditDbx::compact_strings`).
+DICE's own partitions hold no unused string (the suite's DBX spec, DBX-STR-3), and the game reads strings only
+through the partition's own indexes, so nothing else changes; `ons_world::compaction_proof` checks that the tree,
+values and references are the same. The partition then carries no dead Linux strings, and its body stays a `dbx` op
+under the strict rule. Every level then passes the world check
 (LEVEL-MG-5/6/7, HAVOK-RUN-3). Every changed entry is a row of `DIFFERENCES.toml` (kind `world-source`) with its
 cause. The report's `world_report` holds the semantic Havok compare of each resource against the reference, with
 DICE's own Linux-vs-PC-client pair as the envelope. `xbox` stays unselected until a live check passes.
