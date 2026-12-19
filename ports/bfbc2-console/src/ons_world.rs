@@ -1201,7 +1201,7 @@ pub fn world_level(inp: &LevelInputs<'_>, classes: &Classes) -> Result<WorldLeve
     })
 }
 
-/// Writes `rel` of `reference` with `changes` (lower entry name -> new bytes) to `out`, through the recipe assembler
+/// Writes `rel` of `reference` with `changes` (lower entry name -> new bytes) to `out_root/<rel>` (returned), through the recipe assembler
 /// (so the bundle's layout and gzip are the ones a recipe of it reproduces): every other entry is a `copy` of the
 /// reference's, each changed one a `made` entry from `store`.
 ///
@@ -1213,8 +1213,8 @@ pub fn rewrite_bundle(
     changes: &BTreeMap<String, Vec<u8>>,
     store: &Path,
     stage: &Path,
-    out: &Path,
-) -> Result<(), String> {
+    out_root: &Path,
+) -> Result<std::path::PathBuf, String> {
     use xenolith_recipe::text::{Digest, HashAlgo, Recipe, Source, SourceKind};
     use xenolith_recipe::{FileCheck, HashMemo, Options, Roots, assemble, made_path};
     let path = reference.join(rel);
@@ -1265,16 +1265,17 @@ pub fn rewrite_bundle(
         });
     }
     let roots = Roots::new().with(SourceKind::Stock, reference);
-    let mut opts = Options::for_recipe(&r, stage);
+    let mut opts = Options::new("ons", xenolith_recipe::FORMAT, FileCheck::Report, stage);
     opts.made = Some(store);
     opts.verify_sources = false;
-    opts.file_check = FileCheck::Report;
+    let out = r.out_path(out_root)?;
     if let Some(d) = out.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let mut memo = HashMemo::default();
-    let o = assemble(&r, &frostbite_recipe::Fbrb, &roots, &opts, &mut memo, out)?;
-    if !o.ok() {
+    let o = assemble(&r, &frostbite_recipe::Fbrb, &roots, &opts, &mut memo, out_root)?;
+    // the placeholder file digest never matches: written, every entry staged and checked is the bar here
+    if !(o.written && o.failures.is_empty() && o.missing_made.is_empty()) {
         return Err(format!(
             "{rel}: the world bundle did not assemble: {}",
             o.failures
@@ -1285,7 +1286,7 @@ pub fn rewrite_bundle(
                 .join("; ")
         ));
     }
-    Ok(())
+    Ok(out)
 }
 
 /// `DIFFERENCES.toml`: one row per (target, entry), sorted.

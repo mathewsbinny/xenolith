@@ -41,16 +41,22 @@ impl Doc {
         let head = be(data, 12)?;
         let area_len = be(data, 16)? as usize;
         let count = be(data, 20)? as usize;
-        let area = data
-            .get(24..24 + area_len)
+        let area = 24usize
+            .checked_add(area_len)
+            .and_then(|end| data.get(24..end))
             .ok_or_else(|| "the string area runs past the end".to_owned())?
             .to_vec();
+        // each string has a 4-byte offset in the file: a count past that is refused before anything is allocated
+        if count > data.len() / 4 {
+            return Err(format!("{count} strings declared in a {}-byte file", data.len()));
+        }
         let base = 24 + 4 * count;
         let mut strings = Vec::with_capacity(count);
         for i in 0..count {
             let off = be(data, 24 + 4 * i)? as usize;
-            let tail = data
-                .get(base + off..)
+            let tail = base
+                .checked_add(off)
+                .and_then(|at| data.get(at..))
                 .ok_or_else(|| format!("string {i} starts past the end"))?;
             let len = tail
                 .iter()

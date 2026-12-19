@@ -246,7 +246,8 @@ impl Fixture {
     }
 
     fn run(&self, r: &Recipe, file_check: FileCheck) -> (xenolith_recipe::Outcome, PathBuf) {
-        let out = self.dir.join("out").join("level-00.toy");
+        let root = self.dir.join("out");
+        let out = r.out_path(&root).unwrap();
         let stage = self.dir.join("stage");
         let handlers: [&dyn OpHandler; 1] = [&Upper];
         let opts = Options {
@@ -255,9 +256,11 @@ impl Fixture {
             handlers: &handlers,
             verify_sources: true,
             file_check,
+            family: "test",
+            min_version: 2,
         };
         let mut memo = HashMemo::default();
-        let o = assemble(r, &Toy, &self.roots(), &opts, &mut memo, &out).unwrap();
+        let o = assemble(r, &Toy, &self.roots(), &opts, &mut memo, &root).unwrap();
         assert!(!stage.exists(), "the stage is emptied");
         (o, out)
     }
@@ -310,7 +313,8 @@ fn another_revision_of_a_source_is_refused_by_name() {
     assert_eq!((fail.op.as_str(), fail.source.as_deref()), ("source", Some("S2")));
     assert!(fail.to_string().contains("another revision"), "{fail}");
     // without the source check, the entry's own SHA-1 still catches it, named by entry and source
-    let out2 = f.dir.join("out2.toy");
+    let rev_root = f.dir.join("out2");
+    let out2 = r.out_path(&rev_root).unwrap();
     let stage = f.dir.join("stage");
     let handlers: [&dyn OpHandler; 1] = [&Upper];
     let opts = Options {
@@ -319,8 +323,10 @@ fn another_revision_of_a_source_is_refused_by_name() {
         handlers: &handlers,
         verify_sources: false,
         file_check: FileCheck::Require,
+        family: "test",
+        min_version: 2,
     };
-    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &out2).unwrap();
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &rev_root).unwrap();
     assert!(!o.written && !out2.exists());
     assert_eq!(o.failures[0].entry, "New/renamed");
     assert_eq!(o.failures[0].op, "copy");
@@ -334,7 +340,8 @@ fn a_truncated_source_is_an_error_not_a_panic() {
     let p = f.stock.join("Package/a.toy");
     let raw = fs::read(&p).unwrap();
     fs::write(&p, &raw[..raw.len() - 5]).unwrap();
-    let out = f.dir.join("o.toy");
+    let root = f.dir.join("o");
+    let out = r.out_path(&root).unwrap();
     let stage = f.dir.join("stage");
     let handlers: [&dyn OpHandler; 1] = [&Upper];
     let opts = Options {
@@ -343,8 +350,10 @@ fn a_truncated_source_is_an_error_not_a_panic() {
         handlers: &handlers,
         verify_sources: false,
         file_check: FileCheck::Require,
+        family: "test",
+        min_version: 2,
     };
-    let e = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap_err();
+    let e = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap_err();
     assert!(e.contains("truncated"), "{e}");
     assert!(!out.exists() && !stage.exists());
     let _ = fs::remove_dir_all(&f.dir);
@@ -354,11 +363,11 @@ fn a_truncated_source_is_an_error_not_a_panic() {
 fn an_op_without_a_handler_is_refused_before_reading() {
     let f = Fixture::new("handler");
     let (r, _) = f.recipe();
-    let out = f.dir.join("o.toy");
+    let root = f.dir.join("o");
     let stage = f.dir.join("stage");
-    let mut opts = Options::for_recipe(&r, &stage);
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
     opts.made = Some(&f.made);
-    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
     assert!(!o.written);
     assert_eq!(o.failures[0].op, "upper");
     assert!(o.failures[0].what.contains("no handler"));
@@ -376,6 +385,8 @@ fn a_file_digest_mismatch_installs_nothing_under_require_and_reports_under_repor
     assert!(!PathBuf::from(format!("{}.assembling", out.display())).exists());
     let (o, out) = f.run(&r, FileCheck::Report);
     assert!(o.written && !o.file_identical);
+    // written, yet not ok: ok() requires the recipe's digest
+    assert!(!o.ok());
     assert_eq!(fs::read(out).unwrap(), want);
     let _ = fs::remove_dir_all(&f.dir);
 }
@@ -512,14 +523,15 @@ fn entries_handlers_declare_are_staged_in_the_one_pass_over_their_source() {
     ];
     let r = Recipe::parse(&r.to_text()).unwrap();
     let stage = f.dir.join("stage");
-    let out = f.dir.join("out").join("pre.toy");
+    let root = f.dir.join("out");
+    let out = r.out_path(&root).unwrap();
     for (declare, opens) in [(true, 2), (false, 3)] {
         let h = Pre { declare };
         let handlers: [&dyn OpHandler; 1] = [&h];
-        let mut opts = Options::for_recipe(&r, &stage);
+        let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
         opts.handlers = &handlers;
         let c = Counting(std::cell::Cell::new(0));
-        let o = assemble(&r, &c, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+        let o = assemble(&r, &c, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
         assert!(o.ok() && o.file_identical, "{:?}", o.failures);
         assert_eq!(fs::read(&out).unwrap(), want);
         // declared: each source opened once; not declared: S1 for the copy, then once per read
@@ -533,9 +545,9 @@ fn entries_handlers_declare_are_staged_in_the_one_pass_over_their_source() {
     .unwrap();
     let h = Pre { declare: true };
     let handlers: [&dyn OpHandler; 1] = [&h];
-    let mut opts = Options::for_recipe(&r, &stage);
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
     opts.handlers = &handlers;
-    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+    let o = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
     assert!(!o.ok());
     assert_eq!(o.failures[0].source.as_deref(), Some("S2"));
     let _ = fs::remove_dir_all(&f.dir);
@@ -570,9 +582,10 @@ fn a_whole_file_target_is_its_source_byte_for_byte() {
     }];
     let r = Recipe::parse(&r.to_text()).unwrap();
     let stage = f.dir.join("stage");
-    let out = f.dir.join("out").join("pathdata.hpd");
-    let opts = Options::for_recipe(&r, &stage);
-    let o = assemble(&r, &WholeFile, &f.roots(), &opts, &mut HashMemo::default(), &out).unwrap();
+    let root = f.dir.join("out");
+    let out = r.out_path(&root).unwrap();
+    let opts = Options::new("test", 2, FileCheck::Require, &stage);
+    let o = assemble(&r, &WholeFile, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap();
     assert!(o.ok() && o.file_identical, "{:?}", o.failures);
     assert_eq!(fs::read(&out).unwrap(), data);
     // the container's own checks: one entry, its length the file's, layout `whole`
@@ -585,5 +598,53 @@ fn a_whole_file_target_is_its_source_byte_for_byte() {
     let mut lay = r;
     lay.layout = "zipped=1".into();
     assert!(WholeFile.check(&lay).unwrap_err().contains("whole"));
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn the_caller_states_the_family_and_the_oldest_format() {
+    let f = Fixture::new("family");
+    let (r, _) = f.recipe();
+    let stage = f.dir.join("stage");
+    let root = f.dir.join("out");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    for (family, min, want) in [("ons", 2, "`test` recipe"), ("test", 3, "format 3 or newer")] {
+        let mut opts = Options::new(family, min, FileCheck::Require, &stage);
+        opts.handlers = &handlers;
+        opts.made = Some(&f.made);
+        let e = assemble(&r, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+    assert!(!root.exists() && !stage.exists());
+    let _ = fs::remove_dir_all(&f.dir);
+}
+
+#[test]
+fn a_target_that_leaves_the_out_root_is_refused_before_anything_is_read() {
+    let f = Fixture::new("escape");
+    let (r, _) = f.recipe();
+    let stage = f.dir.join("stage");
+    let root = f.dir.join("install");
+    let handlers: [&dyn OpHandler; 1] = [&Upper];
+    let mut opts = Options::new("test", 2, FileCheck::Require, &stage);
+    opts.handlers = &handlers;
+    opts.made = Some(&f.made);
+    // a recipe model built in code skips the parser's rule: assemble checks again
+    for target in [
+        "../escape.toy",
+        "a/../../escape.toy",
+        "/abs/x.toy",
+        "C:/x.toy",
+        "a//b.toy",
+        "",
+        "a/./b",
+    ] {
+        let mut bad = r.clone();
+        bad.target = target.into();
+        let e = assemble(&bad, &Toy, &f.roots(), &opts, &mut HashMemo::default(), &root).unwrap_err();
+        assert!(e.contains("target"), "{target}: {e}");
+        assert!(bad.out_path(&root).is_err(), "{target}");
+    }
+    assert!(!f.dir.join("escape.toy").exists() && !root.exists() && !stage.exists());
     let _ = fs::remove_dir_all(&f.dir);
 }

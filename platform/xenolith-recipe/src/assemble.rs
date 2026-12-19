@@ -225,9 +225,11 @@ pub enum FileCheck {
     Report,
 }
 
-/// The assembler's settings.
+/// The assembler's settings. The caller states what it installs (the recipe family, the oldest format it accepts,
+/// the file check): nothing here is chosen by the recipe file.
 pub struct Options<'a> {
-    /// A scratch folder for the staged entries (emptied before and after).
+    /// A scratch folder for the staged entries: each process stages in its own `p<pid>` folder inside it, emptied
+    /// before and after (the folder itself is removed when that leaves it empty).
     pub stage: &'a Path,
     /// The made store (`<store>/<sha1[..2]>/<sha1>`), for `made` ops.
     pub made: Option<&'a Path>,
@@ -237,22 +239,25 @@ pub struct Options<'a> {
     pub verify_sources: bool,
     /// The file check.
     pub file_check: FileCheck,
+    /// The recipe family the caller installs (`ons`, `bf1943`): a recipe of another family is refused.
+    pub family: &'a str,
+    /// The oldest format version the caller accepts: an older recipe is refused.
+    pub min_version: u32,
 }
 
 impl<'a> Options<'a> {
-    /// The defaults for `recipe`: sources verified, the file required for format 2 and reported for format 1.
+    /// The caller's settings: recipes of `family` in format `min_version` or newer, the file checked by `file_check`,
+    /// sources verified, no made store, no handlers.
     #[must_use]
-    pub fn for_recipe(recipe: &Recipe, stage: &'a Path) -> Self {
+    pub fn new(family: &'a str, min_version: u32, file_check: FileCheck, stage: &'a Path) -> Self {
         Self {
             stage,
             made: None,
             handlers: &[],
             verify_sources: true,
-            file_check: if recipe.version >= 2 {
-                FileCheck::Require
-            } else {
-                FileCheck::Report
-            },
+            file_check,
+            family,
+            min_version,
         }
     }
 }
@@ -305,10 +310,11 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// Whether every check passed and the file was written.
+    /// Whether every check passed and the file was written with the recipe's digest and length (under
+    /// [`FileCheck::Report`] a written file that differs is not ok).
     #[must_use]
     pub fn ok(&self) -> bool {
-        self.written && self.failures.is_empty() && self.missing_made.is_empty()
+        self.written && self.file_identical && self.failures.is_empty() && self.missing_made.is_empty()
     }
 
     fn fail(&mut self, entry: &str, op: &str, source: Option<&str>, what: String) {
@@ -352,9 +358,11 @@ fn clear(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }
 
-/// Assembles `recipe` into `out`. Returns `Err` only for what is not a check (an unreadable source, a write error,
-/// a recipe the container refuses); every failed check is in [`Outcome::failures`] / [`Outcome::missing_made`], and
-/// then nothing is written.
+/// Assembles `recipe` into `<out_root>/<target>` ([`Recipe::out_path`]: a target that would leave `out_root` is
+/// refused before anything is read). Returns `Err` only for what is not a check (a recipe of another family or an
+/// older format than [`Options`] accepts, a target outside the root, an unreadable source, a write error, a recipe
+/// the container refuses); every failed check is in [`Outcome::failures`] / [`Outcome::missing_made`], and then
+/// nothing is written.
 ///
 /// # Errors
 /// As above.
@@ -365,12 +373,26 @@ pub fn assemble(
     sources: &dyn Sources,
     opts: &Options<'_>,
     memo: &mut HashMemo,
-    out: &Path,
+    out_root: &Path,
 ) -> Result<Outcome, String> {
     let mut o = Outcome {
         target: recipe.target.clone(),
         ..Outcome::default()
     };
+    if recipe.family != opts.family {
+        return Err(format!(
+            "{}: a `{}` recipe, this install takes `{}` recipes",
+            recipe.target, recipe.family, opts.family
+        ));
+    }
+    if recipe.version < opts.min_version {
+        return Err(format!(
+            "{}: recipe format {}, this install takes format {} or newer",
+            recipe.target, recipe.version, opts.min_version
+        ));
+    }
+    let out = recipe.out_path(out_root)?;
+    let out = out.as_path();
     if recipe.container != container.id() {
         return Err(format!(
             "{}: a `{}` recipe given to the `{}` container",
@@ -485,20 +507,24 @@ pub fn assemble(
         return Ok(o);
     }
 
-    clear(opts.stage);
-    fs::create_dir_all(opts.stage).map_err(|e| format!("{}: {e}", opts.stage.display()))?;
+    // this process's own stage folder: two installers sharing `opts.stage` do not clear each other's files
+    let stage = opts.stage.join(format!("p{}", std::process::id()));
+    clear(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
     let result = stage_and_write(
         recipe,
         container,
         sources,
         opts,
+        &stage,
         &paths,
         &reads,
         &mut staged,
         &mut o,
         out,
     );
-    clear(opts.stage);
+    clear(&stage);
+    let _ = fs::remove_dir(opts.stage); // only when no other process stages there
     result?;
     Ok(o)
 }
@@ -514,6 +540,7 @@ fn stage_and_write(
     container: &dyn Container,
     sources: &dyn Sources,
     opts: &Options<'_>,
+    stage: &Path,
     paths: &[Option<PathBuf>],
     reads: &BTreeMap<usize, BTreeMap<String, String>>,
     staged: &mut [Option<(PathBuf, u64)>],
@@ -574,7 +601,6 @@ fn stage_and_write(
             .collect();
         let mut writers: HashMap<usize, (BufWriter<File>, sha1_smol::Sha1, u64)> = HashMap::new();
         let mut finished: Vec<(usize, String, u64)> = Vec::new();
-        let stage = opts.stage;
         {
             let writers = std::cell::RefCell::new(&mut writers);
             let mut sink = |ei: usize, d: &[u8]| -> Result<(), String> {
@@ -650,7 +676,7 @@ fn stage_and_write(
             .iter()
             .find(|h| h.kind() == kind.as_str())
             .ok_or_else(|| format!("no handler for `{kind}`"))?;
-        let p = opts.stage.join(format!("op{li}.bin"));
+        let p = stage.join(format!("op{li}.bin"));
         let file = File::create(&p).map_err(|err| format!("{}: {err}", p.display()))?;
         let mut w = HashingWriter::new(BufWriter::new(file), HashAlgo::Sha1);
         let cx = OpCx {

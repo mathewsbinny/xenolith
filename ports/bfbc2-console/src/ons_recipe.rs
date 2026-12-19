@@ -392,6 +392,69 @@ fn is_linux(lv: &str, name: &str, data: &[u8]) -> bool {
     data.windows(needle.len()).take(64 * 1024).any(|w| w == needle)
 }
 
+/// A fingerprint of a partition's values: every element that is neither a container nor text, in file order, with its
+/// kind and length. The same values under other strings or GUIDs give the same fingerprint. `None` for a partition
+/// with fewer than [`TWIN_MIN_VALUES`] such values (too few to tell a copy from a coincidence), or one that does not
+/// read.
+fn values_fingerprint(data: &[u8]) -> Option<String> {
+    use frostbite_core::dbx::{CONTAINER, TEXT};
+    let tree = frostbite_core::dbxedit::read(data).ok()?;
+    let mut hasher = sha1_smol::Sha1::new();
+    let mut count = 0usize;
+    for &root in tree.roots() {
+        for node in tree.walk(root) {
+            let kind = tree.kind(node);
+            if kind == CONTAINER || kind == TEXT {
+                continue;
+            }
+            let payload = tree.payload(node);
+            hasher.update(&[kind]);
+            hasher.update(&(payload.len() as u64).to_le_bytes());
+            hasher.update(payload);
+            count += 1;
+        }
+    }
+    (count >= TWIN_MIN_VALUES).then(|| hasher.digest().to_string())
+}
+
+/// The fewest values a partition's fingerprint counts ([`values_fingerprint`]).
+const TWIN_MIN_VALUES: usize = 16;
+
+/// The Linux-origin partitions derived so far, per level: their names (lower case) and their values' fingerprints.
+/// A later partition of the same level with one of those names, or the same values, is Linux-origin as well: the
+/// `dist` copies of the Linux world partitions (`StaticCullTree` ...) keep the stock GUIDs, so the seed test of
+/// [`is_linux`] misses them, yet they carry the same values. [`targets`] lists `levels/<lv>` before
+/// `dist/levels/<lv>`, so the `levels` copy is always seen first.
+#[derive(Default)]
+struct LinuxSeen {
+    names: BTreeSet<(String, String)>,
+    values: BTreeSet<(String, String)>,
+}
+
+impl LinuxSeen {
+    /// Whether partition `name` of level `lv` is a twin of one already seen; `fp` is filled with its fingerprint
+    /// when one was computed.
+    fn twin(&self, lv: &str, name: &str, data: &[u8], fp: &mut Option<String>) -> Option<&'static str> {
+        if self.names.contains(&(lv.to_owned(), name.to_ascii_lowercase())) {
+            return Some("name");
+        }
+        if !self.values.iter().any(|(l, _)| l == lv) {
+            return None;
+        }
+        *fp = values_fingerprint(data);
+        fp.as_ref()
+            .is_some_and(|f| self.values.contains(&(lv.to_owned(), f.clone())))
+            .then_some("values")
+    }
+
+    fn add(&mut self, lv: &str, name: &str, data: &[u8], fp: Option<String>) {
+        self.names.insert((lv.to_owned(), name.to_ascii_lowercase()));
+        if let Some(f) = fp.or_else(|| values_fingerprint(data)) {
+            self.values.insert((lv.to_owned(), f));
+        }
+    }
+}
+
 /// The base candidates of a made partition `name` of level `lv` (frozen for `onslaught-r1`, from round 01c's proof):
 /// for each name - its own; `levels/ons_mp_00N` read as `levels/mp_00N`; for a `_linux` partition, the `_win32` and
 /// `_xenon` siblings of both - the ported Xbox partition (the level's own bundles first) and the stock one (the PC
@@ -520,6 +583,8 @@ struct Made {
 
 /// One target's derivation: the recipe and its report row.
 struct Derived {
+    /// Partitions marked Linux-origin as twins of an earlier one ([`LinuxSeen`]): name and why.
+    linux_twins: Vec<Value>,
     recipe: Recipe,
     runs: Vec<Value>,
     exceptions: Vec<Value>,
@@ -544,8 +609,11 @@ pub struct ConvCx {
     version: u32,
 }
 
-#[allow(clippy::too_many_lines, reason = "the derivation's steps, in order")]
-#[allow(clippy::too_many_arguments, reason = "the derive's state, passed down")]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "the derivation's steps, in order"
+)]
 fn derive_bundle(
     ix: &mut Index,
     memo: &mut HashMemo,
@@ -555,6 +623,7 @@ fn derive_bundle(
     run_store: &Path,
     port_needs: &[Need],
     conv_cx: Option<&ConvCx>,
+    seen: &mut LinuxSeen,
 ) -> Result<Derived, String> {
     let path = path.to_path_buf();
     let (header, hashes) = entry_hashes(&path)?;
@@ -702,9 +771,18 @@ fn derive_bundle(
         cand_of.insert(*i, c);
     }
     let base_bytes = read_entries(ix, &want)?;
+    let mut linux_twins = Vec::new();
     for (i, data) in &dbx_made {
         let name = header.entries.get(*i).map_or_else(String::new, |e| e.name.clone());
-        let linux = is_linux(lv, &name, data);
+        let mut linux = is_linux(lv, &name, data);
+        let mut fp = None;
+        if !linux && let Some(why) = seen.twin(lv, &name, data, &mut fp) {
+            linux = true;
+            linux_twins.push(json!({"entry": name, "by": why}));
+        }
+        if linux {
+            seen.add(lv, &name, data, fp);
+        }
         let singles: Vec<(String, (usize, String), &[u8])> = cand_of
             .get(i)
             .map_or(&[][..], Vec::as_slice)
@@ -1008,6 +1086,7 @@ fn derive_bundle(
     r.sources = sources;
     r.bodies = bodies;
     Ok(Derived {
+        linux_twins,
         recipe: r,
         runs,
         exceptions,
@@ -1230,14 +1309,13 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 &classes,
             )?;
             for (rel, ch) in &w.changes {
-                let out = world.join("ref").join(rel);
-                crate::ons_world::rewrite_bundle(
+                let out = crate::ons_world::rewrite_bundle(
                     &a.reference,
                     rel,
                     ch,
                     &world.join("made"),
                     &world.join("stage"),
-                    &out,
+                    &world.join("ref"),
                 )?;
                 log(&format!("world {rel}: {} entries from the Xbox level", ch.len()));
                 overrides.insert(rel.clone(), out);
@@ -1265,8 +1343,11 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
     let mut base_kinds: BTreeMap<String, usize> = BTreeMap::new();
     let pinned_by_hash: HashMap<String, &xenolith_recipe::xbox::PinnedFile> =
         a.set.files.iter().map(|f| (f.sha256.hex.clone(), f)).collect();
+    let mut linux_seen = LinuxSeen::default();
+    let mut linux_twins = 0usize;
     for rel in targets(&a.reference, &levels) {
         let t = Instant::now();
+        let mut twins = Vec::new();
         let lv = levels
             .iter()
             .find(|l| rel.split('/').any(|p| p.eq_ignore_ascii_case(l)))
@@ -1283,10 +1364,12 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 &run_store,
                 &a.port_needs,
                 conv_cx.as_ref(),
+                &mut linux_seen,
             )?;
             for (k, v) in d.base_kinds {
                 *base_kinds.entry(k).or_default() += v;
             }
+            twins = d.linux_twins;
             (d.recipe, d.runs, d.exceptions)
         } else {
             let path = a.reference.join(&rel);
@@ -1329,8 +1412,10 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             "recipe_gz": gz.len(),
             "runs": runs,
             "exceptions": exceptions,
+            "linux_twins": twins,
             "derive_secs": t.elapsed().as_secs_f64(),
         });
+        linux_twins += twins.len();
         log(&format!(
             "{rel}: {} entries, ops {}, recipe {} B ({} B gz), {:.1} s",
             recipe.entries.len(),
@@ -1374,7 +1459,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
     };
     let conv_h = crate::ons_world::Conv::default();
     let handlers: [&dyn OpHandler; 3] = [&dbx_h, &run_h, &conv_h];
-    let verify_out = a.scratch.join("verify.bin");
+    let verify_root = a.scratch.join("verify");
     let mut all_ok = true;
     let mut rows = Vec::new();
     for ((_, _, mut row), r) in recipes.into_iter().zip(&read_back) {
@@ -1384,12 +1469,11 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         } else {
             &Fbrb
         };
-        let mut opts = Options::for_recipe(r, &stage);
+        let mut opts = Options::new(FAMILY, xenolith_recipe::FORMAT, FileCheck::Require, &stage);
         opts.handlers = &handlers;
-        opts.file_check = FileCheck::Require;
-        let o = assemble(r, container, &sources, &opts, &mut memo, &verify_out)?;
+        let o = assemble(r, container, &sources, &opts, &mut memo, &verify_root)?;
         let identical = o.ok() && o.file_identical;
-        let _ = fs::remove_file(&verify_out);
+        let _ = fs::remove_dir_all(&verify_root);
         all_ok &= identical;
         let v = json!({
             "identical": identical,
@@ -1495,6 +1579,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         "dbx_base_kinds": base_kinds,
         "recipe_bytes": raw_total,
         "recipe_gz": gz_total,
+        "linux_twins": linux_twins,
         "ports": ports,
         "source_keying": "every source names its content SHA-256 (xbox: the inner file; port: the ported output); a package other than the pinned one serves a source when its file hashes the same (the user's ruling of 2026-12-18; acceptance UI: 01g)",
         "alternates": alternates,

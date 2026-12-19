@@ -177,13 +177,20 @@ fn run() -> Result<(), String> {
         let r = xenolith_recipe::Recipe::parse(&r.to_text())?;
         let prep = sources.prepare(&[&r], &inputs)?;
         let stage = scratch.join("stage");
-        let out = scratch.join("assembled.fbrb");
+        let out_root = scratch.join("assembled");
+        let out = r.out_path(&out_root)?;
         let _ = std::fs::remove_file(&out);
         let t = Instant::now();
-        let o = assemble(&r, &Fbrb, &sources, &Options::for_recipe(&r, &stage), &mut memo, &out)?;
+        let opts = Options::new(
+            xenolith_port_bfbc2_console::ons_recipe::FAMILY,
+            xenolith_recipe::FORMAT,
+            xenolith_recipe::FileCheck::Require,
+            &stage,
+        );
+        let o = assemble(&r, &Fbrb, &sources, &opts, &mut memo, &out_root)?;
         let identical =
             o.ok() && o.file_identical && xenolith_recipe::hash::file_digest(&out, HashAlgo::Sha256)?.0 == *out_hash;
-        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_dir_all(&out_root);
         // a wrong pin: refused before any read, the source named
         let mut bad = r.clone();
         if let Some(s) = bad.sources.get_mut(0) {
