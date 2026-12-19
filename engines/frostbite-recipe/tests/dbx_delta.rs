@@ -905,7 +905,8 @@ fn copy_runs_are_bounded() {
     bad.extend((0..65_540).map(|_| "=0".to_owned()));
     let t = std::time::Instant::now();
     let e = dbx::apply(&[a.as_slice()], &bad).unwrap_err();
-    assert!(e.contains("budget of bytes"), "{e}");
+    // the byte budget or the memory budget (round ONS-FIX-4, R4-N1), whichever runs out first
+    assert!(e.contains("budget of bytes") || e.contains("memory budget"), "{e}");
     assert!(t.elapsed().as_secs() < 30);
     // the entry's declared size bounds the copies too: one copy fits, a second is refused
     let mut two = ok.lines.clone();
@@ -951,11 +952,22 @@ fn unmarked_bodies_are_charged_their_bytes() {
     let mut tail = good.clone();
     tail.insert(at, format!("tail {}", "ab".repeat(4096)));
     assert_eq!(dbx::byte_count(&tail), base + 1024);
+    // past the cap whatever the bases since round ONS-FIX-4 (R4-S3): 1,023 units of raw bytes alone
     assert!(
         dbx::check_cap(&tail, &|_| false)
             .unwrap_err()
-            .contains("not all proven")
+            .contains("whatever its bases")
     );
+    // 1,000 bytes of tail: under the raw-byte cap, but the count is over it and the bases are not proven
+    let mut some = good.clone();
+    some.insert(at, format!("tail {}", "ab".repeat(1000)));
+    if dbx::byte_count(&some) > dbx::MAX_BODY_VALUES {
+        assert!(
+            dbx::check_cap(&some, &|_| false)
+                .unwrap_err()
+                .contains("not all proven")
+        );
+    }
     // a long new string: 2,000 bytes are 500 instead of 1
     let mut long = good.clone();
     let tree = long.iter().position(|l| l == "tree").unwrap();
@@ -971,4 +983,73 @@ fn unmarked_bodies_are_charged_their_bytes() {
         format!("+a : !!6:{}", "00".repeat(64)),
     ];
     assert_eq!(dbx::byte_count(&raw), dbx::body_count(&raw) + 15);
+}
+
+#[test]
+fn raw_bytes_are_capped_on_proven_bases_too() {
+    // review finding R4-S3: the bytes only the byte rules see (a tail, `!!` values, long strings) are capped whatever
+    // the body's bases; the count of everything else on proven bases is left to the provenance check
+    let a = partition(&mut Rng(9));
+    let good = dbx::derive(
+        &[a.as_slice()],
+        &a,
+        &opts(&BaseRef::Source("S1".into(), "a.dbx".into())),
+    )
+    .unwrap()
+    .lines;
+    assert!(dbx::check_cap(&good, &|_| true).is_ok());
+    let at = good.iter().position(|l| l.starts_with("strings")).unwrap();
+    // 4 KiB of tail: 1,023 units past the count, refused on proven bases
+    let mut tail = good.clone();
+    tail.insert(at, format!("tail {}", "ab".repeat(4096)));
+    let e = dbx::check_cap(&tail, &|_| true).unwrap_err();
+    assert!(e.contains("whatever its bases"), "{e}");
+    // 400 bytes of tail: under the cap, kept
+    let mut small = good.clone();
+    small.insert(at, format!("tail {}", "ab".repeat(400)));
+    assert!(dbx::check_cap(&small, &|_| true).is_ok());
+    // a long new string on proven bases: refused the same way
+    let mut long = good.clone();
+    let tree = long.iter().position(|l| l == "tree").unwrap();
+    long.insert(tree, format!("s {}", "x".repeat(4000)));
+    if long.iter().any(|l| l == "strings fresh") {
+        assert!(
+            dbx::check_cap(&long, &|_| true)
+                .unwrap_err()
+                .contains("whatever its bases")
+        );
+    }
+}
+
+#[test]
+fn copies_are_charged_their_memory() {
+    // review finding R4-N1: each copied element is charged the memory it is built in (NODE_BYTES beside its bytes),
+    // so runs of small elements are refused long before their bytes reach the byte budget
+    let mut d = EditDbx::new();
+    d.intern(b"");
+    let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"G")], b"", vec![]);
+    d.roots_mut().push(p);
+    for _ in 0..1000 {
+        let e = d.new_node(b"e", CONTAINER, &[], b"", vec![]);
+        d.children_mut(p).unwrap().push(e);
+    }
+    let a = d.write().unwrap();
+    let ok = dbx::derive(
+        &[a.as_slice()],
+        &a,
+        &opts(&BaseRef::Source("S1".into(), "a.dbx".into())),
+    )
+    .unwrap();
+    assert_eq!(dbx::apply(&[a.as_slice()], &ok.lines).unwrap(), a);
+    // a few copies of the partition fit
+    let mut few = ok.lines.clone();
+    few.extend((0..2).map(|_| "=0".to_owned()));
+    assert!(dbx::apply(&[a.as_slice()], &few).is_ok());
+    // 40 copies (about 80 KB of output, under the byte budget of 4 times the base plus 1 MiB) take more memory than
+    // 4 times the base's elements plus 1 MiB
+    let mut many = ok.lines.clone();
+    many.extend((0..40).map(|_| "=0".to_owned()));
+    let e = dbx::apply(&[a.as_slice()], &many).unwrap_err();
+    assert!(e.contains("memory budget"), "{e}");
+    const { assert!(dbx::NODE_BYTES >= 64) };
 }

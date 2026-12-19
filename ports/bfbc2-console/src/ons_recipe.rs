@@ -793,10 +793,22 @@ fn linux_sources_used(r: &Recipe) -> Vec<String> {
             .filter(|e| matches!(e.op, Op::Copy { src, .. } if src == k))
             .map(|e| format!("copy {}", e.name))
             .collect();
+        // a dbx body names its sources on its `base` / `also` lines only: the rest is the partition's own data, where
+        // a value that happens to read `L1` is no reference (review finding R4-N2); a body that does not read names
+        // every source, fail closed. The other kinds hold source references only.
+        let refers = |b: &Body| {
+            if b.kind == dbx::KIND {
+                dbx::body_bases(&b.lines).map_or(true, |refs| {
+                    refs.iter().any(|x| matches!(x, BaseRef::Source(id, _) if *id == s.id))
+                })
+            } else {
+                b.lines.iter().any(|l| l.split([' ', '=', '|']).any(names))
+            }
+        };
         users.extend(
             r.bodies
                 .iter()
-                .filter(|b| b.lines.iter().any(|l| l.split([' ', '=', '|']).any(names)))
+                .filter(|b| refers(b))
                 .map(|b| format!("{} body {}", b.kind, b.id)),
         );
         if !users.is_empty() {
@@ -1224,7 +1236,7 @@ fn derive_bundle(
             let unread = linux_pool.as_ref().map_or(0, |(_, n)| *n);
             // fail closed (R3-S4): a target that does not read, or data of neither origin while some of the Linux
             // world did not read, is refused
-            match provenance::provenance(data, &idx, &pairs, &lw) {
+            match provenance::provenance(data, &name, &idx, &pairs, &lw) {
                 Ok(p) => {
                     let blind = unread > 0 && p.other > 0;
                     strict_refused = p.linux_only > dbx::MAX_BODY_VALUES || blind;
@@ -2234,7 +2246,7 @@ mod tests {
         let (t256, t257) = (with(128), with(129));
         let cands = [("stock-same", b.as_slice())];
         let tgt = provenance::Linux::Target;
-        let p = provenance::provenance(&t256, &[0], &cands, &tgt).unwrap();
+        let p = provenance::provenance(&t256, "", &[0], &cands, &tgt).unwrap();
         assert_eq!((p.written, p.linux_only, p.other), (256, 256, 0));
         // the report renders a few of them: the new field's name and its number
         assert_eq!(p.sample.len(), provenance::SAMPLE);
@@ -2244,20 +2256,20 @@ mod tests {
             "{:?}",
             p.sample
         );
-        let p = provenance::provenance(&t257, &[0], &cands, &tgt).unwrap();
+        let p = provenance::provenance(&t257, "", &[0], &cands, &tgt).unwrap();
         assert_eq!(p.linux_only, 258);
         assert!(p.linux_only > dbx::MAX_BODY_VALUES);
         // the same data in another proven candidate (the ported Xbox partition) is Xbox data, not Linux
         let cands2 = [("stock-same", b.as_slice()), ("ported-same", t257.as_slice())];
-        let p = provenance::provenance(&t257, &[0], &cands2, &tgt).unwrap();
+        let p = provenance::provenance(&t257, "", &[0], &cands2, &tgt).unwrap();
         assert_eq!((p.written, p.linux_only), (258, 0));
         assert_eq!(p.from.get("ported-same"), Some(&258));
         // Xbox mode: data the Linux world does not hold is the Xbox world's own; data it holds is Linux-only
         let pool = |d: &[u8]| provenance::Pool::of(std::iter::once(d)).unwrap();
         let (pb, pt) = (pool(&b), pool(&t257));
-        let p = provenance::provenance(&t257, &[0], &cands, &provenance::Linux::Pool(&pb)).unwrap();
+        let p = provenance::provenance(&t257, "", &[0], &cands, &provenance::Linux::Pool(&pb)).unwrap();
         assert_eq!((p.linux_only, p.other), (0, 258));
-        let p = provenance::provenance(&t257, &[0], &cands, &provenance::Linux::Pool(&pt)).unwrap();
+        let p = provenance::provenance(&t257, "", &[0], &cands, &provenance::Linux::Pool(&pt)).unwrap();
         assert_eq!((p.linux_only, p.other), (258, 0));
     }
 
@@ -2289,8 +2301,26 @@ mod tests {
             body("H1", "shdb", &["dx 9", "pool b db S1:a.res"]),
             body("A1", "apt", &["base S1:m", "steps level-00 Menu/x.res"]),
             body("C1", "conv", &["stage havok.550", "from S1", "classes S1"]),
+            // review finding R4-N2: a dbx body's data that read `L1` are no reference to the source L1
+            body(
+                "D1",
+                "dbx",
+                &[
+                    "base S1:a.dbx",
+                    "strings fresh",
+                    "s \"L1\"",
+                    "tree",
+                    "+field name=L1 : L1",
+                ],
+            ),
         ];
         assert_eq!(linux_sources_used(&r), Vec::<String>::new());
+        // but a dbx body on L1 is one
+        r.bodies.push(body(
+            "D2",
+            "dbx",
+            &["base S1:a.dbx", "also L1:b.dbx", "strings asis", "tree"],
+        ));
         r.bodies.push(body("H2", "shdb", &["dx 9", "pool b db L1:a.res"]));
         r.bodies
             .push(body("C2", "conv", &["stage havok.550", "from L1", "classes S1"]));
@@ -2303,7 +2333,11 @@ mod tests {
         let f = linux_sources_used(&r);
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(
-            f[0].contains("copy Levels/x.res") && f[0].contains("shdb body H2") && f[0].contains("conv body C2"),
+            f[0].contains("copy Levels/x.res")
+                && f[0].contains("shdb body H2")
+                && f[0].contains("conv body C2")
+                && f[0].contains("dbx body D2")
+                && !f[0].contains("D1"),
             "{f:?}"
         );
         assert!(cap_failures(&r).iter().any(|x| x.contains("source L1")));
