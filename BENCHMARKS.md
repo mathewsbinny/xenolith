@@ -268,3 +268,18 @@ level's later grid (`levels/mp_005gr/materials_win32`) beside it:
 | `--world linux` (set `onslaught-r1`) | 40/40 targets byte-identical; `run` 96 -> 95; bodies over the cap 0 |
 | Other recipes | 39 of 40 recipe files equal to round 01f's, line for line, in both modes; in the 40th (`levels/ons_mp_005/level-00`) only this entry, its body and the source / body numbering change |
 | Recipes, gzip | `xbox` 1,474,580 B (+12.5 KB); `linux` 1,772,253 B (+13.0 KB) |
+
+## The `shdb`, `apt` and `conv` ops with the Xbox world (ONS-INT-1, 2026-12-19, branch `ons-int-1`)
+Rounds ONS-PORT-01d (`shdb`, `apt`, the Mark V `conv` stages) and ONS-PORT-01f / ONS-MAT-1 (`conv havok.550`, the
+world switch, the MP_005 material grid) on one branch, with one `conv` handler for every stage:
+
+| Step | Result |
+|---|---|
+| `--world xbox` (set `onslaught-r2`) | **40/40 targets byte-identical**; `run` 43 -> **4**; `conv` 32 (`havok.550` 29, Mark V LODs and set 3), `shdb` 20, `apt` 16, `dbx` 3,770 |
+| `--world linux` (set `onslaught-r1`) | **40/40 targets byte-identical**; `run` 95 -> **55** (Linux-origin world 51, shader databases 4); `conv` 4 (Mark V), `shdb` 20, `apt` 16, `dbx` 3,777 |
+| Still `run` in both modes | the 4 shader databases ONS_MP_004 Dx9 / Dx10 / Dx11 and ONS_MP_008 Dx9 |
+| Linux-origin bodies over the per-body cap | 0 in both modes; no number list over 256 values |
+| Stability | a second derive in each mode wrote the same 40 recipe files (`.gz` bytes) and `SET.toml` |
+| Recipes, gzip | `xbox` 1,855,037 B; `linux` 2,153,225 B |
+| Time | `xbox` 1,227 s, `linux` 1,933 s (machine shared) |
+| Peak working set | 1,434-1,462 MB (a shader database's pools, donors and target together) |
