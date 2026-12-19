@@ -88,6 +88,10 @@ fn f32s_le(b: &[u8], at: usize, n: usize) -> Result<Vec<f32>, String> {
 ///
 /// # Errors
 /// No packfile, counts that differ, a field past the end, or no unique "1, k, k hashes" tail.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the wrapper layout's field names (HAVOK-WRAP-1)"
+)]
 pub fn wrapper(b: &[u8]) -> Result<Wrapper, String> {
     let o = b
         .windows(MAGIC.len())
@@ -167,7 +171,7 @@ fn leaf_shape(w: &[u32]) -> Value {
         "distinct": distinct.len(),
         "min": w.iter().min(),
         "max": w.iter().max(),
-        "sorted": w.windows(2).all(|p| p[0] <= p[1]),
+        "sorted": w.windows(2).all(|p| p.first() <= p.get(1)),
         "digest": digest(w.iter().copied()),
     })
 }
@@ -219,17 +223,28 @@ fn objects(b: &[u8]) -> Result<Objects, String> {
 pub const FLOAT_TOL: f64 = 1e-4;
 
 fn close(x: u32, y: u32) -> bool {
-    let (a, b) = (f64::from(f32::from_bits(x)), f64::from(f32::from_bits(y)));
-    if !a.is_finite() || !b.is_finite() {
+    let (fx, fy) = (f64::from(f32::from_bits(x)), f64::from(f32::from_bits(y)));
+    if !fx.is_finite() || !fy.is_finite() {
         return false;
     }
-    let d = (a - b).abs();
-    d <= FLOAT_TOL || d <= FLOAT_TOL * a.abs().max(b.abs())
+    let gap = (fx - fy).abs();
+    gap <= FLOAT_TOL || gap <= FLOAT_TOL * fx.abs().max(fy.abs())
+}
+
+/// The little-endian word at `at` (0 past the end: callers stay inside an object).
+fn word_le(d: &[u8], at: usize) -> u32 {
+    d.get(at..at + 4)
+        .and_then(|w| <[u8; 4]>::try_from(w).ok())
+        .map_or(0, u32::from_le_bytes)
 }
 
 /// The data sections word by word: pointer slots compared by the object (class, offset) they point into, other
 /// words equal, or floats within [`FLOAT_TOL`]. Only when the two object lists have the same classes in the same
 /// order and every object the same size.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the two sides, a and b, and their words x and y"
+)]
 fn data_compare(a: &[u8], b: &[u8], oa: &Objects, ob: &Objects) -> Value {
     let (da, db) = (
         a.get(oa.data.0..oa.data.1).unwrap_or_default(),
@@ -278,8 +293,8 @@ fn data_compare(a: &[u8], b: &[u8], oa: &Objects, ob: &Objects) -> Value {
                 }
                 continue;
             }
-            let x = u32::from_le_bytes([da[at], da[at + 1], da[at + 2], da[at + 3]]);
-            let y = u32::from_le_bytes([db[bt], db[bt + 1], db[bt + 2], db[bt + 3]]);
+            let x = word_le(da, at);
+            let y = word_le(db, bt);
             if x == y {
                 same += 1;
             } else if close(x, y) {
@@ -352,9 +367,9 @@ pub fn compare(made: &[u8], reference: &[u8]) -> Result<Value, String> {
     let data = data_compare(made, reference, &oa, &ob);
     let leaves_equal = wa.words == wb.words;
     let shapes_equal = oa.classes == ob.classes
-        && data["objects_same_extent"] == data["objects"]
-        && data["words_differ"].as_u64() == Some(0)
-        && data["pointers_differ"].as_u64() == Some(0);
+        && data.get("objects_same_extent") == data.get("objects")
+        && data.get("words_differ").and_then(Value::as_u64) == Some(0)
+        && data.get("pointers_differ").and_then(Value::as_u64) == Some(0);
     let tol_ok = |d: Option<(f64, usize)>| d.is_some_and(|(m, _)| m <= FLOAT_TOL);
     let equivalent = wa.words.len() == wb.words.len()
         && tol_ok(vec_d)
@@ -669,13 +684,12 @@ fn array_refs(n: &Node, name: &str) -> Vec<String> {
     kids(n)
         .iter()
         .find(|k| k.tag == "array" && attr(k, "name") == Some(name))
-        .map(|a| {
+        .map_or_default(|a| {
             kids(a)
                 .iter()
                 .map(|it| attr(it, "ref").unwrap_or(it.text.as_str()).to_owned())
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// The `Enumeration`s of a member type's `SpawnDatas`, in order.
@@ -683,13 +697,12 @@ fn spawn_enums(n: &Node) -> Vec<String> {
     kids(n)
         .iter()
         .find(|k| k.tag == "array" && attr(k, "name") == Some("SpawnDatas"))
-        .map(|a| {
+        .map_or_default(|a| {
             kids(a)
                 .iter()
                 .filter_map(|c| field(c, "Enumeration").map(str::to_owned))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// What the world swap did to a level partition (counts only).
@@ -728,6 +741,10 @@ pub struct SwapReport {
 /// # Errors
 /// A partition that cannot be read or edited, no `LevelData` in either.
 #[allow(clippy::too_many_lines, reason = "the swap's steps, in order")]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "l and c: the reference (Linux-world) and the Xbox level"
+)]
 pub fn swap_level(l: &[u8], c: &[u8], lv: &str) -> Result<(Vec<u8>, SwapReport), String> {
     let lt = tree(l, "reference level")?;
     let ct = tree(c, "Xbox level")?;
@@ -746,8 +763,7 @@ pub fn swap_level(l: &[u8], c: &[u8], lv: &str) -> Result<(Vec<u8>, SwapReport),
     let (ld_l, ld_c) = (ld(&li)?, ld(&ci)?);
     let objects = |v: &HashMap<&str, &Inst<'_>>, g: &str| -> Vec<String> {
         v.get(g)
-            .map(|i| array_refs(i.node, "Objects"))
-            .unwrap_or_default()
+            .map_or_default(|i| array_refs(i.node, "Objects"))
             .into_iter()
             .map(|r| r.to_ascii_uppercase())
             .collect()
@@ -960,14 +976,13 @@ pub fn world_check(level: &[u8], entries: &BTreeMap<String, (String, Vec<u8>)>) 
                 kids(h.node)
                     .iter()
                     .find(|k| attr(k, "name") == Some("Enums"))
-                    .map(|a| {
+                    .map_or_default(|a| {
                         a.text
                             .split('/')
                             .filter(|s| !s.is_empty())
                             .map(str::to_owned)
                             .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default(),
+                    }),
                 array_refs(h.node, "Assets").len(),
             )
         });
@@ -1181,11 +1196,11 @@ pub fn world_level(inp: &LevelInputs<'_>, classes: &Classes) -> Result<WorldLeve
             };
             let mut row = json!({"target": rel, "entry": name, "vs_reference": compare(n, r)?});
             let stock_name = low.replace(&pre, &pc_pre);
-            if let Some((_, s)) = stock.get(&stock_name) {
-                if let Some(m) = row.as_object_mut() {
-                    m.insert("vs_pc_client".into(), compare(n, s)?);
-                    m.insert("envelope_reference_vs_pc_client".into(), compare(r, s)?);
-                }
+            if let Some((_, s)) = stock.get(&stock_name)
+                && let Some(m) = row.as_object_mut()
+            {
+                m.insert("vs_pc_client".into(), compare(n, s)?);
+                m.insert("envelope_reference_vs_pc_client".into(), compare(r, s)?);
             }
             compares.push(row);
         }

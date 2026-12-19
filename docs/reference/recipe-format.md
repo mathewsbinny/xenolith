@@ -112,7 +112,7 @@ reading; it is never part of a key.
 | `copy <src>=<name>` | `<index>=<name>` | The source's entry with another name. |
 | `made <group>` | `m:<group>` | The made store, `<store>/<sha1[..2]>/<sha1>`, which producers fill. `group` names the producer family in reports. |
 | `x` | `x` | Nothing: a *deleted* marker. |
-| `<kind> <arg>` | none | An extension op, run by the `OpHandler` registered for `kind`. Reserved kinds: `dbx` (DBX delta, 01c), `shdb` (shader database composition, 01d), `apt` (movie graft, 01d), `conv` (one-entry conversion by a named stage, `conv havok.550:X1`, 01d), `run` (a producer, the escape hatch, 01e). |
+| `<kind> <arg>` | none | An extension op, run by the `OpHandler` registered for `kind`. Reserved kinds: `dbx` (DBX delta, 01c), `shdb` (shader database composition, 01d), `apt` (movie graft, 01d), `conv` (one-entry conversion by a named stage, 01d and 01f), `run` (a producer, the escape hatch, 01e). |
 
 An op kind is lower-case letters, digits, `.` and `-`. When an extension op's `arg` is the id of a body, that body
 must be of the same kind.
@@ -234,8 +234,11 @@ A value's kind is one hex digit (0 to F, the element's high nibble); a larger ki
   its prefix and a 36-character GUID), or holding control bytes or bytes that are not UTF-8 (`\xHH`).
 
 `derive` refuses to write such a body, and the handler refuses to apply one (`values_only` lists every line that
-breaks the rule). This follows the user's ruling of 2026-12-18 on Linux-origin partitions. There is no limit per body
-or per recipe yet: that waits for the user's ruling on review finding B2.
+breaks the rule). This follows the user's ruling of 2026-12-18 on Linux-origin partitions. Since the user's ruling
+on review finding B2 (round ONS-PORT-01f) a body also holds at most `MAX_BODY_VALUES` (256) values in all, counted
+over its number lists and value lines: a Linux-origin partition with more than that is no `dbx` op. Its `run` op
+stays until the round that owns it (the Xbox world route, ONS-PORT-01f; the static cull trees, ONS-CULLTREE-1)
+replaces it.
 
 **Choosing bases.** `derive` takes the bases it is given; the caller picks them. The round's proof tool
 (`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
@@ -266,6 +269,22 @@ The entry's SHA-1 pins the bytes like any op. An installer has no `run` handler 
 its assembler refuses a recipe with `run` ops before it reads any source ("no handler for op `run`"). The derive's
 own check (`ons_recipe::RunStore`) takes the bytes from a store the derive fills from the reference: it proves the
 entry's place and hash, not a producer.
+
+## The `conv` op (round ONS-PORT-01f)
+`e conv <body id>|<sha1>|<name>|...` converts one entry of a source with a named stage. The body names the stage,
+the source entry and any further input; the handler (`ons_world::Conv`) refuses a stage it does not know:
+
+```text
+@C1 conv
+stage havok.550
+from X1
+classes S9
+@end
+```
+
+`havok.550` reads the entry of the same name from `from` (an Xbox level bundle: a big-endian HavokPhysicsData) and
+writes it as the PC one (`x360_frostbite::havok_port`), with the Havok class table read from `classes`, the stock
+`BFBC2Game.exe` source. Round ONS-PORT-01d's stages join the same handler, chosen by `stage`.
 
 ## Whole-file targets (`container file`, round ONS-PORT-01e)
 A target that is one source file byte for byte (Onslaught's `ai/levels/<level>/<kind>/pathdata.hpd`, files of the
@@ -300,6 +319,16 @@ the target; index order); `dbx` (the bases above, smallest body); `run`. Every w
 file and assembled from the player-side sources, and must equal the reference byte for byte. `--alternate` compares
 another package with the pinned files: sources are keyed by content hash, so a file that hashes the same serves.
 The scratch folder holds EA bytes (the Xbox store, the port cache, the run store): delete it after use.
+
+**`--world linux|xbox`** (round ONS-PORT-01f; default `linux`). `linux` writes set `onslaught-r1`: the stage-2 world
+(each level's model-group Havok resources and partitions) stays the reference's Linux-server world, as `run` ops.
+`xbox` writes set `onslaught-r2`: the world comes from the ported Xbox level instead (`ports/bfbc2-console/src/ons_world.rs`).
+The model-group resources are `conv havok.550` ops. The `*_HavokAsset.dbx` and static cull trees are the ported Xbox
+copies. The level partition is the reference's, with its Linux world entities swapped for the Xbox ones and the
+cull slots (`Enumeration`) of its shared objects set to the Xbox values. Every level then passes the world check
+(LEVEL-MG-5/6/7, HAVOK-RUN-3). Every changed entry is a row of `DIFFERENCES.toml` (kind `world-source`) with its
+cause. The report's `world_report` holds the semantic Havok compare of each resource against the reference, with
+DICE's own Linux-vs-PC-client pair as the envelope. `xbox` stays unselected until a live check passes.
 
 **Linux-origin partitions** (`is_linux`, frozen for `onslaught-r1`): `materials_linux`; a partition whose GUID the
 restored port seeded from `opfor-linux:<name>`; every world Havok asset partition of the level. Since round

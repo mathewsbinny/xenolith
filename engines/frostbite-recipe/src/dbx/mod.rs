@@ -958,7 +958,11 @@ pub fn values_only(lines: &[String]) -> Vec<String> {
         };
         let val = toks.get(at + 1..).unwrap_or_default();
         let first = val.first().copied().unwrap_or_default();
-        values += if first.starts_with('#') { val.len().saturating_sub(1) } else { val.len() };
+        values += if first.starts_with('#') {
+            val.len().saturating_sub(1)
+        } else {
+            val.len()
+        };
         if first.starts_with("!!") {
             v.push(format!("line {no}: raw bytes ({} chars)", first.len()));
         } else if let Some(x) = first.strip_prefix('!')

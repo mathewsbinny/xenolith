@@ -853,7 +853,7 @@ fn derive_bundle(
                 "linux_origin": linux,
                 "values_only_refusal": refused,
                 "root_cause": if refused {
-                    "a Linux-origin partition carrying number lists longer than the values-only limit (MAX_VALUES=256): kept refused by the user's ruling"
+                    "a Linux-origin partition breaking the values-only rule (lists of at most MAX_VALUES=256, bodies of at most MAX_BODY_VALUES=256 values): kept refused by the user's rulings"
                 } else {
                     "no base reproduces it"
                 },
@@ -884,13 +884,12 @@ fn derive_bundle(
     };
     for p in &pending {
         match p {
-            Pending::Copy(bi, _) => note(*bi, ix, &mut first_use),
+            Pending::Copy(bi, _) | Pending::Conv(bi) => note(*bi, ix, &mut first_use),
             Pending::Dbx(_, bases) => {
                 for bi in bases {
                     note(*bi, ix, &mut first_use);
                 }
             }
-            Pending::Conv(bi) => note(*bi, ix, &mut first_use),
             _ => {}
         }
     }
