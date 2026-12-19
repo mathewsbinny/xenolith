@@ -308,9 +308,13 @@ one written run, and a whole-list match uses up the runs of the candidate's list
 earlier run already took one of them). The runs are found through one index of list positions sorted by the run that
 starts there, eight bytes per position for every run length (review finding R4-N3).
 
-Each written datum falls in one of three groups, in this order:
+Each written datum falls in one of four groups, in this order:
 - *from a candidate*: a proven PC / Xbox base candidate of the partition covers it (the ported Xbox partition, the
   stock one, a stock grid revision). That is the player's own data.
+- *port-made* (round ONS-FIX-4): a GUID or reference that is one of the port's seeds (the `u5` seeds above),
+  recomputed from the partition's name, its references' prefixes and the GUIDs that the target, the candidates and,
+  in the Xbox mode, the Linux world's partitions name. The Linux world was added in round ONS-COMPACT-1: the
+  compacted level partition no longer keeps the old GUIDs its seeds were made from.
 - *Linux-only*: no candidate covers it and the Linux world does. In the Linux mode the Linux world is the target
   itself. In the Xbox mode it is every partition of the reference bundle, under any name (R3-S4), so data moved to
   another partition still count. The Linux world is matched by presence, not as a multiset (round ONS-FIX-4, review

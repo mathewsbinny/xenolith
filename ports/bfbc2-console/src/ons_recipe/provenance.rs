@@ -337,6 +337,8 @@ pub struct Pool {
     lists: HashMap<u64, u32>,
     elems: Vec<Vec<u64>>,
     index: OnceCell<Vec<(u32, u32)>>,
+    /// The GUIDs the partitions' strings name ([`Pool::of_each`]'s only: the Linux world's, for the port's seeds).
+    guids: HashSet<String>,
 }
 
 impl Pool {
@@ -355,7 +357,10 @@ impl Pool {
         let mut bad = 0;
         for d in parts {
             match data_items(d, true) {
-                Some(items) => p.add(items),
+                Some(items) => {
+                    p.add(items);
+                    p.guids.extend(guids_in(d));
+                }
                 None => bad += 1,
             }
         }
@@ -655,6 +660,11 @@ pub fn provenance(
             for c in cands {
                 olds.extend(guids_in(c.1));
             }
+            // round ONS-COMPACT-1: the Xbox-world LevelData no longer keeps the Linux world's unused strings, among
+            // them the GUIDs its seeds were made from; the Linux world itself holds them
+            if let Linux::Pool(pool) = linux {
+                olds.extend(pool.guids.iter().cloned());
+            }
             let prefixes: HashSet<String> = guids.iter().flatten().map(|x| x.0.clone()).collect();
             let n = st.cover_port(&guids, &port_guids(name, &olds, &prefixes));
             if n > 0 {
@@ -929,5 +939,45 @@ mod tests {
         let c: Vec<(&str, &[u8])> = vec![("stock-same", b.as_slice())];
         let p = provenance(&t, "Levels/X.dbx", &[0], &c, &Linux::Target).unwrap();
         assert_eq!((p.from.get("port-made"), p.linux_only), (Some(&1), 0), "{p:?}");
+    }
+
+    #[test]
+    fn the_linux_world_names_the_seeds_old_guids() {
+        // round ONS-COMPACT-1: a target whose table no longer holds the old GUID (compacted) and no candidate holding
+        // it: the Linux world's partitions (the Xbox mode's pool) still name it, so the seeds stay port-made there
+        let old = "736CC72D-01DE-11E0-ABA9-CC78FD21FD3A";
+        let linux = build(&[], &[], |d, root| {
+            let f = d.new_node(
+                b"field",
+                TEXT,
+                &[(b"name", b"Old")],
+                format!("objects/sp/a/{old}").as_bytes(),
+                vec![],
+            );
+            d.children_mut(root).unwrap().push(f);
+        });
+        let seeded = uuid5(&format!("opfor-soldier:objects/opfor/a:{old}")).to_ascii_lowercase();
+        let mode = uuid5(&format!("opfor:gamemodes/onslaught:{old}"));
+        let compact = build(&[], &[], |d, root| {
+            for (k, v) in [format!("objects/opfor/a/{seeded}"), mode.clone()].iter().enumerate() {
+                let name = format!("R{k}");
+                let f = d.new_node(
+                    b"field",
+                    CONTAINER,
+                    &[(b"name", name.as_bytes()), (b"ref", v.as_bytes())],
+                    b"",
+                    vec![],
+                );
+                d.children_mut(root).unwrap().push(f);
+            }
+        });
+        let empty = build(&[], &[], |_, _| {});
+        let only: Vec<(&str, &[u8])> = vec![("stock-same", empty.as_slice())];
+        let got = provenance(&compact, "", &[0], &only, &Linux::Target).unwrap();
+        assert_eq!(got.from.get("port-made"), None, "{got:?}");
+        let (pool, bad) = Pool::of_each(std::iter::once(linux.as_slice()));
+        assert_eq!(bad, 0);
+        let got = provenance(&compact, "", &[0], &only, &Linux::Pool(&pool)).unwrap();
+        assert_eq!(got.from.get("port-made"), Some(&2), "{got:?}");
     }
 }
