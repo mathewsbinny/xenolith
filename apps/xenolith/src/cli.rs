@@ -214,6 +214,7 @@ fn contract() -> serde_json::Value {
             "port-onslaught",
             "port-onslaught-stages",
             "ons-recipe",
+            "ons-world",
             "onslaught-module-diff",
             "onslaught-bfo-enrich",
             "port-bf1943",
@@ -531,6 +532,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "port-onslaught-stages" => cmd_port_onslaught_stages(args.get(1..).unwrap_or_default()),
         #[cfg(all(feature = "frostbite", feature = "xma"))]
         "ons-recipe" => cmd_ons_recipe(args.get(1..).unwrap_or_default()),
+        #[cfg(feature = "frostbite")]
+        "ons-world" => cmd_ons_world(args.get(1..).unwrap_or_default()),
         #[cfg(feature = "frostbite")]
         "onslaught-module-diff" => {
             let (Some(a), Some(b), Some(o)) = (args.get(1), args.get(2), args.get(3)) else {
@@ -1967,6 +1970,29 @@ fn field(v: &serde_json::Value, k: &str) -> String {
     v.get(k).map_or_else(String::new, ToString::to_string)
 }
 
+/// `xenolith ons-world conv <BFBC2Game.exe> <console.res> <out.res>` | `compare <made.res> <reference.res>` (round
+/// ONS-PORT-01f): the stage-2 world's `conv havok.550` and its semantic compare (JSON on stdout, numbers only).
+#[cfg(feature = "frostbite")]
+fn cmd_ons_world(args: &[String]) -> Result<(), String> {
+    use xenolith_port_bfbc2_console::ons_world;
+    let read = |p: &String| fs::read(p).map_err(|e| format!("{p}: {e}"));
+    match (args.first().map(String::as_str), args.get(1), args.get(2), args.get(3)) {
+        (Some("conv"), Some(exe), Some(inp), Some(out)) => {
+            let classes = ons_world::classes_from_exe(&read(exe)?)?;
+            let pc = ons_world::conv(&read(inp)?, &classes)?;
+            fs::write(out, &pc).map_err(|e| format!("{out}: {e}"))?;
+            outln(&format!("{} -> {out} ({} bytes)", inp, pc.len()));
+            Ok(())
+        }
+        (Some("compare"), Some(a), Some(b), None) => {
+            let v = ons_world::compare(&read(a)?, &read(b)?)?;
+            outln(&serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+            Ok(())
+        }
+        _ => Err("usage: xenolith ons-world conv <BFBC2Game.exe> <console.res> <out.res> | compare <made.res> <reference.res>".into()),
+    }
+}
+
 #[cfg(all(feature = "frostbite", feature = "xma"))]
 fn cmd_ons_recipe(args: &[String]) -> Result<(), String> {
     use std::path::PathBuf;
@@ -1974,10 +2000,11 @@ fn cmd_ons_recipe(args: &[String]) -> Result<(), String> {
     use xenolith_port_bfbc2_console::xbox_port::FbrbPorter;
     use xenolith_recipe::xbox::{Input, PackageSet};
     if args.first().map(String::as_str) != Some("derive") {
-        return Err("usage: xenolith ons-recipe derive --reference <module> --bfbc2 <dir> --set <xbox set> --xbox <package|folder>... --scratch <dir> --out <dir>".into());
+        return Err("usage: xenolith ons-recipe derive --reference <module> --bfbc2 <dir> --set <xbox set> --xbox <package|folder>... --scratch <dir> --out <dir> [--world xbox|linux]".into());
     }
     let (mut reference, mut bfbc2, mut set, mut scratch, mut out, mut name) = (None, None, None, None, None, None);
     let (mut xbox, mut levels, mut alternates) = (Vec::new(), Vec::new(), Vec::new());
+    let mut world_xbox = false;
     let mut i = 1usize;
     while let Some(a) = args.get(i) {
         let v = args.get(i + 1).cloned().ok_or_else(|| format!("{a} needs a value"))?;
@@ -1991,6 +2018,13 @@ fn cmd_ons_recipe(args: &[String]) -> Result<(), String> {
             "--level" => levels.push(v),
             "--reference-name" => name = Some(v),
             "--alternate" => alternates.push(PathBuf::from(v)),
+            "--world" => {
+                world_xbox = match v.as_str() {
+                    "xbox" => true,
+                    "linux" => false,
+                    w => return Err(format!("ons-recipe derive: --world {w}: xbox or linux")),
+                }
+            }
             other => return Err(format!("ons-recipe derive: unknown flag `{other}`")),
         }
         i += 2;
@@ -2020,6 +2054,7 @@ fn cmd_ons_recipe(args: &[String]) -> Result<(), String> {
         tool_rev: format!("xenolith {GIT_REV}{}", if GIT_CLEAN { "" } else { "+dirty" }),
         reference_name,
         alternates,
+        world_xbox,
     };
     let mut log = |m: &str| outln(m);
     let report = ons_recipe::derive(&args, &mut log)?;

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use x360_frostbite_shaders::bundles;
 
 pub mod ons_recipe;
+pub mod ons_world;
 pub mod onslaught;
 #[cfg(feature = "xma")]
 pub mod xbox_port;

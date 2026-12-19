@@ -52,6 +52,9 @@ use xenolith_recipe::{
 pub const FAMILY: &str = "ons";
 /// The recipe set this derive writes.
 pub const SET_ID: &str = "onslaught-r1";
+/// The recipe set a derive with the Xbox world writes (round ONS-PORT-01f): r1's rules, the stage-2 world from the Xbox
+/// level ([`crate::ons_world`]), every changed entry a `world-source` row of `DIFFERENCES.toml`.
+pub const SET_ID_XBOX_WORLD: &str = "onslaught-r2";
 /// The four levels (`ons_mp_005gr` is excluded by the user's ruling).
 pub const LEVELS: [&str; 4] = ["ons_mp_002", "ons_mp_004", "ons_mp_005", "ons_mp_008"];
 
@@ -82,6 +85,8 @@ pub struct DeriveArgs<'a> {
     /// Other packages to compare with the pinned files (the report says which pinned inputs each holds byte for
     /// byte: a recipe source is keyed by its content hash, so such a file serves as well).
     pub alternates: Vec<PathBuf>,
+    /// The stage-2 world from the Xbox level instead of the reference's Linux server world (round ONS-PORT-01f).
+    pub world_xbox: bool,
 }
 
 /// Which pinned inputs an alternate package holds byte for byte (same path, same SHA-256).
@@ -144,6 +149,8 @@ struct Index {
     dbx: HashMap<String, Vec<(usize, String)>>,
     /// stock + port partitions by partition GUID and primary instance GUID (as stored)
     by_guid: Vec<(Vec<u8>, usize, String)>,
+    /// raw Xbox bundles' live entries: lower name -> (bundle, name as stored)
+    xbox_names: HashMap<String, Vec<(usize, String)>>,
     entries: usize,
 }
 
@@ -197,6 +204,12 @@ impl Index {
             let low = e.name.to_ascii_lowercase();
             self.by_name.entry((low.clone(), h.clone())).or_default().push(bi);
             self.by_hash.entry(h).or_default().push((bi, e.name.clone()));
+            if b.kind == Kind::Xbox {
+                self.xbox_names
+                    .entry(low.clone())
+                    .or_default()
+                    .push((bi, e.name.clone()));
+            }
             self.entries += 1;
             if partitions && low.ends_with(".dbx") {
                 self.dbx.entry(low).or_default().push((bi, e.name.clone()));
@@ -518,20 +531,32 @@ enum Pending {
     Deleted,
     Copy(usize, Option<String>),
     Dbx(Vec<String>, Vec<usize>),
+    /// `conv havok.550` of the same-name entry of a raw Xbox bundle.
+    Conv(usize),
     Run(RunKind),
 }
 
+/// What `conv` ops need: the game's Havok classes and the stock executable they come from (`BFBC2Game.exe`, its
+/// SHA-256), and the stage's version.
+pub struct ConvCx {
+    classes: x360_frostbite::havok::convert::Classes,
+    exe_sha256: Digest,
+    version: u32,
+}
+
 #[allow(clippy::too_many_lines, reason = "the derivation's steps, in order")]
+#[allow(clippy::too_many_arguments, reason = "the derive's state, passed down")]
 fn derive_bundle(
     ix: &mut Index,
     memo: &mut HashMemo,
-    reference: &Path,
+    path: &Path,
     rel: &str,
     lv: &str,
     run_store: &Path,
     port_needs: &[Need],
+    conv_cx: Option<&ConvCx>,
 ) -> Result<Derived, String> {
-    let path = reference.join(rel);
+    let path = path.to_path_buf();
     let (header, hashes) = entry_hashes(&path)?;
     let layout = if header.zipped {
         frostbite_core::fbrb::Layout::default()
@@ -584,6 +609,11 @@ fn derive_bundle(
         }
         if let Some((bi, n)) = cands.into_iter().min_by_key(|(bi, n)| rank(*bi, n.is_some())) {
             pending.push(Pending::Copy(bi, n));
+        } else if let Some(bi) = conv_cx
+            .filter(|_| e.type_name == "HavokPhysicsData")
+            .and_then(|cx| conv_match(ix, cx, &low, h))
+        {
+            pending.push(Pending::Conv(bi));
         } else {
             pending.push(Pending::Run(classify_run(&e.type_name, &e.name, false)));
             made.push(Made {
@@ -782,6 +812,7 @@ fn derive_bundle(
                     note(*bi, ix, &mut first_use);
                 }
             }
+            Pending::Conv(bi) => note(*bi, ix, &mut first_use),
             _ => {}
         }
     }
@@ -840,6 +871,25 @@ fn derive_bundle(
                 .and_then(|s| s.hash.clone());
         }
     }
+    // the `conv` ops' classes source: the stock executable, after the stock bundles
+    let uses_conv = pending.iter().any(|p| matches!(p, Pending::Conv(_)));
+    let exe_id = if let (true, Some(cx)) = (uses_conv, conv_cx) {
+        let n = sources.iter().filter(|s| s.kind == SourceKind::Stock).count() + 1;
+        let id = format!("S{n}");
+        let at = sources.iter().take_while(|s| s.kind == SourceKind::Stock).count();
+        sources.insert(
+            at,
+            Source {
+                id: id.clone(),
+                kind: SourceKind::Stock,
+                path: "BFBC2Game.exe".into(),
+                hash: Some(cx.exe_sha256.clone()),
+            },
+        );
+        Some(id)
+    } else {
+        None
+    };
     let src_index = |bi: usize| -> Result<usize, String> {
         let id = ids.get(&bi).ok_or("source id")?;
         sources
@@ -855,14 +905,24 @@ fn derive_bundle(
         layout.push_str(" gzip=zlib9");
     }
     let mut r = Recipe::new(FAMILY, rel, file, file_len, &layout);
-    r.set = Some(SET_ID.into());
+    r.set = Some(if conv_cx.is_some() { SET_ID_XBOX_WORLD } else { SET_ID }.into());
     if need_port {
         r.needs = port_needs.to_vec();
+    }
+    if let (Some(_), Some(cx)) = (&exe_id, conv_cx)
+        && !r.needs.iter().any(|n| n.stage == crate::ons_world::STAGE)
+    {
+        r.needs.push(Need {
+            stage: crate::ons_world::STAGE.into(),
+            version: cx.version,
+        });
+        r.needs.sort();
     }
     let mut bodies: Vec<Body> = Vec::new();
     let mut run_bodies: Vec<(&'static str, String)> = Vec::new();
     let mut runs = Vec::new();
     let mut nd = 0;
+    let mut conv_bodies: Vec<(usize, String)> = Vec::new();
     for ((p, e), h) in pending.into_iter().zip(&header.entries).zip(&hashes) {
         let op = match p {
             Pending::Deleted => Op::Deleted,
@@ -884,6 +944,30 @@ fn derive_bundle(
                 });
                 Op::Ext {
                     kind: dbx::KIND.into(),
+                    arg: id,
+                }
+            }
+            Pending::Conv(bi) => {
+                let id = if let Some((_, id)) = conv_bodies.iter().find(|(b, _)| *b == bi) {
+                    id.clone()
+                } else {
+                    let id = format!("C{}", conv_bodies.len() + 1);
+                    conv_bodies.push((bi, id.clone()));
+                    let from = ids.get(&bi).cloned().ok_or("conv source id")?;
+                    bodies.push(Body {
+                        id: id.clone(),
+                        kind: "conv".into(),
+                        lines: crate::ons_world::ConvBody {
+                            stage: crate::ons_world::STAGE.into(),
+                            from,
+                            classes: exe_id.clone(),
+                        }
+                        .lines(),
+                    });
+                    id
+                };
+                Op::Ext {
+                    kind: "conv".into(),
                     arg: id,
                 }
             }
@@ -929,6 +1013,22 @@ fn derive_bundle(
         exceptions,
         base_kinds,
     })
+}
+
+/// The raw Xbox bundle whose same-name entry `conv havok.550` turns into an entry of SHA-1 `sha1`, if any.
+fn conv_match(ix: &Index, cx: &ConvCx, low: &str, sha1: &str) -> Option<usize> {
+    for (bi, name) in ix.xbox_names.get(low)? {
+        let b = ix.bundles.get(*bi)?;
+        let want = name.to_ascii_lowercase();
+        let got = crate::ons_world::read_entries(&b.file, &|n| n == want).ok()?;
+        let (_, raw) = got.get(&want)?;
+        if let Ok(pc) = crate::ons_world::conv(raw, &cx.classes)
+            && sha1_smol::Sha1::from(&pc).digest().to_string() == sha1
+        {
+            return Some(*bi);
+        }
+    }
+    None
 }
 
 /// A delta body's `base` / `also` line with the placeholder source id `B<bundle>` replaced by the recipe's id.
@@ -1079,8 +1179,88 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         t.elapsed().as_secs_f64()
     ));
 
-    // 3. per target
+    // 2b. the Xbox world (round ONS-PORT-01f): the levels' two bundles with the stage-2 world from the Xbox level,
+    // written to scratch through the assembler; the derive reads them in place of the reference's
     let mut memo = HashMemo::default();
+    let set_id = if a.world_xbox { SET_ID_XBOX_WORLD } else { SET_ID };
+    let mut overrides: HashMap<String, PathBuf> = HashMap::new();
+    let mut differences: Vec<crate::ons_world::Difference> = Vec::new();
+    let mut world_report = Vec::new();
+    let conv_cx = if a.world_xbox {
+        let t = Instant::now();
+        let exe = a.bfbc2.join("BFBC2Game.exe");
+        let data = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+        let classes = crate::ons_world::classes_from_exe(&data)?;
+        drop(data);
+        let exe_sha256 = memo.digest(&exe, HashAlgo::Sha256)?;
+        let version = a
+            .port_needs
+            .iter()
+            .find(|n| n.stage == crate::ons_world::STAGE)
+            .map_or(1, |n| n.version);
+        let world = a.scratch.join("world");
+        for lv in &levels {
+            let src = format!("levels/{lv}/level-00.fbrb");
+            let pin = a
+                .set
+                .files
+                .iter()
+                .find(|f| f.path.eq_ignore_ascii_case(&src))
+                .ok_or_else(|| format!("the Xbox set pins no {src}"))?;
+            let xi = ix
+                .bundles
+                .iter()
+                .position(|b| b.kind == Kind::Xbox && b.sha256.as_ref() == Some(&pin.sha256))
+                .ok_or_else(|| format!("{src}: not indexed"))?;
+            let port = ix
+                .bundles
+                .iter()
+                .find(|b| b.kind == Kind::Port && b.of == Some(xi))
+                .map(|b| b.file.clone())
+                .ok_or_else(|| format!("{src}: no port"))?;
+            let xfile = ix.bundles.get(xi).map(|b| b.file.clone()).ok_or("bundle")?;
+            let w = crate::ons_world::world_level(
+                &crate::ons_world::LevelInputs {
+                    level: lv,
+                    reference: &a.reference,
+                    xbox: &xfile,
+                    port: &port,
+                    bfbc2: &a.bfbc2,
+                },
+                &classes,
+            )?;
+            for (rel, ch) in &w.changes {
+                let out = world.join("ref").join(rel);
+                crate::ons_world::rewrite_bundle(
+                    &a.reference,
+                    rel,
+                    ch,
+                    &world.join("made"),
+                    &world.join("stage"),
+                    &out,
+                )?;
+                log(&format!("world {rel}: {} entries from the Xbox level", ch.len()));
+                overrides.insert(rel.clone(), out);
+            }
+            differences.extend(w.differences);
+            world_report.push(w.report);
+        }
+        log(&format!(
+            "xbox world: {} differences in {} bundles, {:.1} s",
+            differences.len(),
+            overrides.len(),
+            t.elapsed().as_secs_f64()
+        ));
+        Some(ConvCx {
+            classes,
+            exe_sha256,
+            version,
+        })
+    } else {
+        None
+    };
+
+    // 3. per target
     let mut recipes: Vec<(String, Recipe, Value)> = Vec::new();
     let mut base_kinds: BTreeMap<String, usize> = BTreeMap::new();
     let pinned_by_hash: HashMap<String, &xenolith_recipe::xbox::PinnedFile> =
@@ -1093,7 +1273,17 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             .cloned()
             .unwrap_or_default();
         let (recipe, runs, exceptions) = if rel.to_ascii_lowercase().ends_with(".fbrb") {
-            let d = derive_bundle(&mut ix, &mut memo, &a.reference, &rel, &lv, &run_store, &a.port_needs)?;
+            let path = overrides.get(&rel).cloned().unwrap_or_else(|| a.reference.join(&rel));
+            let d = derive_bundle(
+                &mut ix,
+                &mut memo,
+                &path,
+                &rel,
+                &lv,
+                &run_store,
+                &a.port_needs,
+                conv_cx.as_ref(),
+            )?;
             for (k, v) in d.base_kinds {
                 *base_kinds.entry(k).or_default() += v;
             }
@@ -1106,7 +1296,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 .get(&file.hex)
                 .ok_or_else(|| format!("{rel}: no pinned Xbox file has its bytes"))?;
             let mut r = Recipe::new(FAMILY, &rel, file, len, xenolith_recipe::whole::LAYOUT);
-            r.set = Some(SET_ID.into());
+            r.set = Some(set_id.into());
             xenolith_recipe::whole::ID.clone_into(&mut r.container);
             r.sources.push(Source {
                 id: "X1".into(),
@@ -1182,7 +1372,8 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
     let run_h = RunStore {
         root: run_store.clone(),
     };
-    let handlers: [&dyn OpHandler; 2] = [&dbx_h, &run_h];
+    let conv_h = crate::ons_world::Conv::default();
+    let handlers: [&dyn OpHandler; 3] = [&dbx_h, &run_h, &conv_h];
     let verify_out = a.scratch.join("verify.bin");
     let mut all_ok = true;
     let mut rows = Vec::new();
@@ -1257,11 +1448,12 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
          # Each target's recipe is <target with / as __>.recipe.gz; its SHA-256 and length are the target's.\n",
     );
     set_toml.push_str(&format!(
-        "set = \"{SET_ID}\"\nformat = \"{FAMILY}-recipe 2\"\nxbox_set = \"{}\"\nreference = \"{}\"\nderived_with = \"{}\"\nlevels = [{}]\nexcluded = [\"ons_mp_005gr\"]\n",
+        "set = \"{set_id}\"\nformat = \"{FAMILY}-recipe 2\"\nxbox_set = \"{}\"\nreference = \"{}\"\nderived_with = \"{}\"\nlevels = [{}]\nexcluded = [\"ons_mp_005gr\"]\nworld = \"{}\"\n",
         a.set.id,
         a.reference_name,
         a.tool_rev,
-        levels.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", ")
+        levels.iter().map(|l| format!("\"{l}\"")).collect::<Vec<_>>().join(", "),
+        if a.world_xbox { "xbox" } else { "linux" }
     ));
     set_toml.push_str("\n[stages]\n");
     for n in &a.port_needs {
@@ -1278,8 +1470,18 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         ));
     }
     fs::write(a.out.join("SET.toml"), &set_toml).map_err(|e| format!("SET.toml: {e}"))?;
+    if a.world_xbox {
+        fs::write(
+            a.out.join("DIFFERENCES.toml"),
+            crate::ons_world::differences_toml(&differences, set_id, &a.reference_name),
+        )
+        .map_err(|e| format!("DIFFERENCES.toml: {e}"))?;
+    }
     let report = json!({
-        "set": SET_ID,
+        "set": set_id,
+        "world": if a.world_xbox { "xbox" } else { "linux" },
+        "differences": differences.len(),
+        "world_report": world_report,
         "reference": a.reference_name,
         "derived_with": a.tool_rev,
         "levels": levels,
