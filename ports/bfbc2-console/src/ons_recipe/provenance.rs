@@ -337,8 +337,9 @@ pub struct Pool {
     lists: HashMap<u64, u32>,
     elems: Vec<Vec<u64>>,
     index: OnceCell<Vec<(u32, u32)>>,
-    /// The GUIDs the partitions' strings name ([`Pool::of_each`]'s only: the Linux world's, for the port's seeds).
-    guids: HashSet<String>,
+    /// Per partition (lower-case name), the GUIDs its strings name ([`Pool::of_each`]'s only: the Linux world's,
+    /// for the port's seeds).
+    guids: HashMap<String, HashSet<String>>,
 }
 
 impl Pool {
@@ -352,14 +353,14 @@ impl Pool {
     }
 
     /// A pool of every partition that reads, and how many did not (the caller fails closed on those).
-    pub fn of_each<'d>(parts: impl Iterator<Item = &'d [u8]>) -> (Self, usize) {
+    pub fn of_each<'d>(parts: impl Iterator<Item = (&'d str, &'d [u8])>) -> (Self, usize) {
         let mut p = Self::default();
         let mut bad = 0;
-        for d in parts {
+        for (name, d) in parts {
             match data_items(d, true) {
                 Some(items) => {
                     p.add(items);
-                    p.guids.extend(guids_in(d));
+                    p.guids.insert(name.to_ascii_lowercase(), guids_in(d));
                 }
                 None => bad += 1,
             }
@@ -661,9 +662,12 @@ pub fn provenance(
                 olds.extend(guids_in(c.1));
             }
             // round ONS-COMPACT-1: the Xbox-world LevelData no longer keeps the Linux world's unused strings, among
-            // them the GUIDs its seeds were made from; the Linux world itself holds them
-            if let Linux::Pool(pool) = linux {
-                olds.extend(pool.guids.iter().cloned());
+            // them the GUIDs its seeds were made from; the Linux world's partition of the same name holds them
+            if let Some(g) = match linux {
+                Linux::Pool(pool) => pool.guids.get(&name.to_ascii_lowercase()),
+                Linux::Target => None,
+            } {
+                olds.extend(g.iter().cloned());
             }
             let prefixes: HashSet<String> = guids.iter().flatten().map(|x| x.0.clone()).collect();
             let n = st.cover_port(&guids, &port_guids(name, &olds, &prefixes));
@@ -975,9 +979,12 @@ mod tests {
         let only: Vec<(&str, &[u8])> = vec![("stock-same", empty.as_slice())];
         let got = provenance(&compact, "", &[0], &only, &Linux::Target).unwrap();
         assert_eq!(got.from.get("port-made"), None, "{got:?}");
-        let (pool, bad) = Pool::of_each(std::iter::once(linux.as_slice()));
+        let (pool, bad) = Pool::of_each(std::iter::once(("Levels/X.dbx", linux.as_slice())));
         assert_eq!(bad, 0);
-        let got = provenance(&compact, "", &[0], &only, &Linux::Pool(&pool)).unwrap();
+        let got = provenance(&compact, "Levels/X.dbx", &[0], &only, &Linux::Pool(&pool)).unwrap();
         assert_eq!(got.from.get("port-made"), Some(&2), "{got:?}");
+        // only the partition of the same name counts: another one's GUIDs make no seeds here
+        let got = provenance(&compact, "Levels/Y.dbx", &[0], &only, &Linux::Pool(&pool)).unwrap();
+        assert_eq!(got.from.get("port-made"), None, "{got:?}");
     }
 }

@@ -1139,7 +1139,9 @@ fn derive_bundle(
     let linux_pool: Option<(provenance::Pool, usize)> = match linux_world {
         Some(p) => {
             let parts = crate::ons_world::read_entries(p, &|n| n.ends_with(".dbx"))?;
-            Some(provenance::Pool::of_each(parts.values().map(|(_, b)| b.as_slice())))
+            Some(provenance::Pool::of_each(
+                parts.iter().map(|(n, (_, b))| (n.as_str(), b.as_slice())),
+            ))
         }
         None => None,
     };
