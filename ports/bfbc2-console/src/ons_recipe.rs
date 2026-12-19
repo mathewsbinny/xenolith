@@ -287,6 +287,14 @@ pub struct RunKind {
     pub replaced_by: &'static str,
 }
 
+/// The producer of a partition whose kept body would write more than [`dbx::MAX_BODY_VALUES`] data of the Linux world
+/// (round ONS-FIX-2, the strict cap rule): the Linux mode's level partitions.
+pub const LINUX_DATA_RUN: RunKind = RunKind {
+    producer: "onslaught.linux-world",
+    made_by: "ONS-RESTORE-1 stage 2 (linux): a partition holding more than 256 data of DICE's Linux server world",
+    replaced_by: "ONS-PORT-01f: the Xbox world route (`--world xbox`, the default)",
+};
+
 /// The producer of a made entry no `copy` or `dbx` op reproduces, by its type and name.
 #[must_use]
 pub fn classify_run(type_name: &str, name: &str, dbx_refused: bool) -> RunKind {
@@ -438,6 +446,134 @@ fn value_union<'d>(parts: impl Iterator<Item = &'d [u8]>) -> HashSet<u64> {
         }
     }
     out
+}
+
+/// The data a partition holds, one hash per datum in file order: each number of a numbers element, each other value,
+/// each text string and each attribute value (the strings it writes). Kind-tagged, so a number never matches a
+/// string. `None` for a partition that does not read.
+fn data_hashes(data: &[u8]) -> Option<Vec<u64>> {
+    let mut out = Vec::new();
+    data_walk(data, &mut |h, _| out.push(h))?;
+    Some(out)
+}
+
+/// Walks the data of [`data_hashes`]: each datum's hash, and a closure that renders it (element tag, field name and
+/// the datum) for the report.
+fn data_walk(data: &[u8], f: &mut dyn FnMut(u64, &dyn Fn() -> String)) -> Option<()> {
+    use frostbite_core::dbx::{CONTAINER, NUMBERS, TEXT};
+    use std::hash::Hasher;
+    let tree = frostbite_core::dbxedit::read(data).ok()?;
+    let h = |tag: u8, a: &[u8], b: &[u8]| {
+        let mut s = std::collections::hash_map::DefaultHasher::new();
+        s.write_u8(tag);
+        s.write_usize(a.len());
+        s.write(a);
+        s.write(b);
+        s.finish()
+    };
+    let hex = |b: &[u8]| {
+        b.iter().fold(String::new(), |mut s, x| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{x:02x}");
+            s
+        })
+    };
+    for &root in tree.roots() {
+        for node in tree.walk(root) {
+            let tag = String::from_utf8_lossy(tree.tag(node));
+            let field = String::from_utf8_lossy(tree.attr(node, b"name").unwrap_or_default());
+            for (k, v) in tree.attributes(node) {
+                f(h(0xFF, v, &[]), &|| {
+                    format!("{tag} {}={}", String::from_utf8_lossy(k), String::from_utf8_lossy(v))
+                });
+            }
+            match tree.kind(node) {
+                CONTAINER => {}
+                TEXT => {
+                    let t = tree.text(node).unwrap_or_default();
+                    f(h(TEXT, t, &[]), &|| {
+                        format!("{tag} {field}: \"{}\"", String::from_utf8_lossy(t))
+                    });
+                }
+                NUMBERS => {
+                    let raw = tree.payload(node);
+                    match frostbite_core::dbx::edit::numbers_of(raw) {
+                        Some((size, vals)) => {
+                            for v in vals {
+                                f(h(NUMBERS, &size.to_le_bytes(), v), &|| {
+                                    format!("{tag} {field}: #{}", hex(v))
+                                });
+                            }
+                        }
+                        None => f(h(NUMBERS, raw, &[]), &|| format!("{tag} {field}: #{}", hex(raw))),
+                    }
+                }
+                k => {
+                    let raw = tree.payload(node);
+                    f(h(k, raw, &[]), &|| format!("{tag} {field}: kind {k} {}", hex(raw)));
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Where the data a derived body writes comes from (round ONS-FIX-2, the coordinator's strict rule on review finding
+/// S1: anything a public recipe writes that came from the Linux file counts toward the cap, whatever its bases).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Provenance {
+    /// Data of the partition its body's bases do not hold (the body writes them).
+    written: usize,
+    /// Of those, the data a proven PC / Xbox candidate holds, by the candidate's kind (`ported`, `stock`, ...).
+    from: BTreeMap<String, usize>,
+    /// Of those, the data no proven candidate holds that the Linux-world partition holds: Linux-only.
+    linux_only: usize,
+    /// Of those, the data in neither (the Xbox world route's own: the Xbox level's world, made by stage 2's op).
+    other: usize,
+    /// The first few Linux-only data, rendered (distinct, at most [`SAMPLE`]).
+    sample: Vec<String>,
+}
+
+/// The most Linux-only data a [`Provenance`] renders.
+const SAMPLE: usize = 12;
+
+/// The [`Provenance`] of partition `data` written by a body on `bases` (indexes into `cands`), with every proven
+/// candidate `cands` (kind, bytes) and the Linux-world partition `linux` (`None`: `data` itself, the Linux mode's
+/// target). `None` when `data` does not read.
+fn provenance(data: &[u8], bases: &[usize], cands: &[(&str, &[u8])], linux: Option<&[u8]>) -> Option<Provenance> {
+    let mine = data_hashes(data)?;
+    let sets: Vec<HashSet<u64>> = cands
+        .iter()
+        .map(|(_, b)| data_hashes(b).unwrap_or_default().into_iter().collect())
+        .collect();
+    let linux: Option<HashSet<u64>> = linux.map(|l| data_hashes(l).unwrap_or_default().into_iter().collect());
+    let mut p = Provenance::default();
+    let mut lo: HashSet<u64> = HashSet::new();
+    for x in &mine {
+        if bases.iter().any(|&k| sets.get(k).is_some_and(|s| s.contains(x))) {
+            continue;
+        }
+        p.written += 1;
+        if let Some(k) = sets.iter().position(|s| s.contains(x)) {
+            let kind = cands.get(k).map_or("", |c| c.0);
+            *p.from
+                .entry(kind.split('+').next().unwrap_or(kind).to_owned())
+                .or_default() += 1;
+        } else if linux.as_ref().is_none_or(|l| l.contains(x)) {
+            p.linux_only += 1;
+            lo.insert(*x);
+        } else {
+            p.other += 1;
+        }
+    }
+    if !lo.is_empty() {
+        data_walk(data, &mut |h, show| {
+            if p.sample.len() < SAMPLE && lo.remove(&h) {
+                p.sample.push(show());
+            }
+        })?;
+    }
+    Some(p)
 }
 
 /// A fingerprint of a partition's values: every element that is neither a container nor text, in file order, with its
@@ -669,7 +805,7 @@ fn try_bases(
     linux: bool,
     data: &[u8],
     tries: Vec<(String, Vec<(usize, String)>, Vec<&[u8]>)>,
-    best: &mut Option<(String, Vec<usize>, dbx::Delta)>,
+    best: &mut Option<(String, Vec<(usize, String)>, dbx::Delta)>,
     errs: &mut Vec<String>,
 ) {
     for (kind, locs, bytes) in tries {
@@ -690,7 +826,7 @@ fn try_bases(
         }) {
             Ok(d) => {
                 if best.as_ref().is_none_or(|(_, _, b)| d.stats.bytes < b.stats.bytes) {
-                    *best = Some((kind, locs.iter().map(|l| l.0).collect(), d));
+                    *best = Some((kind, locs.clone(), d));
                 }
             }
             Err(e) => errs.push(format!("{kind}: {e}")),
@@ -708,7 +844,7 @@ fn grid_fallback<'b>(
     data: &[u8],
     s1: Option<&(String, (usize, String), &'b [u8])>,
     revs: &[(&(usize, String), &'b [u8])],
-    best: &mut Option<(String, Vec<usize>, dbx::Delta)>,
+    best: &mut Option<(String, Vec<(usize, String)>, dbx::Delta)>,
     errs: &mut Vec<String>,
 ) {
     let (true, true, Some(s1)) = (best.is_none(), linux, s1) else {
@@ -796,6 +932,32 @@ fn cap_summary(recipes: &[Recipe]) -> Value {
     })
 }
 
+/// The strict rule's numbers over the derive's [`Provenance`] rows (round ONS-FIX-2): the bodies refused for their
+/// Linux-only data, the most Linux-only data a kept body writes, and every row. A kept body over the cap is an error.
+fn strict_summary(rows: &[Value]) -> Result<Value, String> {
+    let kept = |r: &&Value| r.get("kept").and_then(Value::as_bool).unwrap_or(false);
+    let lo = |r: &Value| r.get("linux_only").and_then(Value::as_u64).unwrap_or(0);
+    let over: Vec<&Value> = rows
+        .iter()
+        .filter(kept)
+        .filter(|r| lo(r) > dbx::MAX_BODY_VALUES as u64)
+        .collect();
+    if !over.is_empty() {
+        return Err(format!(
+            "the strict check refuses {} kept bodies writing more than {} Linux-only data: {}",
+            over.len(),
+            dbx::MAX_BODY_VALUES,
+            serde_json::to_string(&over).unwrap_or_default()
+        ));
+    }
+    Ok(json!({
+        "cap": dbx::MAX_BODY_VALUES,
+        "refused": rows.iter().filter(|r| !kept(r)).count(),
+        "max_linux_only_kept": rows.iter().filter(kept).map(lo).max().unwrap_or(0),
+        "rows": rows,
+    }))
+}
+
 /// Reads entries `(bundle, name)` of the index's bundles, each bundle once.
 fn read_entries(ix: &Index, want: &BTreeSet<(usize, String)>) -> Result<HashMap<(usize, String), Vec<u8>>, String> {
     let mut by_bundle: BTreeMap<usize, Vec<&String>> = BTreeMap::new();
@@ -850,6 +1012,8 @@ struct Derived {
     ext_rows: Vec<Value>,
     /// Partitions marked Linux-origin as twins of an earlier one ([`LinuxSeen`]): name and why.
     linux_twins: Vec<Value>,
+    /// Bodies writing Linux-only data or over the cap: where their written data comes from ([`Provenance`]).
+    provenance: Vec<Value>,
     recipe: Recipe,
     runs: Vec<Value>,
     exceptions: Vec<Value>,
@@ -891,6 +1055,7 @@ fn derive_bundle(
     run_store: &Path,
     port_needs: &[Need],
     conv_cx: Option<&ConvCx>,
+    linux_world: Option<&Path>,
     seen: &mut LinuxSeen,
     log: &mut dyn FnMut(&str),
 ) -> Result<Derived, String> {
@@ -1045,6 +1210,19 @@ fn derive_bundle(
     }
     let base_bytes = read_entries(ix, &want)?;
     let mut linux_twins = Vec::new();
+    let mut provenance_rows = Vec::new();
+    // the Linux world's partitions of these names (the reference bundle, when the target is the Xbox world's
+    // rewrite of it); `None`: the target is the reference itself
+    let linux_ref: Option<BTreeMap<String, (String, Vec<u8>)>> = match linux_world {
+        Some(p) => {
+            let names: HashSet<String> = dbx_made
+                .iter()
+                .filter_map(|(i, _)| header.entries.get(*i).map(|e| e.name.to_ascii_lowercase()))
+                .collect();
+            Some(crate::ons_world::read_entries(p, &|n| names.contains(n))?)
+        }
+        None => None,
+    };
     // Linux origin, in two passes (round ONS-FIX-2): the partitions the rules of `is_linux` mark first, all of them,
     // so a twin test in this bundle sees every one whatever the entry order; then the twins
     let own_bases = |i: &usize| -> Vec<&[u8]> {
@@ -1104,7 +1282,7 @@ fn derive_bundle(
             ));
         }
         tries.push(("new".into(), vec![], vec![]));
-        let mut best: Option<(String, Vec<usize>, dbx::Delta)> = None;
+        let mut best: Option<(String, Vec<(usize, String)>, dbx::Delta)> = None;
         let mut errs = Vec::new();
         try_bases(&name, linux, data, tries, &mut best, &mut errs);
         // round ONS-MAT-1: a Linux material grid that no r1 try reproduces within the values-only rule is tried
@@ -1117,10 +1295,49 @@ fn derive_bundle(
             .filter_map(|l| base_bytes.get(l).map(|b| (l, b.as_slice())))
             .collect();
         grid_fallback(&name, linux, data, s1, &revs, &mut best, &mut errs);
+        // the strict rule (round ONS-FIX-2): the data the kept body writes that no proven candidate holds and the
+        // Linux world does count toward the cap, however its bases are proven
+        let mut strict_refused = false;
+        if let Some((_, locs, _)) = &best {
+            let cands: Vec<(&str, &(usize, String), &[u8])> = singles
+                .iter()
+                .map(|(k, l, b)| (k.as_str(), l, *b))
+                .chain(revs.iter().map(|(l, b)| ("stock-revision", *l, *b)))
+                .collect();
+            let idx: Vec<usize> = locs
+                .iter()
+                .filter_map(|l| cands.iter().position(|c| c.1 == l))
+                .collect();
+            let pairs: Vec<(&str, &[u8])> = cands.iter().map(|c| (c.0, c.2)).collect();
+            let lw = linux_ref
+                .as_ref()
+                .map(|m| m.get(&name.to_ascii_lowercase()).map_or(&[][..], |(_, b)| b.as_slice()));
+            if let Some(p) = provenance(data, &idx, &pairs, lw) {
+                strict_refused = p.linux_only > dbx::MAX_BODY_VALUES;
+                if p.linux_only > 0 || p.written > dbx::MAX_BODY_VALUES {
+                    provenance_rows.push(json!({
+                        "entry": name,
+                        "written": p.written,
+                        "from_candidates": p.from,
+                        "linux_only": p.linux_only,
+                        "other": p.other,
+                        "sample": p.sample,
+                        "kept": !strict_refused,
+                    }));
+                }
+            }
+        }
+        if strict_refused {
+            errs.push(format!(
+                "the body writes more than {} data of the Linux world that no PC or Xbox candidate holds (the strict cap rule)",
+                dbx::MAX_BODY_VALUES
+            ));
+            best = None;
+        }
         let slot = pending.get_mut(*i).ok_or("entry index")?;
         if let Some((kind, bases, d)) = best {
             *base_kinds.entry(kind).or_default() += 1;
-            *slot = Pending::Dbx(d.lines, bases);
+            *slot = Pending::Dbx(d.lines, bases.iter().map(|l| l.0).collect());
         } else {
             let e = header.entries.get(*i).ok_or("entry index")?;
             // refused by the values-only rule when the same partition derives without it
@@ -1133,18 +1350,25 @@ fn derive_bundle(
                     linux: false,
                 },
             );
-            let refused = linux && plain.is_ok();
+            let refused = linux && plain.is_ok() && !strict_refused;
             // round ONS-FIX-2 (S2): a partition of no marked origin whose only body is over the cap without a
             // proven base
-            let cap_refused = !linux && errs.iter().any(|x| x.contains("not all proven"));
-            let rk = classify_run(&e.type_name, &name, refused);
+            let cap_refused = !linux && !strict_refused && errs.iter().any(|x| x.contains("not all proven"));
+            let rk = if strict_refused {
+                LINUX_DATA_RUN
+            } else {
+                classify_run(&e.type_name, &name, refused)
+            };
             exceptions.push(json!({
                 "entry": name,
                 "bytes": data.len(),
                 "linux_origin": linux,
                 "values_only_refusal": refused,
                 "cap_refusal": cap_refused,
-                "root_cause": if refused {
+                "linux_data_refusal": strict_refused,
+                "root_cause": if strict_refused {
+                    "a body writing more than MAX_BODY_VALUES=256 data of the Linux world (data in no proven PC or Xbox candidate), whatever its bases: the strict cap rule"
+                } else if refused {
                     "a Linux-origin partition breaking the values-only rule (lists of at most MAX_VALUES=256, bodies of at most MAX_BODY_VALUES=256 values, new strings and written heads counted): kept refused by the user's rulings"
                 } else if cap_refused {
                     "a body over MAX_BODY_VALUES=256 whose bases are not proven PC or Xbox data (the S2 cap check)"
@@ -1481,6 +1705,7 @@ fn derive_bundle(
     r.sources = sources;
     r.bodies = bodies;
     Ok(Derived {
+        provenance: provenance_rows,
         ext_rows,
         linux_twins,
         recipe: r,
@@ -1753,9 +1978,11 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         a.set.files.iter().map(|f| (f.sha256.hex.clone(), f)).collect();
     let mut linux_seen = LinuxSeen::default();
     let mut linux_twins = 0usize;
+    let mut strict_rows: Vec<Value> = Vec::new();
     for rel in targets(&a.reference, &levels) {
         let t = Instant::now();
         let mut twins = Vec::new();
+        let mut prov = Vec::new();
         let mut ext_rows = Vec::new();
         let lv = levels
             .iter()
@@ -1773,6 +2000,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 &run_store,
                 &a.port_needs,
                 conv_cx.as_ref(),
+                overrides.contains_key(&rel).then(|| a.reference.join(&rel)).as_deref(),
                 &mut linux_seen,
                 log,
             )?;
@@ -1780,6 +2008,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
                 *base_kinds.entry(k).or_default() += v;
             }
             twins = d.linux_twins;
+            prov = d.provenance;
             ext_rows = d.ext_rows;
             (d.recipe, d.runs, d.exceptions)
         } else {
@@ -1824,10 +2053,18 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
             "runs": runs,
             "exceptions": exceptions,
             "linux_twins": twins,
+            "provenance": prov,
             "ext": ext_rows,
             "derive_secs": t.elapsed().as_secs_f64(),
         });
         linux_twins += twins.len();
+        for p in &prov {
+            let mut p = p.clone();
+            if let Some(o) = p.as_object_mut() {
+                o.insert("target".into(), json!(rel));
+            }
+            strict_rows.push(p);
+        }
         log(&format!(
             "{rel}: {} entries, ops {}, recipe {} B ({} B gz), {:.1} s",
             recipe.entries.len(),
@@ -1871,6 +2108,9 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         ));
     }
     let cap_report = cap_summary(&read_back);
+    // the strict rule (round ONS-FIX-2): no kept body writes more than the cap of Linux-only data
+    let strict_report = strict_summary(&strict_rows)?;
+    log(&format!("strict check: {strict_report}"));
     log(&format!("cap check: {cap_report}"));
     let refs: Vec<&Recipe> = read_back.iter().collect();
     let prep = sources.prepare(&refs, a.inputs)?;
@@ -2006,6 +2246,7 @@ pub fn derive(a: &DeriveArgs<'_>, log: &mut dyn FnMut(&str)) -> Result<Value, St
         "recipe_gz": gz_total,
         "linux_twins": linux_twins,
         "cap_check": cap_report,
+        "strict_check": strict_report,
         "ports": ports,
         "source_keying": "every source names its content SHA-256 (xbox: the inner file; port: the ported output); a package other than the pinned one serves a source when its file hashes the same (the user's ruling of 2026-12-18; acceptance UI: 01g)",
         "alternates": alternates,
@@ -2057,6 +2298,56 @@ mod tests {
             d.children_mut(i).unwrap().push(f);
         }
         d.write().unwrap()
+    }
+
+    #[test]
+    fn linux_only_data_counts_whatever_the_bases() {
+        // the strict rule: a body on a proven base writing data no PC / Xbox candidate holds; each new field writes
+        // a value and a string (its name), so 128 new fields are 256 data
+        let base: Vec<u32> = (0..40).collect();
+        let b = part("G", &base);
+        let with = |n: u32| {
+            let mut v = base.clone();
+            v.extend(1000..1000 + n);
+            part("G", &v)
+        };
+        let (t256, t257) = (with(128), with(129));
+        let cands = [("stock-same", b.as_slice())];
+        let p = provenance(&t256, &[0], &cands, None).unwrap();
+        assert_eq!((p.written, p.linux_only, p.other), (256, 256, 0));
+        // the report renders a few of them: the new field's name and its number
+        assert_eq!(p.sample.len(), SAMPLE);
+        assert!(p.sample.contains(&"field name=F40".to_owned()), "{:?}", p.sample);
+        assert!(p.sample.contains(&"field F40: #000003e8".to_owned()), "{:?}", p.sample);
+        let p = provenance(&t257, &[0], &cands, None).unwrap();
+        assert_eq!(p.linux_only, 258);
+        assert!(p.linux_only > dbx::MAX_BODY_VALUES);
+        // the same data in another proven candidate (the ported Xbox partition) is Xbox data, not Linux
+        let cands2 = [("stock-same", b.as_slice()), ("ported-same", t257.as_slice())];
+        let p = provenance(&t257, &[0], &cands2, None).unwrap();
+        assert_eq!((p.written, p.linux_only), (258, 0));
+        assert_eq!(p.from.get("ported-same"), Some(&258));
+        // Xbox mode: data the Linux world does not hold is the Xbox world's own; data it holds is Linux-only
+        let p = provenance(&t257, &[0], &cands, Some(&b)).unwrap();
+        assert_eq!((p.linux_only, p.other), (0, 258));
+        let p = provenance(&t257, &[0], &cands, Some(&t257)).unwrap();
+        assert_eq!((p.linux_only, p.other), (258, 0));
+        // a partition the Linux world lacks (empty) holds no Linux data
+        let p = provenance(&t257, &[0], &cands, Some(&[])).unwrap();
+        assert_eq!(p.linux_only, 0);
+    }
+
+    #[test]
+    fn the_strict_check_refuses_a_kept_body_over_the_cap() {
+        let row = |n: usize, kept: bool| json!({"entry": "Levels/ONS_MP_002.dbx", "linux_only": n, "kept": kept});
+        let s = strict_summary(&[row(256, true), row(40_000, false)]).unwrap();
+        assert_eq!(s["max_linux_only_kept"], 256);
+        assert_eq!(s["refused"], 1);
+        assert!(
+            strict_summary(&[row(257, true)])
+                .unwrap_err()
+                .contains("strict check refuses 1")
+        );
     }
 
     #[test]

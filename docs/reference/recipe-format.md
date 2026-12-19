@@ -258,6 +258,22 @@ a `base` / `also` source that is a stock PC bundle, an Xbox file or a ported Xbo
 `base new` and staged bases prove nothing. A body that fails is not kept (the partition stays `run`), and the derive
 refuses to write its output when the recheck of the written recipes finds one.
 
+**Linux data counts whatever the bases** (the strict rule; round ONS-FIX-2, after review REVIEW-ONS2). Proven bases
+do not exempt what a body writes that came from the Linux file. For each body it keeps, the Onslaught derive
+(`ons_recipe::provenance`) sorts the data its partition holds and its bases do not. A datum is each number of a
+number list, each other value, each text string or each attribute value. Each such datum falls in one of three
+groups:
+- *from a candidate*: a proven PC / Xbox base candidate of the partition holds it (the ported Xbox partition, the
+  stock one, a stock grid revision). That is the player's own data.
+- *Linux-only*: no candidate holds it and the Linux world does. That is the target itself in the Linux mode, and
+  the reference's partition of that name in the Xbox mode.
+- *other*: in neither. That is the Xbox world route's own data.
+
+A body with more than `MAX_BODY_VALUES` (256) Linux-only data is not kept: the partition becomes a `run` op of
+`onslaught.linux-world`. The derive refuses its output if a kept body passes the cap (`strict_summary`). The report's
+`strict_check` lists every body with Linux-only data or more than 256 written data: where the data comes from,
+whether it was kept, and the largest Linux-only count among kept bodies.
+
 **Choosing bases.** `derive` takes the bases it is given; the caller picks them. The round's proof tool
 (`examples/dbx_proof.rs`) tries, in order: the partition of the same name in the ported Xbox bundles, then in the
 stock PC bundles; the same with `levels/ons_mp_00N` read as `levels/mp_00N`; the `_win32` / `_xenon` sibling of a
