@@ -1023,8 +1023,12 @@ fn bases_proven(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<b
 
 /// The cap check of a derived body (round ONS-FIX-2, review finding S2: Linux origin is not left to the marking
 /// alone). A body marked `origin linux` must be values only ([`values_only`]); any other body that takes more than
-/// [`MAX_BODY_VALUES`] from its partition ([`body_count`]) must have every base proven to be PC or Xbox data
-/// (`proven`), else it is refused. The derive runs it on every body it keeps and again over the written recipes.
+/// [`MAX_BODY_VALUES`] from its partition ([`byte_count`]) must have every base proven to be PC or Xbox data
+/// (`proven`), else it is refused. Whatever its bases (round ONS-FIX-4, review finding R4-S3), a body is refused when
+/// the bytes only the byte rules see (a tail, `!!` values and long new strings, per four bytes past the one each the
+/// count already charges) alone are over [`MAX_BODY_VALUES`]: those are blobs in all but name, and the data count of
+/// the derive's provenance check is the backstop for the rest. The derive runs it on every body it keeps and again
+/// over the written recipes.
 ///
 /// # Errors
 /// The body breaks one of those rules (said how), or its `base` / `also` lines do not read.
@@ -1038,6 +1042,13 @@ pub fn check_cap(lines: &[String], proven: &dyn Fn(&BaseRef) -> bool) -> Result<
         };
     }
     let n = byte_count(lines);
+    let raw = n.saturating_sub(body_count(lines));
+    if raw > MAX_BODY_VALUES {
+        return Err(format!(
+            "the body writes {raw} units of four raw bytes (a tail, `!!` values, long new strings) past its count, \
+             more than {MAX_BODY_VALUES}, whatever its bases"
+        ));
+    }
     if n > MAX_BODY_VALUES && !bases_proven(lines, proven)? {
         return Err(format!(
             "the body takes {n} values from its partition (more than {MAX_BODY_VALUES}) and its bases are not all \
@@ -1150,6 +1161,14 @@ pub const COPY_SLACK: usize = 1 << 20;
 /// The most bytes a partition may take when its entry declares no size (review finding R3-S1).
 pub const MAX_DBX_BYTES: usize = 256 << 20;
 
+/// The most memory a body's copied elements may take while the partition is built (round ONS-FIX-4, review finding
+/// R4-N1): an element in memory costs [`NODE_BYTES`] beside its bytes, so a byte budget alone lets runs of empty
+/// elements take about forty times their bytes before the output's size is checked.
+pub const MAX_COPY_MEMORY: usize = 256 << 20;
+
+/// What one element costs in memory beside its payload and attributes: the size of the built element.
+pub const NODE_BYTES: usize = size_of::<ONode>();
+
 /// An element and its subtree as bytes the output holds: each element's payload, plus two bytes for its head and
 /// each attribute (never 0, so an empty element still costs).
 fn subtree_bytes(d: &Doc, n: NodeId) -> usize {
@@ -1161,6 +1180,29 @@ fn subtree_bytes(d: &Doc, n: NodeId) -> usize {
     kids(t, n)
         .iter()
         .fold(own, |a, &c| a.saturating_add(subtree_bytes(d, c)))
+}
+
+/// An element and its subtree as memory the build takes: [`NODE_BYTES`] per element, its payload, and eight bytes per
+/// attribute.
+fn subtree_memory(d: &Doc, n: NodeId) -> usize {
+    let t = &d.tree;
+    let own = NODE_BYTES
+        .saturating_add(t.payload(n).len())
+        .saturating_add(8usize.saturating_mul(t.attr_ids(n).len()));
+    kids(t, n)
+        .iter()
+        .fold(own, |a, &c| a.saturating_add(subtree_memory(d, c)))
+}
+
+/// A memory budget for copies: [`MAX_COPY_FACTOR`] times the bases' elements in memory, plus [`COPY_SLACK`], and never
+/// more than [`MAX_COPY_MEMORY`].
+fn memory_budget(bs: &[&Doc]) -> usize {
+    bs.iter()
+        .flat_map(|b| b.tree.roots().iter().map(move |&r| subtree_memory(b, r)))
+        .fold(0usize, usize::saturating_add)
+        .saturating_mul(MAX_COPY_FACTOR)
+        .saturating_add(COPY_SLACK)
+        .min(MAX_COPY_MEMORY)
 }
 
 /// A copy budget in bytes: [`MAX_COPY_FACTOR`] times the bases' `sizes`, plus [`COPY_SLACK`], and never more than
@@ -1180,6 +1222,8 @@ struct Builder<'a> {
     count: u32,
     /// Bytes `=` runs may still copy (subtrees counted, [`subtree_bytes`]).
     budget: std::cell::Cell<usize>,
+    /// Memory `=` runs may still take (subtrees counted, [`subtree_memory`]).
+    memory: std::cell::Cell<usize>,
 }
 
 impl Builder<'_> {
@@ -1191,7 +1235,14 @@ impl Builder<'_> {
                  at most the entry's size)"
             )
         })?;
+        let mem = self.memory.get().checked_sub(subtree_memory(d, n)).ok_or_else(|| {
+            format!(
+                "the body copies more elements than its memory budget ({MAX_COPY_FACTOR} times its bases' elements \
+                 and {COPY_SLACK} bytes, at most {MAX_COPY_MEMORY}; {NODE_BYTES} bytes per element)"
+            )
+        })?;
         self.budget.set(left);
+        self.memory.set(mem);
         Ok(())
     }
 
@@ -1497,6 +1548,7 @@ pub fn apply_limited(bases: &[&[u8]], lines: &[String], limit: Option<u64>) -> R
         first,
         count: strings.len() as u32,
         budget: std::cell::Cell::new(budget),
+        memory: std::cell::Cell::new(memory_budget(&bs)),
     };
     let ctx: Vec<Vec<NodeId>> = bs.iter().map(|b| b.tree.roots().to_vec()).collect();
     let mut at = 0;

@@ -54,6 +54,10 @@
       "version": 1,
       "no_fixture": "needs a console MeshData with its shader-database vertex layout; retail determinism run only"
     },
+    "onslaught.world": {
+      "version": 1,
+      "no_fixture": "needs a reference level partition and a ported Xbox one; synthetic proof in ons_world's tests (the_world_swap_takes_the_xbox_world_and_keeps_the_rest), retail determinism by the derive's second run"
+    },
     "port.inline": {
       "version": 1,
       "fixtures": {

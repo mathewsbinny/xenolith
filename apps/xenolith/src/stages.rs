@@ -271,6 +271,14 @@ pub const STAGES: &[Stage] = &[
             "engines/frostbite-core/src/bigf.rs",
         ]],
     ),
+    // the Onslaught Xbox world route's level partition: the world swap, then the string table compacted (ons-recipe
+    // derive --world xbox; ONS-PORT-01f, ONS-COMPACT-1). The rest of the Onslaught port joins in round ISK-5.
+    stage(
+        "onslaught.world",
+        1,
+        Frostbite,
+        &[&["ports/bfbc2-console/src/ons_world.rs"], DBX],
+    ),
     // port-fbrb's dispatch and option wiring, and the small kinds it converts inline: AimAnimation, WeatherSystem,
     // IrradianceVolume, OccluderMesh (ISK-1b)
     stage(
@@ -330,6 +338,10 @@ pub const UNSTAGED: &[(&str, &str)] = &[
     ),
     ("ports/bfbc1/src/**", "facade crate the app does not link"),
     ("ports/bfbc2-console/src/**", "Onslaught (ISK-5)"),
+    (
+        "!ports/bfbc2-console/src/ons_world.rs",
+        "onslaught.world's (a leading `!` takes a file back out)",
+    ),
     ("ports/bf1943/src/**", "BF1943 (ISK-5)"),
     (
         "!ports/bf1943/src/leveldesc.rs",

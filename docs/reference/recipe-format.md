@@ -232,7 +232,11 @@ A value's kind is one hex digit (0 to F, the element's high nibble); a larger ki
   a base element (the derive copies one twice when the target holds it twice), but one large element named many times
   is refused before it is copied (rounds ONS-FIX-2 and ONS-FIX-3, review findings S4 and R3-S1). The partition
   written is refused past the same limit. A run whose end is before its start, of elements or of strings, is refused,
-  not read as empty (R3-N3).
+  not read as empty (R3-N3);
+- element copies are also charged the memory they are built in (round ONS-FIX-4, review finding R4-N1):
+  `NODE_BYTES` (the built element's size) plus the payload and eight bytes per attribute, at most `MAX_COPY_FACTOR`
+  times the bases' elements counted the same way plus `COPY_SLACK`, and never more than `MAX_COPY_MEMORY` (256 MiB).
+  So runs of empty elements cannot build about forty times their bytes in memory before the output's size is checked.
 
 **Values only.** A body marked `origin linux` may hold numbers, strings and references, but not:
 - `!!` raw bytes, or a `!` value that is not two bytes (a hex blob);
@@ -258,6 +262,10 @@ For a body not marked `origin linux` the cap check counts bytes too (`byte_count
 R3-S3). Each item the values-only rule would refuse in a marked body is charged per four bytes, not as one: a `tail`
 other than the closing zero, a `!!` raw value, and a new string longer than `MAX_STRING_BYTES`.
 
+Since round ONS-FIX-4 (review finding R4-S3) those bytes are capped on proven bases too: a body whose bytes only the
+byte rules see (`byte_count` less `body_count`) are more than `MAX_BODY_VALUES` is refused whatever its bases. On
+proven bases the rest of the count is left to the strict rule below, which weighs data by their bytes the same way.
+
 **The cap check** (`check_cap`; review finding S2, round ONS-FIX-2). Linux origin is not left to the body's own
 marking. The derive checks every body it keeps, and again every `dbx` body of the written recipes, whatever its
 marking (`ons_recipe::cap_failures`). A body marked `origin linux` must pass the values-only rule. Any other body that
@@ -267,18 +275,26 @@ a `base` / `also` source that is a stock PC bundle, an Xbox file or a ported Xbo
 refuses to write its output when the recheck of the written recipes finds one.
 
 The recheck also refuses any DICE Linux server file (a `linux` source) that a public recipe's ops use: a `copy` of
-one, or a body of any kind (`dbx`, `shdb`, `apt`, `conv`) naming it (round ONS-FIX-3, review finding R3-N1).
+one, or a body of any kind (`dbx`, `shdb`, `apt`, `conv`) naming it (round ONS-FIX-3, review finding R3-N1). A `dbx`
+body names a source on its `base` / `also` lines only; the rest is partition data, where a value that reads `L1` is no
+reference (round ONS-FIX-4, review finding R4-N2). The other kinds hold source references only, and are scanned whole.
 
 The cap check trusts the `origin linux` marking to choose the values-only rule, and it does not measure where the data
 of an unmarked body came from. A body over the cap on proven bases passes it, even though it may hold Linux data.
 So `over_cap_with_proven_bases` in the report does not prove that those bodies hold no Linux data. The backstop for
-Linux data in a body nothing marked is the strict rule below (review finding R3-N4). It measures data, not bytes:
-the byte rules are the values-only rule's and `byte_count`'s.
+Linux data in a body nothing marked is the strict rule below (review finding R3-N4), which weighs data by their bytes
+since round ONS-FIX-4.
 
 **Linux data counts whatever the bases** (the strict rule; round ONS-FIX-2, after review REVIEW-ONS2). Proven bases
 do not exempt what a body writes that came from the Linux file. For each body it keeps, the Onslaught derive
 (`ons_recipe::provenance`) sorts the data its partition holds and its bases do not. A datum is each number of a
-number list, each other value, each text string or each attribute value.
+number list, each other value, each text string, each attribute value, the bytes after the tree other than the
+closing zero, and each string of the table that no element uses.
+
+Data are weighed by their bytes (round ONS-FIX-4, review finding R4-S3), as the byte rules weigh a body: a text,
+attribute value or unused string longer than `MAX_STRING_BYTES` counts once per four bytes, as do the bytes after the
+tree, a value stored as raw bytes (neither a number list nor two bytes) and a number list's element wider than eight
+bytes. Everything else counts one. A candidate's unused strings are matched against every string of its table.
 
 Since round ONS-FIX-3 (the user's ruling on review finding R3-S2) data are matched as a multiset, not by identity.
 Each occurrence in a pool covers at most one occurrence in the target, so a value the target repeats more often than
@@ -287,12 +303,23 @@ the same list. Otherwise its elements are covered one by one: an element is cove
 around it (the whole list when it is shorter, at least two) occurs in the same order in a list of the pool. A
 one-element list is covered only by a whole list. So known values in a Linux arrangement count as written.
 
-Each written datum falls in one of three groups, in this order:
+Runs are used up too (round ONS-FIX-4, review finding R4-S1): each occurrence of a run in a candidate covers at most
+one written run, and a whole-list match uses up the runs of the candidate's list it takes (it is refused when an
+earlier run already took one of them). The runs are found through one index of list positions sorted by the run that
+starts there, eight bytes per position for every run length (review finding R4-N3).
+
+Each written datum falls in one of four groups, in this order:
 - *from a candidate*: a proven PC / Xbox base candidate of the partition covers it (the ported Xbox partition, the
   stock one, a stock grid revision). That is the player's own data.
+- *port-made* (round ONS-FIX-4): a GUID or reference that is one of the port's seeds (the `u5` seeds above),
+  recomputed from the partition's name, its references' prefixes and the GUIDs that the target, the candidates and,
+  in the Xbox mode, the Linux world's partition of the same name name. That last source was added in round
+  ONS-COMPACT-1: the compacted level partition no longer keeps the old GUIDs its seeds were made from, and the
+  reference's partition it was swapped from still does.
 - *Linux-only*: no candidate covers it and the Linux world does. In the Linux mode the Linux world is the target
   itself. In the Xbox mode it is every partition of the reference bundle, under any name (R3-S4), so data moved to
-  another partition still count.
+  another partition still count. The Linux world is matched by presence, not as a multiset (round ONS-FIX-4, review
+  finding R4-S2): every written occurrence of a datum the Linux world holds is Linux-only, however often it repeats.
 - *other*: in neither. That is the Xbox world route's own data.
 
 The check fails closed (R3-S4). A body is refused when its target does not read as a binary partition with a root.
@@ -511,7 +538,13 @@ The scratch folder holds EA bytes (the Xbox store, the port cache, the run store
 `xbox` writes set `onslaught-r2`: the world comes from the ported Xbox level instead (`ports/bfbc2-console/src/ons_world.rs`).
 The model-group resources are `conv havok.550` ops. The `*_HavokAsset.dbx` and static cull trees are the ported Xbox
 copies. The level partition is the reference's, with its Linux world entities swapped for the Xbox ones and the
-cull slots (`Enumeration`) of its shared objects set to the Xbox values. Every level then passes the world check
+cull slots (`Enumeration`) of its shared objects set to the Xbox values. Since round ONS-COMPACT-1 (stage
+`onslaught.world` 1) its string table is then compacted: the strings no element uses (the dropped Linux world's GUIDs,
+and those the reference already left unused) are dropped and the indexes renumbered (`EditDbx::compact_strings`).
+DICE's own partitions hold no unused string (the suite's DBX spec, DBX-STR-3), and the game reads strings only
+through the partition's own indexes, so nothing else changes; `ons_world::compaction_proof` checks that the tree,
+values and references are the same. The partition then carries no dead Linux strings, and its body stays a `dbx` op
+under the strict rule. Every level then passes the world check
 (LEVEL-MG-5/6/7, HAVOK-RUN-3). Every changed entry is a row of `DIFFERENCES.toml` (kind `world-source`) with its
 cause. The report's `world_report` holds the semantic Havok compare of each resource against the reference, with
 DICE's own Linux-vs-PC-client pair as the envelope. `xbox` stays unselected until a live check passes.

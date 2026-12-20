@@ -441,6 +441,74 @@ impl EditDbx {
         }
     }
 
+    /// The string table without the strings no element under the roots uses (round ONS-COMPACT-1): string 0 (the
+    /// empty string, DBX-STR-2) and every string a tag, an attribute name or value or a text value of a reachable
+    /// element names are kept, in their table order; each reachable element's indexes are renumbered, and a text
+    /// value's payload is written as its new index's shortest varint. Elements no root reaches keep their old indexes
+    /// (they are never written). The table is then written anew. Returns how many strings were dropped.
+    ///
+    /// # Errors
+    /// A reachable element names an index past the table (DBX-STR-4): nothing is changed.
+    pub fn compact_strings(&mut self) -> EditResult<usize> {
+        let reach: Vec<NodeId> = self.roots.clone().into_iter().flat_map(|r| self.walk(r)).collect();
+        let n = self.strings.len();
+        let mut used = vec![false; n];
+        if let Some(u) = used.first_mut() {
+            *u = true;
+        }
+        let mut mark = |i: u32| -> EditResult<()> {
+            *used
+                .get_mut(i as usize)
+                .ok_or_else(|| EditError(format!("string index {i} past the table of {n}")))? = true;
+            Ok(())
+        };
+        for &x in &reach {
+            let e = self.node(x).ok_or_else(|| EditError::new("no such element"))?;
+            mark(e.tag)?;
+            for &(k, v) in &e.attrs {
+                mark(k)?;
+                mark(v)?;
+            }
+            if e.kind == TEXT {
+                mark(e.text)?;
+            }
+        }
+        let dropped = used.iter().filter(|u| !**u).count();
+        if dropped == 0 {
+            return Ok(0);
+        }
+        let mut map = vec![0u32; n];
+        let mut kept = Vec::with_capacity(n - dropped);
+        for (i, s) in self.strings.iter().enumerate() {
+            if used.get(i).copied().unwrap_or(false) {
+                if let Some(m) = map.get_mut(i) {
+                    *m = kept.len() as u32;
+                }
+                kept.push(s.clone());
+            }
+        }
+        let at = |i: u32| map.get(i as usize).copied().unwrap_or(i);
+        let mut seen = std::collections::HashSet::new();
+        for x in reach {
+            if !seen.insert(x) {
+                continue;
+            }
+            let e = self.node_mut(x)?;
+            e.tag = at(e.tag);
+            for a in &mut e.attrs {
+                *a = (at(a.0), at(a.1));
+            }
+            if e.kind == TEXT {
+                e.text = at(e.text);
+                e.raw = Raw::Own(varint_bytes(e.text));
+            }
+        }
+        self.strings = Arc::new(kept);
+        self.strings_changed = true;
+        self.index_stale = true;
+        Ok(dropped)
+    }
+
     /// Whether the string table will be written anew (a string was added or replaced).
     #[must_use]
     pub fn strings_changed(&self) -> bool {
@@ -1118,6 +1186,46 @@ mod tests {
         let part = Element::container(&mut f, "partition", &[("guid", "p")], vec![inst]);
         f.roots.push(part);
         dbx::write(&f).unwrap()
+    }
+
+    #[test]
+    fn compacting_drops_only_unused_strings() {
+        // round ONS-COMPACT-1: strings no element uses go, string 0 stays, the tree reads the same
+        let mut d = EditDbx::new();
+        d.intern(b"");
+        d.intern(b"dead-1");
+        let p = d.new_node(b"partition", CONTAINER, &[(b"guid", b"G")], b"", vec![]);
+        d.roots_mut().push(p);
+        d.intern(b"dead-2");
+        let t = d.new_node(b"field", TEXT, &[(b"name", b"T")], b"hello", vec![]);
+        d.children_mut(p).unwrap().push(t);
+        // an element no root reaches keeps its strings out of the count
+        let _ = d.new_node(b"orphan", TEXT, &[], b"orphan-text", vec![]);
+        let before = EditDbx::parse(&d.write().unwrap()).unwrap();
+        let mut c = before.clone();
+        assert_eq!(c.compact_strings().unwrap(), 4);
+        let after = EditDbx::parse(&c.write().unwrap()).unwrap();
+        assert_eq!(after.strings().first().map(Vec::as_slice), Some(&b""[..]));
+        assert!(
+            !after
+                .strings()
+                .iter()
+                .any(|s| s.starts_with(b"dead") || s.starts_with(b"orphan"))
+        );
+        let r = after.roots()[0];
+        let k = after.children(r).unwrap()[0];
+        assert_eq!(
+            (after.tag(r), after.attr(r, b"guid")),
+            (&b"partition"[..], Some(&b"G"[..]))
+        );
+        assert_eq!(
+            (after.text(k), after.attr(k, b"name")),
+            (Some(&b"hello"[..]), Some(&b"T"[..]))
+        );
+        // nothing to drop: nothing changes
+        let mut again = after.clone();
+        assert_eq!(again.compact_strings().unwrap(), 0);
+        assert_eq!(again.write().unwrap(), after.write().unwrap());
     }
 
     #[test]

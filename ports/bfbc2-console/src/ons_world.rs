@@ -731,6 +731,8 @@ pub struct SwapReport {
     pub shared_world: usize,
     /// Of `shared_world`, those whose fields differ (kept as the reference has them).
     pub shared_world_differ: usize,
+    /// Strings of the table no element uses after the swap, dropped (round ONS-COMPACT-1).
+    pub strings_dropped: usize,
 }
 
 /// The stage-2 world swap of a level partition (round ONS-PORT-01f): the reference's level partition `l` (restored
@@ -741,14 +743,188 @@ pub struct SwapReport {
 /// Everything else (the gameplay, the AI fields, the material grid, stage 2's other edits) stays as the reference has
 /// it.
 ///
+/// Then the string table is compacted (round ONS-COMPACT-1, stage `onslaught.world` 1): the strings no element uses
+/// any more - the dropped Linux world's GUIDs and names, and those the reference already left unused - are dropped
+/// and the indexes renumbered (`EditDbx::compact_strings`), so the partition carries no dead Linux strings. DICE's
+/// own partitions hold no unused string either (the suite's spec, DBX-STR-3).
+///
 /// # Errors
 /// A partition that cannot be read or edited, no `LevelData` in either.
+pub fn swap_level(l: &[u8], c: &[u8], lv: &str) -> Result<(Vec<u8>, SwapReport), String> {
+    let (mut f, mut rep) = swap_tree(l, c, lv)?;
+    rep.strings_dropped = f.compact_strings().map_err(|e| format!("compact strings: {e}"))?;
+    let out = dbxedit::serialize(&f).map_err(|e| format!("serialize: {e}"))?;
+    Ok((out, rep))
+}
+
+/// What [`compaction_proof`] found: the two files hold the same tree and differ only in their string tables.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CompactionProof {
+    /// Elements compared (every one under the roots), attributes and values among them.
+    pub elements: usize,
+    /// Attribute (name, value) pairs compared.
+    pub attributes: usize,
+    /// Values (text, numbers, scalars) compared.
+    pub values: usize,
+    /// Instance GUIDs (`guid` attributes) of each file.
+    pub instances: usize,
+    /// References (`ref` attributes and GUID-shaped texts) that name an instance of the file, in each.
+    pub local_refs_resolving: usize,
+    /// Every other reference (another partition's `<partition>/<GUID>`, or null), equal in both.
+    pub other_refs: usize,
+    /// String counts of the old and the new table.
+    pub strings: (usize, usize),
+    /// Old strings no element uses (all of them dropped, none other).
+    pub unused_old: usize,
+}
+
+/// The proof that `new` is `old` with its string table compacted (round ONS-COMPACT-1): read both; each element
+/// under the roots, in order, has the same tag, kind, attributes (names and values as strings), container byte,
+/// value (a text's string, any other value's bytes) and children; the kept header word and the bytes after the tree
+/// are equal; every reference that resolves to an instance in `old` resolves in `new`; and `new`'s table is `old`'s
+/// without the strings no element uses, in the same order (string 0 kept). So only the table, the header words that
+/// size it and the indexes into it differ.
+///
+/// # Errors
+/// A file that does not read, or the first difference found.
+pub fn compaction_proof(old: &[u8], new: &[u8]) -> Result<CompactionProof, String> {
+    let a = dbxedit::read(old).map_err(|e| format!("old: {e}"))?;
+    let b = dbxedit::read(new).map_err(|e| format!("new: {e}"))?;
+    if a.header != b.header || a.trailing() != b.trailing() {
+        return Err("the kept header word or the bytes after the tree differ".into());
+    }
+    if a.roots().len() != b.roots().len() {
+        return Err("the root counts differ".into());
+    }
+    let mut p = CompactionProof {
+        strings: (a.strings().len(), b.strings().len()),
+        ..CompactionProof::default()
+    };
+    let mut used = vec![false; a.strings().len()];
+    if let Some(u) = used.first_mut() {
+        *u = true;
+    }
+    let (mut sa, mut sb) = (Refs::default(), Refs::default());
+    let mut stack: Vec<(dbxedit::NodeId, dbxedit::NodeId)> =
+        a.roots().iter().copied().zip(b.roots().iter().copied()).rev().collect();
+    while let Some((x, y)) = stack.pop() {
+        p.elements += 1;
+        let here = || format!("element {} ({})", p.elements, String::from_utf8_lossy(a.tag(x)));
+        if a.tag(x) != b.tag(y) || a.kind(x) != b.kind(y) || a.container_byte(x) != b.container_byte(y) {
+            return Err(format!("{}: tag, kind or container byte differ", here()));
+        }
+        let (ax, bx): (Vec<_>, Vec<_>) = (a.attributes(x).collect(), b.attributes(y).collect());
+        if ax != bx {
+            return Err(format!("{}: attributes differ", here()));
+        }
+        p.attributes += ax.len();
+        sa.note(&a, x);
+        sb.note(&b, y);
+        let mut mark = |i: u32| {
+            if let Some(u) = used.get_mut(i as usize) {
+                *u = true;
+            }
+        };
+        mark(a.tag_id(x));
+        for &(k, v) in a.attr_ids(x) {
+            mark(k);
+            mark(v);
+        }
+        match a.kind(x) {
+            dbxedit::CONTAINER => {
+                let (ca, cb) = (a.children(x).unwrap_or_default(), b.children(y).unwrap_or_default());
+                if ca.len() != cb.len() {
+                    return Err(format!("{}: child counts differ", here()));
+                }
+                stack.extend(ca.iter().copied().zip(cb.iter().copied()).rev());
+            }
+            dbxedit::TEXT => {
+                p.values += 1;
+                if a.text(x) != b.text(y) {
+                    return Err(format!("{}: texts differ", here()));
+                }
+                if let Some(i) = a.text_id(x) {
+                    mark(i);
+                }
+            }
+            _ => {
+                p.values += 1;
+                if a.payload(x) != b.payload(y) {
+                    return Err(format!("{}: values differ", here()));
+                }
+            }
+        }
+    }
+    p.instances = sb.guids.len();
+    if sa.guids != sb.guids || sa.refs != sb.refs {
+        return Err("the instance GUIDs or the references differ".into());
+    }
+    for r in &sa.refs {
+        match (sa.resolves(r), sb.resolves(r)) {
+            (true, true) => p.local_refs_resolving += 1,
+            (false, false) => p.other_refs += 1,
+            _ => {
+                return Err(format!(
+                    "a reference resolves in one file only: {}",
+                    String::from_utf8_lossy(r)
+                ));
+            }
+        }
+    }
+    p.unused_old = used.iter().filter(|u| !**u).count();
+    let kept: Vec<&Vec<u8>> = a
+        .strings()
+        .iter()
+        .zip(&used)
+        .filter(|(_, u)| **u)
+        .map(|(s, _)| s)
+        .collect();
+    if kept.len() != b.strings().len() || kept.iter().zip(b.strings()).any(|(x, y)| *x != y) {
+        return Err("the new table is not the old one without its unused strings, in order".into());
+    }
+    Ok(p)
+}
+
+/// One file's instance GUIDs and references, for [`compaction_proof`].
+#[derive(Default)]
+struct Refs {
+    /// `guid` attribute values, upper case.
+    guids: HashSet<Vec<u8>>,
+    /// `ref` attribute values and GUID-long texts, in order.
+    refs: Vec<Vec<u8>>,
+}
+
+impl Refs {
+    /// Takes `n`'s `guid` and `ref` attributes and, if it is at least GUID-long, its text.
+    fn note(&mut self, f: &dbxedit::EditDbx, n: dbxedit::NodeId) {
+        for (name, v) in f.attributes(n) {
+            match name {
+                b"guid" => {
+                    self.guids.insert(v.to_ascii_uppercase());
+                }
+                b"ref" => self.refs.push(v.to_vec()),
+                _ => {}
+            }
+        }
+        if let Some(t) = f.text(n).filter(|t| t.len() >= 36) {
+            self.refs.push(t.to_vec());
+        }
+    }
+
+    /// Whether `r` names an instance of this file (a bare GUID, not another partition's `<partition>/<GUID>`).
+    fn resolves(&self, r: &[u8]) -> bool {
+        let g = r.get(r.len().saturating_sub(36)..).unwrap_or(r).to_ascii_uppercase();
+        (r.len() == 36 || !r.contains(&b'/')) && self.guids.contains(&g)
+    }
+}
+
+/// [`swap_level`]'s swap, before the string table is compacted.
 #[allow(clippy::too_many_lines, reason = "the swap's steps, in order")]
 #[allow(
     clippy::many_single_char_names,
     reason = "l and c: the reference (Linux-world) and the Xbox level"
 )]
-pub fn swap_level(l: &[u8], c: &[u8], lv: &str) -> Result<(Vec<u8>, SwapReport), String> {
+fn swap_tree(l: &[u8], c: &[u8], lv: &str) -> Result<(dbxedit::EditDbx, SwapReport), String> {
     let lt = tree(l, "reference level")?;
     let ct = tree(c, "Xbox level")?;
     let li = insts(&lt);
@@ -894,8 +1070,7 @@ pub fn swap_level(l: &[u8], c: &[u8], lv: &str) -> Result<(Vec<u8>, SwapReport),
             }
         }
     }
-    let out = dbxedit::serialize(&f).map_err(|e| format!("serialize: {e}"))?;
-    Ok((out, rep))
+    Ok((f, rep))
 }
 
 // ---------------------------------------------------------------- the world's consistency
@@ -1421,6 +1596,16 @@ mod tests {
         let l = part(&level(LD_L, g_l, m_l, 5, t_l));
         let c = part(&level(LD_C, g_c, m_c, 9, t_c));
         let (out, rep) = swap_level(&l, &c, "ons_mp_009").unwrap();
+        // round ONS-COMPACT-1: the compacted partition is the swapped one with only its table changed
+        let old = dbxedit::serialize(&swap_tree(&l, &c, "ons_mp_009").unwrap().0).unwrap();
+        let proof = compaction_proof(&old, &out).unwrap();
+        assert!(
+            rep.strings_dropped > 0 && proof.unused_old == rep.strings_dropped,
+            "{rep:?} {proof:?}"
+        );
+        assert_eq!(proof.strings.0 - proof.strings.1, rep.strings_dropped);
+        assert!(proof.local_refs_resolving > 0);
+        assert!(compaction_proof(&old, &l).is_err());
         let t = tree(&out, "out").unwrap();
         let v = insts(&t);
         let guids: Vec<&str> = v.iter().map(|i| i.guid.as_str()).collect();
@@ -1478,5 +1663,39 @@ mod tests {
         assert!(s.contains("rows = 2"));
         assert!(s.find("levels/a").unwrap() < s.find("levels/b").unwrap());
         assert!(s.contains("kind = \"world-source\""));
+    }
+
+    /// Round ONS-COMPACT-1's offline proof on the real levels: `ONS_COMPACT_CASES` names a file of lines
+    /// `<level>|<reference level-00 bundle>|<ported Xbox level-00 bundle>`; each level's partition is swapped without
+    /// and with the compaction, and the two are compared ([`compaction_proof`]). Prints one JSON line per level.
+    #[test]
+    #[ignore = "needs the reference and the ported Xbox bundles (EA data, not in the repo)"]
+    #[allow(clippy::print_stdout, reason = "the proof's report, read with --nocapture")]
+    fn compaction_proof_on_the_levels() {
+        let cases = std::fs::read_to_string(std::env::var("ONS_COMPACT_CASES").unwrap()).unwrap();
+        let sha1 = |b: &[u8]| sha1_smol::Sha1::from(b).digest().to_string();
+        for line in cases.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.trim().split('|').collect();
+            let (lv, rb, pb) = (f[0], f[1], f[2]);
+            let name = format!("levels/{lv}.dbx");
+            let get = |b: &str| {
+                read_entries(Path::new(b), &|n| n == name)
+                    .unwrap()
+                    .into_values()
+                    .next()
+                    .unwrap()
+                    .1
+            };
+            let (l, c) = (get(rb), get(pb));
+            let old = dbxedit::serialize(&swap_tree(&l, &c, lv).unwrap().0).unwrap();
+            let (new, rep) = swap_level(&l, &c, lv).unwrap();
+            let proof = compaction_proof(&old, &new).unwrap();
+            assert_eq!(proof.unused_old, rep.strings_dropped);
+            println!(
+                "{}",
+                json!({"level": lv, "old_sha1": sha1(&old), "old_len": old.len(), "new_sha1": sha1(&new),
+                       "new_len": new.len(), "strings_dropped": rep.strings_dropped, "proof": proof})
+            );
+        }
     }
 }
